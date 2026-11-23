@@ -1,0 +1,311 @@
+export const STATUSES = [
+  { id: 'saved', label: '已保存', hint: '先收下灵感，稍后再安排', color: '#89929e' },
+  { id: 'todo', label: '待办', hint: '准备就绪，随时开始', color: '#658bc7' },
+  { id: 'in_progress', label: '进行中', hint: '保持专注，一步步推进', color: '#da9b39' },
+  { id: 'in_review', label: '待审查', hint: '检查实现，打磨细节', color: '#9c80c6' },
+  { id: 'in_acceptance', label: '待验收', hint: '最后确认，即将交付', color: '#55a4ab' },
+  { id: 'done', label: '已完成', hint: '每一份努力，都有回响', color: '#459b73' },
+] as const
+
+export type Status = (typeof STATUSES)[number]['id']
+export type Urgency = 'relaxed' | 'normal' | 'urgent'
+export const URGENCIES: Record<Urgency, string> = { relaxed: '不紧急', normal: '普通', urgent: '紧急' }
+
+export const MAX_CHECKLIST_ITEMS = 30
+export const MAX_CHECKLIST_TEXT = 200
+export const MAX_COMMENT_TEXT = 4_000
+export const ACTIVITY_LABELS = {
+  created: '创建任务',
+  updated: '更新任务',
+  status: '状态变更',
+  checklist: '验收清单',
+  comment: '评论',
+  review: '审查意见',
+  acceptance: '验收意见',
+} as const
+
+export const TASK_DECISIONS = {
+  review_pass: { label: '审查通过', from: 'in_review', to: 'in_acceptance', needsReason: false },
+  review_reject: { label: '审查退回', from: 'in_review', to: 'in_progress', needsReason: true },
+  acceptance_pass: { label: '验收通过', from: 'in_acceptance', to: 'done', needsReason: false },
+  acceptance_reject: { label: '验收退回', from: 'in_acceptance', to: 'in_progress', needsReason: true },
+} as const
+export type TaskDecision = keyof typeof TASK_DECISIONS
+
+// 模型仅用于前端选择与展示，尚未关联任何执行服务。
+export const MODELS = [
+  { id: 'default', name: '默认模型', detail: '跟随未来接入的执行工具' },
+  { id: 'coding', name: '代码模型', detail: '用于开发类任务的演示选项' },
+  { id: 'reasoning', name: '推理模型', detail: '用于分析类任务的演示选项' },
+]
+
+export interface Project {
+  id: string
+  name: string
+  path: string
+  color: string
+}
+export interface ChecklistItem {
+  id: string
+  text: string
+  checked: boolean
+}
+export interface TaskActivity {
+  id: string
+  kind: keyof typeof ACTIVITY_LABELS
+  text: string
+  createdAt: number
+}
+export interface Task {
+  id: string
+  title: string
+  description: string
+  projectId: string
+  modelId: string
+  urgency: Urgency
+  status: Status
+  createdAt: number
+  updatedAt: number
+  checklist: ChecklistItem[]
+  activity: TaskActivity[]
+}
+export interface BoardData {
+  version: 1
+  tasks: Task[]
+  projects: Project[]
+  nextNumber: number
+}
+export type TaskDraft = Pick<Task, 'title' | 'description' | 'projectId' | 'modelId' | 'urgency' | 'checklist'>
+
+export function taskWithActivity(task: Task, kind: TaskActivity['kind'], text: string, now = Date.now()): Task {
+  return {
+    ...task,
+    updatedAt: now,
+    activity: [...task.activity, { id: crypto.randomUUID(), kind, text, createdAt: now }],
+  }
+}
+
+export function createDemoBoard(): BoardData {
+  const projects: Project[] = [
+    { id: 'kanban', name: 'Kanban Web', path: 'E:\\dsh-taskboard-dev\\kanban', color: '#35967c' },
+    { id: 'design', name: '设计系统', path: '', color: '#9981c3' },
+    { id: 'docs', name: '文档站点', path: '', color: '#c29759' },
+  ]
+  const rows: Array<[string, Status, string, Urgency, string, string]> = [
+    [
+      '探索任务模板的交互方案',
+      'saved',
+      'kanban',
+      'relaxed',
+      'reasoning',
+      '整理常见开发任务的创建方式，探索通过模板快速填充任务内容的交互方案。\n\n先记录想法，待核心流程稳定后再安排。',
+    ],
+    [
+      '梳理设计规范与组件清单',
+      'saved',
+      'design',
+      'normal',
+      'default',
+      '梳理颜色、字体、间距和常用组件，形成一份便于复用的设计清单。',
+    ],
+    [
+      '实现新建任务弹窗',
+      'todo',
+      'kanban',
+      'urgent',
+      'coding',
+      '通过弹窗创建任务，支持选择模型、项目和紧急程度，填写标题及任务描述。\n\n支持保存到“已保存”，或创建到“待办”。',
+    ],
+    [
+      '完善空状态与加载反馈',
+      'todo',
+      'kanban',
+      'normal',
+      'coding',
+      '为任务列、搜索结果和项目视图补充清晰的空状态，引导用户进行下一步操作。',
+    ],
+    [
+      '整理项目快速上手指南',
+      'todo',
+      'docs',
+      'relaxed',
+      'default',
+      '记录本地启动方式、主要目录和基础操作流程，帮助新成员快速上手。',
+    ],
+    [
+      '搭建六列任务看板',
+      'in_progress',
+      'kanban',
+      'urgent',
+      'coding',
+      '完成已保存、待办、进行中、待审查、待验收、已完成六个队列。\n\n保证不同屏幕下布局清晰，支持拖动任务调整状态。',
+    ],
+    [
+      '统一按钮与输入框样式',
+      'in_progress',
+      'design',
+      'normal',
+      'coding',
+      '统一按钮、输入框与选择器的尺寸、边框和交互反馈，补充键盘聚焦状态。',
+    ],
+    [
+      '检查任务状态流转',
+      'in_review',
+      'kanban',
+      'normal',
+      'reasoning',
+      '检查拖动与详情状态选择是否一致，确认筛选和刷新后任务所在队列正确。',
+    ],
+    [
+      '审查移动端布局',
+      'in_review',
+      'design',
+      'relaxed',
+      'default',
+      '检查窄屏下工具栏、看板横向滚动以及任务弹窗的可用性。',
+    ],
+    [
+      '验收项目筛选功能',
+      'in_acceptance',
+      'kanban',
+      'normal',
+      'default',
+      '按项目切换任务视图，检查数量统计与搜索、紧急程度筛选的组合行为。',
+    ],
+    [
+      '确认文档导航结构',
+      'in_acceptance',
+      'docs',
+      'relaxed',
+      'reasoning',
+      '确认快速开始、功能说明与常见问题的导航结构。',
+    ],
+    [
+      '完成独立 Web 入口',
+      'done',
+      'kanban',
+      'normal',
+      'coding',
+      '建立独立浏览器入口，移除页面对于 DSH 插件面板的依赖。',
+    ],
+    [
+      '定义基础配色与排版',
+      'done',
+      'design',
+      'normal',
+      'default',
+      '使用安静的中性色与绿色主色，建立一致的视觉层级。',
+    ],
+    [
+      '整理任务字段定义',
+      'done',
+      'kanban',
+      'relaxed',
+      'reasoning',
+      '完成前端任务、项目、模型与队列状态的 TypeScript 类型定义。',
+    ],
+  ]
+  const now = Date.now()
+  const tasks = rows.map(([title, status, projectId, urgency, modelId, description], i): Task => ({
+    id: `KB-${String(i + 1).padStart(3, '0')}`,
+    title,
+    status,
+    projectId,
+    urgency,
+    modelId,
+    description,
+    createdAt: now - (i + 1) * 3_600_000,
+    updatedAt: now - (i + 1) * 300_000,
+    checklist: status === 'in_review' || status === 'in_acceptance' ? [
+      { id: `demo-${i}-1`, text: '实现满足任务描述中的要求', checked: true },
+      { id: `demo-${i}-2`, text: '完成手动验证并记录结果', checked: false },
+    ] : [],
+    activity: [],
+  }))
+  return { version: 1, tasks, projects, nextNumber: 15 }
+}
+
+const STORAGE_KEY = 'kanban-web-board-v1'
+
+// 数据集中保存，读取时校验引用与状态，避免损坏数据使页面无法打开。
+export function loadBoard(): { data: BoardData; error?: string } {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return { data: createDemoBoard() }
+    const data = JSON.parse(raw) as BoardData
+    if (
+      data.version !== 1 ||
+      !Array.isArray(data.projects) ||
+      !Array.isArray(data.tasks) ||
+      !Number.isSafeInteger(data.nextNumber) ||
+      data.nextNumber < 1
+    )
+      throw new Error('invalid board')
+    const projects = new Set<string>()
+    for (const p of data.projects) {
+      if (
+        !p ||
+        typeof p.id !== 'string' ||
+        !p.id ||
+        projects.has(p.id) ||
+        typeof p.name !== 'string' ||
+        typeof p.path !== 'string' ||
+        typeof p.color !== 'string'
+      )
+        throw new Error('invalid project')
+      projects.add(p.id)
+    }
+    const ids = new Set<string>()
+    const tasks: Task[] = []
+    for (const t of data.tasks) {
+      if (
+        !t ||
+        typeof t.id !== 'string' ||
+        !t.id ||
+        ids.has(t.id) ||
+        typeof t.title !== 'string' ||
+        typeof t.description !== 'string' ||
+        !projects.has(t.projectId) ||
+        !MODELS.some((m) => m.id === t.modelId) ||
+        !Object.hasOwn(URGENCIES, t.urgency) ||
+        !STATUSES.some((s) => s.id === t.status) ||
+        !Number.isFinite(t.createdAt) ||
+        !Number.isFinite(t.updatedAt)
+      )
+        throw new Error('invalid task')
+      // 旧版任务缺少新增字段时只在内存中补全，不覆盖原存储或虚构历史。
+      const checklist = t.checklist === undefined ? [] : t.checklist
+      const activity = t.activity === undefined ? [] : t.activity
+      if (!Array.isArray(checklist) || checklist.length > MAX_CHECKLIST_ITEMS || !Array.isArray(activity))
+        throw new Error('invalid task details')
+      const itemIds = new Set<string>()
+      for (const item of checklist) {
+        if (!item || typeof item.id !== 'string' || !item.id || itemIds.has(item.id) ||
+          typeof item.text !== 'string' || !item.text.trim() || item.text.length > MAX_CHECKLIST_TEXT ||
+          typeof item.checked !== 'boolean') throw new Error('invalid checklist')
+        itemIds.add(item.id)
+      }
+      const eventIds = new Set<string>()
+      for (const event of activity) {
+        if (!event || typeof event.id !== 'string' || !event.id || eventIds.has(event.id) ||
+          !Object.hasOwn(ACTIVITY_LABELS, event.kind) || typeof event.text !== 'string' ||
+          !event.text.trim() || !Number.isFinite(event.createdAt) ||
+          !Number.isFinite(new Date(event.createdAt).getTime())) throw new Error('invalid activity')
+        eventIds.add(event.id)
+      }
+      ids.add(t.id)
+      tasks.push({ ...t, checklist, activity })
+    }
+    return { data: { ...data, tasks } }
+  } catch {
+    return {
+      data: createDemoBoard(),
+      error:
+        '本地数据未能读取，当前显示临时示例。为避免覆盖，请先备份浏览器中的 kanban-web-board-v1 数据并刷新页面。',
+    }
+  }
+}
+
+export function saveBoard(data: BoardData): void {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+}

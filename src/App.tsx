@@ -1,0 +1,1562 @@
+import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import {
+  ArrowDown,
+  ArrowDownWideNarrow,
+  ArrowRight,
+  ArrowUp,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  CircleCheck,
+  CircleDashed,
+  Clock3,
+  Code2,
+  Columns3,
+  FileText,
+  Folder,
+  FolderOpen,
+  GripVertical,
+  HardDrive,
+  Inbox,
+  LayoutGrid,
+  List,
+  ListChecks,
+  MessageSquare,
+  Monitor,
+  Pencil,
+  Plus,
+  Search,
+  ShieldCheck,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react'
+import {
+  loadBoard,
+  saveBoard,
+  STATUSES,
+  MODELS,
+  URGENCIES,
+  ACTIVITY_LABELS,
+  MAX_CHECKLIST_ITEMS,
+  MAX_CHECKLIST_TEXT,
+  MAX_COMMENT_TEXT,
+  TASK_DECISIONS,
+  taskWithActivity,
+  type BoardData,
+  type Project,
+  type Status,
+  type Task,
+  type TaskDraft,
+  type TaskDecision,
+  type Urgency,
+} from './data'
+
+const STATUS_ICONS = {
+  saved: Inbox,
+  todo: CircleDashed,
+  in_progress: Clock3,
+  in_review: Code2,
+  in_acceptance: ShieldCheck,
+  done: CircleCheck,
+}
+const DRAG_TYPE = 'application/x-kanban-task'
+type View = 'board' | 'list'
+type Sort = 'created' | 'updated' | 'urgency'
+
+function relativeTime(time: number): string {
+  const minutes = Math.max(0, Math.floor((Date.now() - time) / 60_000))
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  if (minutes < 1_440) return `${Math.floor(minutes / 60)} 小时前`
+  return `${Math.floor(minutes / 1_440)} 天前`
+}
+
+function UrgencyMark({ value, withLabel = true }: { value: Urgency; withLabel?: boolean }) {
+  const Icon = value === 'urgent' ? ArrowUp : value === 'relaxed' ? ArrowDown : ArrowRight
+  return (
+    <span className={`urgency urgency-${value}`} title={URGENCIES[value]}>
+      <Icon size={12} />
+      {withLabel && URGENCIES[value]}
+    </span>
+  )
+}
+
+function ProjectDot({ project }: { project?: Project }) {
+  return (
+    <span className="project-label">
+      <i style={{ backgroundColor: project?.color ?? '#8b929a' }} />
+      {project?.name ?? '未分配项目'}
+    </span>
+  )
+}
+
+function Modal({
+  children,
+  title,
+  onClose,
+  className = '',
+  feedback,
+}: {
+  children: ReactNode
+  title: string
+  onClose: () => void
+  className?: string
+  feedback?: string
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  useEffect(() => {
+    const dialog = ref.current!
+    dialog.showModal()
+    dialog.querySelector<HTMLInputElement>('input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"])')?.focus()
+    return () => dialog.close()
+  }, [])
+  return (
+    <dialog
+      ref={ref}
+      className={`modal ${className}`}
+      aria-labelledby={titleId}
+      onCancel={onClose}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          const r = e.currentTarget.getBoundingClientRect()
+          if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)
+            onClose()
+        }
+      }}
+    >
+      <header className="modal-header">
+        <div>
+          <div className="eyebrow">KANBAN WORKSPACE</div>
+          <h2 id={titleId}>{title}</h2>
+        </div>
+        <button className="icon-button close-button" aria-label="关闭弹窗" onClick={onClose}>
+          <X size={20} />
+        </button>
+      </header>
+      {feedback && (
+        <div className="modal-feedback" role="alert">
+          {feedback}
+        </div>
+      )}
+      {children}
+    </dialog>
+  )
+}
+
+function TaskForm({
+  projects,
+  task,
+  initialProject,
+  initialStatus,
+  onClose,
+  onSave,
+  feedback,
+}: {
+  projects: Project[]
+  task?: Task
+  initialProject?: string
+  initialStatus: Status
+  onClose: () => void
+  onSave: (draft: TaskDraft, status: Status) => void
+  feedback?: string
+}) {
+  const [draft, setDraft] = useState<TaskDraft>(() => ({
+    title: task?.title ?? '',
+    description: task?.description ?? '',
+    projectId: task?.projectId ?? initialProject ?? projects[0]?.id ?? '',
+    modelId: task?.modelId ?? 'default',
+    urgency: task?.urgency ?? 'normal',
+    checklist: task?.checklist.map((item) => ({ ...item })) ?? [],
+  }))
+  const [error, setError] = useState('')
+  const form = useRef<HTMLFormElement>(null)
+  const set = <K extends keyof TaskDraft>(key: K, value: TaskDraft[K]) => {
+    setDraft((d) => ({ ...d, [key]: value }))
+    setError('')
+  }
+  const submit = (status: Status) => {
+    if (!form.current?.reportValidity()) return
+    if (!draft.title.trim()) {
+      setError('请输入任务标题，标题不能只有空格。')
+      return
+    }
+    if (draft.checklist.some((item) => !item.text.trim())) {
+      setError('验收条件不能为空，请填写内容或移除空白项。')
+      return
+    }
+    onSave({
+      ...draft,
+      title: draft.title.trim(),
+      description: draft.description.trim(),
+      checklist: draft.checklist.map((item) => ({ ...item, text: item.text.trim() })),
+    }, status)
+  }
+  return (
+    <Modal
+      title={task ? '编辑任务' : '新建任务'}
+      onClose={onClose}
+      className="task-modal"
+      feedback={feedback}
+    >
+      <form
+        ref={form}
+        onSubmit={(e) => {
+          e.preventDefault()
+          submit(initialStatus)
+        }}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+            e.preventDefault()
+            form.current?.requestSubmit()
+          }
+        }}
+      >
+        <div className="modal-body">
+          <p className="modal-intro">把想法变成清晰的下一步。</p>
+          <div className="form-grid">
+            <label className="field">
+              <span>
+                <Folder size={14} />
+                所属项目 <em>*</em>
+              </span>
+              <div className="select-wrap">
+                <select required value={draft.projectId} onChange={(e) => set('projectId', e.target.value)}>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={14} />
+              </div>
+            </label>
+            <label className="field">
+              <span>
+                <Sparkles size={14} />
+                执行模型
+              </span>
+              <div className="select-wrap">
+                <select value={draft.modelId} onChange={(e) => set('modelId', e.target.value)}>
+                  {MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={14} />
+              </div>
+            </label>
+          </div>
+          <label className="field">
+            <span>
+              任务标题 <em>*</em>
+              <small>{draft.title.length}/100</small>
+            </span>
+            <input
+              autoFocus
+              required
+              maxLength={100}
+              placeholder="例如：实现项目筛选功能"
+              value={draft.title}
+              onChange={(e) => set('title', e.target.value)}
+            />
+          </label>
+          <fieldset className="field urgency-field">
+            <legend>紧急程度</legend>
+            <div className="urgency-options">
+              {(['relaxed', 'normal', 'urgent'] as const).map((u) => (
+                <label key={u} className={draft.urgency === u ? 'selected' : ''}>
+                  <input
+                    type="radio"
+                    name="urgency"
+                    value={u}
+                    checked={draft.urgency === u}
+                    onChange={() => set('urgency', u)}
+                  />
+                  <UrgencyMark value={u} />
+                  {draft.urgency === u && <Check size={13} />}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <label className="field">
+            <span>
+              任务描述 <small>选填</small>
+            </span>
+            <textarea
+              maxLength={10_000}
+              rows={6}
+              placeholder={'描述任务背景、具体要求和预期结果…\n\n清晰的描述，让执行更有方向。'}
+              value={draft.description}
+              onChange={(e) => set('description', e.target.value)}
+            />
+            <span className="field-caption">
+              <FileText size={12} />
+              支持多行文本<span>{draft.description.length.toLocaleString()}/10,000</span>
+            </span>
+          </label>
+          <fieldset className="checklist-editor">
+            <legend><ListChecks size={15} />验收清单 <small>{draft.checklist.length}/{MAX_CHECKLIST_ITEMS}</small></legend>
+            <p>写下完成条件，让审查和验收有据可依。修改已勾选条件会重置该项状态。</p>
+            {draft.checklist.map((item, index) => (
+              <div className="checklist-editor-row" key={item.id}>
+                <span className="checklist-number">{index + 1}</span>
+                <input
+                  aria-label={`验收条件 ${index + 1}`}
+                  required
+                  maxLength={MAX_CHECKLIST_TEXT}
+                  placeholder="例如：筛选结果与项目选择一致"
+                  value={item.text}
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault() }}
+                  onChange={(e) => set('checklist', draft.checklist.map((entry) => entry.id === item.id
+                    ? { ...entry, text: e.target.value, checked: false } : entry))}
+                />
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={`移除验收条件 ${index + 1}`}
+                  onClick={() => set('checklist', draft.checklist.filter((entry) => entry.id !== item.id))}
+                ><X size={15} /></button>
+              </div>
+            ))}
+            <button
+              className="checklist-add"
+              type="button"
+              disabled={draft.checklist.length >= MAX_CHECKLIST_ITEMS}
+              onClick={() => set('checklist', [...draft.checklist, { id: crypto.randomUUID(), text: '', checked: false }])}
+            ><Plus size={14} />添加验收条件</button>
+          </fieldset>
+          <div className="form-notice">
+            <Monitor size={14} />
+            <span>当前为前端预览，模型选项仅作展示，创建任务不会启动执行。</span>
+          </div>
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+        <footer className="modal-footer">
+          <span className="shortcut-hint">
+            <kbd>Ctrl</kbd> + <kbd>Enter</kbd> {task ? '保存' : '创建'}
+          </span>
+          <div className="footer-actions">
+            <button
+              className="button secondary"
+              type="button"
+              onClick={task ? onClose : () => submit('saved')}
+            >
+              {task ? (
+                '取消'
+              ) : (
+                <>
+                  <Inbox size={15} />
+                  保存任务
+                </>
+              )}
+            </button>
+            <button className="button primary" type="submit">
+              {task ? (
+                <>
+                  <Check size={15} />
+                  保存修改
+                </>
+              ) : (
+                <>
+                  <Plus size={16} />
+                  创建任务
+                </>
+              )}
+            </button>
+          </div>
+        </footer>
+      </form>
+    </Modal>
+  )
+}
+
+function TaskDecisionForm({
+  task,
+  decision,
+  onSubmit,
+  onCancel,
+}: {
+  task: Task
+  decision: TaskDecision
+  onSubmit: (note: string, allowIncomplete: boolean) => boolean
+  onCancel: () => void
+}) {
+  const [note, setNote] = useState('')
+  const [allowIncomplete, setAllowIncomplete] = useState(false)
+  const [error, setError] = useState('')
+  const noteRef = useRef<HTMLTextAreaElement>(null)
+  const action = TASK_DECISIONS[decision]
+  const unchecked = task.checklist.filter((item) => !item.checked).length
+  const needsConfirmation = decision === 'acceptance_pass' && unchecked > 0
+  const noteLabel = action.needsReason ? '退回原因' : decision === 'review_pass' ? '审查意见' : '验收意见'
+
+  useEffect(() => { noteRef.current?.focus() }, [])
+  useEffect(() => { setAllowIncomplete(false) }, [task.checklist])
+
+  return (
+    <form
+      className="decision-form"
+      aria-label={`${action.label}操作`}
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (action.needsReason && !note.trim()) {
+          setError('请填写退回原因，说明需要修改的内容。')
+          return
+        }
+        if (needsConfirmation && !allowIncomplete) {
+          setError(`还有 ${unchecked} 项验收条件未完成，请先完成清单或勾选确认。`)
+          return
+        }
+        onSubmit(note.trim(), allowIncomplete)
+      }}
+    >
+      <label className="field">
+        <span>{noteLabel}<small>{action.needsReason ? '必填' : '选填'}</small></span>
+        <textarea
+          ref={noteRef}
+          rows={3}
+          maxLength={MAX_COMMENT_TEXT}
+          placeholder={action.needsReason ? '说明未通过的原因和需要修改的内容…' : '补充检查范围、验证结果或交付说明…'}
+          value={note}
+          onChange={(e) => { setNote(e.target.value); setError('') }}
+        />
+      </label>
+      {needsConfirmation && (
+        <div className="acceptance-warning">
+          <strong>还有 {unchecked} 项验收条件未完成</strong>
+          <label>
+            <input
+              type="checkbox"
+              checked={allowIncomplete}
+              onChange={(e) => { setAllowIncomplete(e.target.checked); setError('') }}
+            />
+            我已确认未完成项，仍要验收通过
+          </label>
+        </div>
+      )}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="decision-actions">
+        <span>确认后移至「{STATUSES.find((s) => s.id === action.to)!.label}」，意见将保存到任务动态。</span>
+        <div className="footer-actions">
+          <button className="button secondary" type="button" onClick={onCancel}>取消</button>
+          <button className={`button ${action.needsReason ? 'danger' : 'primary'}`} type="submit">
+            {action.needsReason ? '确认退回' : `确认${action.label}`}
+          </button>
+        </div>
+      </div>
+    </form>
+  )
+}
+
+function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: string) => boolean }) {
+  const [body, setBody] = useState('')
+  const [error, setError] = useState('')
+  const [commentsOnly, setCommentsOnly] = useState(false)
+  const events = task.activity.filter((event) => !commentsOnly || event.kind === 'comment').slice().reverse()
+  return (
+    <section className="detail-section" aria-label="评论与任务动态">
+      <div className="detail-section-heading">
+        <h4><MessageSquare size={15} />评论与动态</h4>
+        <div className="activity-filters" aria-label="动态筛选">
+          <button type="button" aria-pressed={!commentsOnly} onClick={() => setCommentsOnly(false)}>全部动态</button>
+          <button type="button" aria-pressed={commentsOnly} onClick={() => setCommentsOnly(true)}>仅评论</button>
+        </div>
+      </div>
+      <form className="comment-composer" aria-label="发表评论" onSubmit={(e) => {
+        e.preventDefault()
+        if (!body.trim()) { setError('评论不能为空，请填写内容。'); return }
+        if (onComment(body.trim())) { setBody(''); setError('') }
+      }}>
+        <label className="field">
+          <span>补充说明<small>{body.length.toLocaleString()}/{MAX_COMMENT_TEXT.toLocaleString()}</small></span>
+          <textarea
+            rows={3}
+            maxLength={MAX_COMMENT_TEXT}
+            placeholder="追加需求、记录进展，或留下交接说明…"
+            value={body}
+            onChange={(e) => { setBody(e.target.value); setError('') }}
+          />
+        </label>
+        <div className="comment-composer-footer">
+          <span>评论和操作记录随任务保存在当前浏览器。</span>
+          <button className="button secondary" type="submit"><Send size={13} />发表评论</button>
+        </div>
+        {error && <p className="form-error" role="alert">{error}</p>}
+      </form>
+      <ol className="activity-list" aria-label={commentsOnly ? '任务评论' : '任务动态'}>
+        {events.map((event) => (
+          <li key={event.id} className={event.kind === 'comment' ? 'activity-comment' : ''}>
+            <span className="activity-marker">{event.kind === 'comment' ? <MessageSquare size={12} /> : <Circle size={8} />}</span>
+            <div className="activity-content">
+              <div className="activity-meta">
+                <strong>{ACTIVITY_LABELS[event.kind]}</strong>
+                <time dateTime={new Date(event.createdAt).toISOString()} title={new Date(event.createdAt).toLocaleString('zh-CN')}>
+                  {relativeTime(event.createdAt)}
+                </time>
+              </div>
+              <p>{event.text}</p>
+            </div>
+          </li>
+        ))}
+      </ol>
+      {events.length === 0 && <p className="detail-empty">{commentsOnly ? '还没有评论，留下第一条补充说明。' : '暂无历史记录，后续评论与操作将在这里显示。'}</p>}
+    </section>
+  )
+}
+
+function TaskDetail({
+  task,
+  project,
+  onClose,
+  onEdit,
+  onMove,
+  onDelete,
+  feedback,
+  decision,
+  onRequestDecision,
+  onCancelDecision,
+  onDecide,
+  onToggleChecklist,
+  onComment,
+}: {
+  task: Task
+  project?: Project
+  onClose: () => void
+  onEdit: () => void
+  onMove: (status: Status) => void
+  onDelete: () => void
+  feedback?: string
+  decision: TaskDecision | null
+  onRequestDecision: (decision: TaskDecision) => void
+  onCancelDecision: () => void
+  onDecide: (note: string, allowIncomplete: boolean) => boolean
+  onToggleChecklist: (itemId: string) => void
+  onComment: (body: string) => boolean
+}) {
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const status = STATUSES.find((s) => s.id === task.status)!
+  const StatusIcon = STATUS_ICONS[task.status]
+  const checked = task.checklist.filter((item) => item.checked).length
+  const waiting = task.status === 'in_review' || task.status === 'in_acceptance'
+  return (
+    <Modal title="任务详情" onClose={onClose} className="detail-modal" feedback={feedback}>
+      <div className="modal-body detail-body">
+        <div className="detail-topline">
+          <span className="task-id">{task.id}</span>
+          <span className="status-pill" style={{ color: status.color }}>
+            <StatusIcon size={13} />
+            {status.label}
+          </span>
+        </div>
+        <h3 className="detail-title">{task.title}</h3>
+        {(waiting || task.status === 'in_progress') && (
+          <section className="workflow-panel" aria-label="审查与验收">
+            <div className="workflow-heading">
+              {task.status === 'in_progress' ? <Code2 size={16} /> : <ShieldCheck size={16} />}
+              <div>
+                <strong>{task.status === 'in_progress' ? '准备提交审查' : task.status === 'in_review' ? '等待审查' : '等待验收'}</strong>
+                <p>{task.status === 'in_progress' ? '完成实现后，提交审查并交接检查。' : task.status === 'in_review' ? '检查实现是否符合需求，通过后交由人工验收。' : '核对验收清单，确认结果或说明需要修改的内容。'}</p>
+              </div>
+            </div>
+            {decision ? (
+              <TaskDecisionForm key={decision} task={task} decision={decision} onSubmit={onDecide} onCancel={onCancelDecision} />
+            ) : (
+              <div className="workflow-actions">
+                {task.status === 'in_progress' ? (
+                  <button className="button primary" onClick={() => onMove('in_review')}><Code2 size={14} />提交审查</button>
+                ) : (
+                  <>
+                    <button className="button secondary" onClick={() => onRequestDecision(task.status === 'in_review' ? 'review_reject' : 'acceptance_reject')}>退回修改</button>
+                    <button className="button primary" onClick={() => onRequestDecision(task.status === 'in_review' ? 'review_pass' : 'acceptance_pass')}>
+                      <Check size={14} />{task.status === 'in_review' ? '审查通过' : '验收通过'}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+        <div className="detail-properties">
+          <span>所属项目</span>
+          <ProjectDot project={project} />
+          <span>执行模型</span>
+          <span className="model-detail">
+            <Sparkles size={14} />
+            {MODELS.find((m) => m.id === task.modelId)?.name}
+          </span>
+          <span>紧急程度</span>
+          <UrgencyMark value={task.urgency} />
+          <label htmlFor="detail-status">任务状态</label>
+          <div className="select-wrap">
+            <select id="detail-status" value={task.status} onChange={(e) => onMove(e.target.value as Status)}>
+              {STATUSES.map((s) => (
+                <option
+                  key={s.id}
+                  value={s.id}
+                  disabled={waiting && s.id !== task.status && s.id !== 'in_progress' && s.id !== (task.status === 'in_review' ? 'in_acceptance' : 'done')}
+                >
+                  {s.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown size={14} />
+          </div>
+        </div>
+        {project?.path && (
+          <div className="project-path">
+            <FolderOpen size={14} />
+            <span>{project.path}</span>
+          </div>
+        )}
+        <div className="description-heading">
+          <FileText size={15} />
+          <h4>任务描述</h4>
+        </div>
+        <p className={`detail-description ${task.description ? '' : 'muted'}`}>
+          {task.description || '还没有任务描述，点击下方编辑补充。'}
+        </p>
+        <section className="detail-section" aria-label="任务验收清单">
+          <div className="detail-section-heading">
+            <h4><ListChecks size={15} />验收清单</h4>
+            <span className={`checklist-progress ${waiting && checked < task.checklist.length ? 'checklist-pending' : ''}`}>
+              {checked}/{task.checklist.length} 已完成
+            </span>
+          </div>
+          {task.checklist.length > 0 ? (
+            <ul className="detail-checklist">
+              {task.checklist.map((item) => (
+                <li key={item.id} className={item.checked ? 'is-checked' : waiting ? 'needs-check' : ''}>
+                  <label>
+                    <input type="checkbox" checked={item.checked} onChange={() => onToggleChecklist(item.id)} />
+                    <span>{item.text}</span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+          ) : <p className="detail-empty">尚未添加验收条件，可通过编辑任务补充。</p>}
+        </section>
+        <TaskDiscussion task={task} onComment={onComment} />
+        <div className="detail-time">
+          <Clock3 size={13} />
+          创建于{' '}
+          {new Date(task.createdAt).toLocaleString('zh-CN', {
+            month: 'long',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          })}
+          <span>更新于 {relativeTime(task.updatedAt)}</span>
+        </div>
+      </div>
+      <footer className="modal-footer">
+        {confirmDelete ? (
+          <div className="delete-confirm">
+            <span>确定删除此任务？</span>
+            <button className="text-button" onClick={() => setConfirmDelete(false)}>
+              取消
+            </button>
+            <button className="button danger" onClick={onDelete}>
+              确认删除
+            </button>
+          </div>
+        ) : (
+          <>
+            <button
+              className="icon-button delete-button"
+              aria-label="删除任务"
+              onClick={() => setConfirmDelete(true)}
+            >
+              <Trash2 size={17} />
+            </button>
+            <button className="button primary" onClick={onEdit}>
+              <Pencil size={14} />
+              编辑任务
+            </button>
+          </>
+        )}
+      </footer>
+    </Modal>
+  )
+}
+
+function ProjectForm({
+  onClose,
+  onSave,
+  feedback,
+}: {
+  onClose: () => void
+  onSave: (name: string, path: string) => void
+  feedback?: string
+}) {
+  const [name, setName] = useState('')
+  const [path, setPath] = useState('')
+  const [error, setError] = useState('')
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    if (!name.trim()) {
+      setError('请输入项目名称。')
+      return
+    }
+    onSave(name.trim(), path.trim())
+  }
+  return (
+    <Modal title="新建项目" onClose={onClose} className="project-modal" feedback={feedback}>
+      <form onSubmit={submit}>
+        <div className="modal-body">
+          <p className="modal-intro">为同一目标下的任务，留一个专属空间。</p>
+          <label className="field">
+            <span>
+              项目名称 <em>*</em>
+            </span>
+            <input
+              autoFocus
+              required
+              maxLength={40}
+              placeholder="例如：我的 Web 项目"
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value)
+                setError('')
+              }}
+            />
+          </label>
+          <label className="field">
+            <span>
+              项目目录 <small>选填</small>
+            </span>
+            <input
+              maxLength={1000}
+              placeholder="例如：E:\projects\my-app"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+            />
+            <span className="field-caption">当前仅记录目录，不会读取本机文件。</span>
+          </label>
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+        <footer className="modal-footer">
+          <button className="button secondary" type="button" onClick={onClose}>
+            取消
+          </button>
+          <button className="button primary" type="submit">
+            <Plus size={16} />
+            创建项目
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  )
+}
+
+function TaskCard({
+  task,
+  project,
+  onOpen,
+  onDrag,
+}: {
+  task: Task
+  project?: Project
+  onOpen: () => void
+  onDrag: (id: string | null) => void
+}) {
+  const checked = task.checklist.filter((item) => item.checked).length
+  return (
+    <article
+      className={`task-card ${task.status === 'done' ? 'completed-card' : ''}`}
+      tabIndex={0}
+      role="button"
+      aria-label={`查看任务 ${task.id} ${task.title}`}
+      draggable
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onOpen()
+        }
+      }}
+      onDragStart={(e) => {
+        e.dataTransfer.setData(DRAG_TYPE, task.id)
+        e.dataTransfer.effectAllowed = 'move'
+        onDrag(task.id)
+      }}
+      onDragEnd={() => onDrag(null)}
+    >
+      <div className="card-top">
+        <span className="task-id">{task.id}</span>
+        <UrgencyMark value={task.urgency} />
+        <GripVertical className="drag-handle" size={14} />
+      </div>
+      <h3>{task.title}</h3>
+      <p className="card-description">{task.description.split('\n')[0]}</p>
+      <ProjectDot project={project} />
+      {task.checklist.length > 0 && (
+        <span className={`card-checklist ${(task.status === 'in_review' || task.status === 'in_acceptance') && checked < task.checklist.length ? 'checklist-pending' : ''}`}>
+          <ListChecks size={13} />验收 {checked}/{task.checklist.length}
+        </span>
+      )}
+      <div className="card-footer">
+        <span className="card-model">
+          <Sparkles size={12} />
+          {MODELS.find((m) => m.id === task.modelId)?.name}
+        </span>
+        <span className="card-age">
+          {task.status === 'done' ? <CheckCheck size={13} /> : <Clock3 size={11} />}
+          {relativeTime(task.updatedAt)}
+        </span>
+      </div>
+    </article>
+  )
+}
+
+export function App() {
+  const [initial] = useState(loadBoard)
+  const [data, setData] = useState<BoardData>(initial.data)
+  const [projectId, setProjectId] = useState('all')
+  const [urgency, setUrgency] = useState<'all' | Urgency>('all')
+  const [query, setQuery] = useState('')
+  const [sort, setSort] = useState<Sort>('created')
+  const [view, setView] = useState<View>('board')
+  const [form, setForm] = useState<{ task?: Task; status: Status } | null>(null)
+  const [detailId, setDetailId] = useState<string | null>(null)
+  const [decision, setDecision] = useState<{ taskId: string; kind: TaskDecision } | null>(null)
+  const [projectForm, setProjectForm] = useState(false)
+  const [dragId, setDragId] = useState<string | null>(null)
+  const [dropStatus, setDropStatus] = useState<Status | null>(null)
+  const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null)
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const activeProject = data.projects.find((p) => p.id === projectId)
+  const detail = data.tasks.find((t) => t.id === detailId)
+  const projectTasks = data.tasks.filter((t) => projectId === 'all' || t.projectId === projectId)
+  const done = projectTasks.filter((t) => t.status === 'done').length
+  const active = projectTasks.filter((t) => t.status === 'in_progress').length
+  const reviewing = projectTasks.filter(
+    (t) => t.status === 'in_review' || t.status === 'in_acceptance',
+  ).length
+  const needle = query.trim().toLowerCase()
+  const ranks: Record<Urgency, number> = { urgent: 0, normal: 1, relaxed: 2 }
+  const filtered = projectTasks
+    .filter(
+      (t) =>
+        (urgency === 'all' || t.urgency === urgency) &&
+        (!needle || `${t.id} ${t.title} ${t.description}`.toLowerCase().includes(needle)),
+    )
+    .sort((a, b) =>
+      sort === 'urgency'
+        ? ranks[a.urgency] - ranks[b.urgency] || b.updatedAt - a.updatedAt
+        : sort === 'updated'
+          ? b.updatedAt - a.updatedAt
+          : b.createdAt - a.createdAt,
+    )
+
+  useEffect(() => {
+    if (!toast || toast.error) return
+    const timer = setTimeout(() => setToast(null), 3_500)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  useEffect(() => {
+    if (form || detailId || projectForm) {
+      setToast((current) => (current?.error ? null : current))
+    }
+  }, [form, detailId, projectForm])
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (form || detailId || projectForm) return
+      const target = e.target as HTMLElement
+      if (target.closest('input, textarea, select, [contenteditable="true"]')) return
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        searchRef.current?.focus()
+      }
+      if (e.key.toLowerCase() === 'n' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault()
+        setForm({ status: 'todo' })
+      }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [form, detailId, projectForm])
+
+  const commit = (next: BoardData, message: string): boolean => {
+    if (initial.error) {
+      setToast({ text: initial.error, error: true })
+      return false
+    }
+    try {
+      saveBoard(next)
+      setData(next)
+      setToast({ text: message })
+      return true
+    } catch {
+      setToast({ text: '保存失败，请检查浏览器存储权限或空间。此次修改尚未保存。', error: true })
+      return false
+    }
+  }
+
+  const requestDecision = (task: Task, kind: TaskDecision) => {
+    const action = TASK_DECISIONS[kind]
+    if (task.status !== action.from) {
+      setToast({ text: `请先将任务移至「${STATUSES.find((s) => s.id === action.from)!.label}」再${action.label}。`, error: true })
+      return
+    }
+    setDetailId(task.id)
+    setDecision({ taskId: task.id, kind })
+  }
+
+  const moveTask = (id: string, status: Status) => {
+    const task = data.tasks.find((t) => t.id === id)
+    if (!task || task.status === status) return
+    // 拖放与下拉选择同样进入审查/验收确认，不能绕过意见和清单提示。
+    if (status === 'done') { requestDecision(task, 'acceptance_pass'); return }
+    if (status === 'in_acceptance') { requestDecision(task, 'review_pass'); return }
+    if (status === 'in_progress' && task.status === 'in_review') { requestDecision(task, 'review_reject'); return }
+    if (status === 'in_progress' && task.status === 'in_acceptance') { requestDecision(task, 'acceptance_reject'); return }
+    if (task.status === 'in_review' || task.status === 'in_acceptance') {
+      setToast({ text: '待审查和待验收的任务，请通过「通过」或「退回修改」操作流转。', error: true })
+      return
+    }
+    const fromLabel = STATUSES.find((s) => s.id === task.status)!.label
+    const toLabel = STATUSES.find((s) => s.id === status)!.label
+    const next = taskWithActivity({ ...task, status }, 'status', `任务从「${fromLabel}」移至「${toLabel}」。`)
+    if (commit(
+      { ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) },
+      `已移至「${STATUSES.find((s) => s.id === status)!.label}」`,
+    )) setDecision(null)
+  }
+
+  const decideTask = (id: string, kind: TaskDecision, note: string, allowIncomplete: boolean): boolean => {
+    const task = data.tasks.find((t) => t.id === id)
+    const action = TASK_DECISIONS[kind]
+    if (!task || task.status !== action.from) {
+      setToast({ text: '任务状态已变化，请重新打开详情后操作。', error: true })
+      return false
+    }
+    if ((action.needsReason && !note.trim()) || note.length > MAX_COMMENT_TEXT) {
+      setToast({ text: '请填写有效的操作意见；退回原因不能为空。', error: true })
+      return false
+    }
+    const unchecked = task.checklist.filter((item) => !item.checked).length
+    if (kind === 'acceptance_pass' && unchecked > 0 && !allowIncomplete) {
+      setToast({ text: '验收清单尚未全部完成，请先核对并确认。', error: true })
+      return false
+    }
+    const target = STATUSES.find((s) => s.id === action.to)!.label
+    const text = `${action.label}，移至「${target}」。${note.trim() ? `\n${note.trim()}` : ''}${kind === 'acceptance_pass' && unchecked > 0 ? `\n人工确认：仍有 ${unchecked} 项验收条件未完成。` : ''}`
+    const next = taskWithActivity({ ...task, status: action.to }, action.from === 'in_review' ? 'review' : 'acceptance', text)
+    if (!commit({ ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) }, `${action.label}，已移至「${target}」`)) return false
+    setDecision(null)
+    return true
+  }
+
+  const toggleChecklist = (id: string, itemId: string) => {
+    const task = data.tasks.find((t) => t.id === id)
+    const item = task?.checklist.find((entry) => entry.id === itemId)
+    if (!task || !item) return
+    const next = taskWithActivity({
+      ...task,
+      checklist: task.checklist.map((entry) => entry.id === itemId ? { ...entry, checked: !entry.checked } : entry),
+    }, 'checklist', `${item.checked ? '取消勾选' : '完成验收条件'}：${item.text}`)
+    commit({ ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) }, '验收清单已保存')
+  }
+
+  const addComment = (id: string, body: string): boolean => {
+    const task = data.tasks.find((t) => t.id === id)
+    if (!task || !body.trim() || body.length > MAX_COMMENT_TEXT) return false
+    const next = taskWithActivity(task, 'comment', body.trim())
+    return commit({ ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) }, '评论已保存')
+  }
+
+  const saveTask = (draft: TaskDraft, status: Status) => {
+    if (!data.projects.some((p) => p.id === draft.projectId)) return
+    const now = Date.now()
+    if (form?.task) {
+      const next = {
+        ...data,
+        tasks: data.tasks.map((t) => (t.id === form.task!.id
+          ? taskWithActivity({ ...t, ...draft }, 'updated', '保存了任务内容与验收清单。', now) : t)),
+      }
+      if (commit(next, '任务修改已保存')) setForm(null)
+    } else {
+      // ID 分配时避开已有记录，确保删除与重新创建不会误关联任务。
+      let number = data.nextNumber
+      while (data.tasks.some((t) => t.id === `KB-${String(number).padStart(3, '0')}`)) number++
+      const task = taskWithActivity({
+        ...draft,
+        id: `KB-${String(number).padStart(3, '0')}`,
+        status,
+        createdAt: now,
+        updatedAt: now,
+        activity: [],
+      }, 'created', `创建任务，进入「${STATUSES.find((s) => s.id === status)!.label}」。`, now)
+      if (
+        commit(
+          { ...data, tasks: [task, ...data.tasks], nextNumber: number + 1 },
+          status === 'saved' ? '任务已保存，稍后再安排' : '任务已创建',
+        )
+      ) {
+        setForm(null)
+        setQuery('')
+        setUrgency('all')
+        if (projectId !== 'all' && projectId !== task.projectId) setProjectId(task.projectId)
+      }
+    }
+  }
+
+  const selectProject = (id: string) => {
+    setProjectId(id)
+    setSidebarOpen(false)
+  }
+  const resetFilters = () => {
+    setQuery('')
+    setUrgency('all')
+  }
+  return (
+    <div className="app-shell">
+      {sidebarOpen && (
+        <button className="sidebar-scrim" aria-label="关闭导航" onClick={() => setSidebarOpen(false)} />
+      )}
+      <aside className={`sidebar ${sidebarOpen ? 'sidebar-open' : ''}`}>
+        <a
+          className="brand"
+          href="#"
+          onClick={(e) => {
+            e.preventDefault()
+            selectProject('all')
+            resetFilters()
+          }}
+        >
+          <span className="brand-mark">
+            <i />
+            <i />
+            <i />
+          </span>
+          <span>
+            kanban<span className="brand-period">.</span>
+          </span>
+        </a>
+        <div className="workspace-label">
+          <span className="workspace-avatar">
+            <Columns3 size={16} />
+          </span>
+          <div>
+            <strong>我的工作空间</strong>
+            <span>PERSONAL WORKSPACE</span>
+          </div>
+          <span className="workspace-local" title="本地工作空间">
+            <Monitor size={13} />
+          </span>
+        </div>
+        <div className="sidebar-section-label">工作台</div>
+        <nav aria-label="工作台导航">
+          <button
+            className={`nav-item ${projectId === 'all' ? 'active' : ''}`}
+            onClick={() => selectProject('all')}
+          >
+            <LayoutGrid size={17} />
+            <span>全部任务</span>
+            <span className="nav-count">{data.tasks.length}</span>
+          </button>
+        </nav>
+        <div className="sidebar-section-label project-section-label">
+          项目{' '}
+          <button className="icon-button" aria-label="新建项目" onClick={() => setProjectForm(true)}>
+            <Plus size={15} />
+          </button>
+        </div>
+        <nav className="project-nav" aria-label="项目列表">
+          {data.projects.map((p) => (
+            <button
+              key={p.id}
+              className={`nav-item project-nav-item ${p.id === projectId ? 'active' : ''}`}
+              onClick={() => selectProject(p.id)}
+            >
+              <span className="project-symbol" style={{ color: p.color }}>
+                <Folder size={16} />
+              </span>
+              <span className="nav-project-name">{p.name}</span>
+              <span className="nav-count">{data.tasks.filter((t) => t.projectId === p.id).length}</span>
+            </button>
+          ))}
+          <button className="nav-item add-project" onClick={() => setProjectForm(true)}>
+            <Plus size={16} />
+            <span>新建项目</span>
+          </button>
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="local-card">
+            <span className="local-card-icon">
+              <HardDrive size={17} />
+            </span>
+            <strong>专注当下，自在推进</strong>
+            <p>从一个想法，到一件完成的事。</p>
+            <span>
+              <i />
+              数据保存在当前浏览器
+            </span>
+          </div>
+          <div className="sidebar-profile">
+            <span className="profile-avatar">我</span>
+            <div>
+              <strong>本地工作空间</strong>
+              <span>前端预览版 · v0.1</span>
+            </div>
+            <span className="profile-dot" />
+          </div>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <div className="breadcrumb">
+            <button
+              className="icon-button mobile-menu"
+              aria-label="打开导航"
+              onClick={() => setSidebarOpen(true)}
+            >
+              <Columns3 size={18} />
+            </button>
+            <span className="breadcrumb-home">
+              <FolderOpen size={15} />
+              工作空间
+            </span>
+            <ChevronRight size={13} />
+            <span>{activeProject?.name ?? '全部任务'}</span>
+          </div>
+          <div className="topbar-right">
+            <span className="local-indicator">
+              <i />
+              本地模式
+            </span>
+            <span className="topbar-divider" />
+            <span className="topbar-avatar">我</span>
+          </div>
+        </header>
+        <section className="page-heading">
+          <div>
+            <div className="heading-eyebrow">YOUR IDEAS, IN MOTION</div>
+            <h1>
+              {activeProject?.name ?? '任务看板'}
+              <span className="title-badge">{projectTasks.length}</span>
+            </h1>
+            <p>
+              {activeProject
+                ? '把项目拆成清晰的小步，让进展看得见。'
+                : '理清思路，专注执行。让每一个想法，都走向完成。'}
+            </p>
+          </div>
+          <button className="button primary new-task-button" onClick={() => setForm({ status: 'todo' })}>
+            <Plus size={17} />
+            新建任务<kbd>N</kbd>
+          </button>
+        </section>
+
+        <section className="overview" aria-label="任务概览">
+          <div className="overview-item">
+            <span className="overview-icon total-icon">
+              <LayersIcon />
+            </span>
+            <div>
+              <span>全部任务</span>
+              <strong>
+                {projectTasks.length}
+                <small>项任务</small>
+              </strong>
+            </div>
+          </div>
+          <div className="overview-item">
+            <span className="overview-icon progress-icon">
+              <Clock3 size={19} />
+            </span>
+            <div>
+              <span>正在进行</span>
+              <strong>
+                {active}
+                <small>保持专注</small>
+              </strong>
+            </div>
+          </div>
+          <div className="overview-item">
+            <span className="overview-icon review-icon">
+              <ShieldCheck size={19} />
+            </span>
+            <div>
+              <span>等待审查与验收</span>
+              <strong>
+                {reviewing}
+                <small>即将交付</small>
+              </strong>
+            </div>
+          </div>
+          <div className="overview-item completion-overview">
+            <span className="overview-icon done-icon">
+              <CircleCheck size={19} />
+            </span>
+            <div>
+              <span>已完成</span>
+              <strong>
+                {done}
+                <small>继续向前</small>
+              </strong>
+            </div>
+            <div
+              className="completion-ring"
+              style={{
+                background: `conic-gradient(#338b6d ${projectTasks.length ? (done / projectTasks.length) * 100 : 0}%, #eaf1ed 0)`,
+              }}
+            >
+              <span>{projectTasks.length ? Math.round((done / projectTasks.length) * 100) : 0}%</span>
+            </div>
+          </div>
+        </section>
+
+        <section className="board-panel" aria-label="任务管理">
+          <div className="board-toolbar">
+            <div className="view-switch" aria-label="视图切换">
+              <button
+                aria-pressed={view === 'board'}
+                className={view === 'board' ? 'selected' : ''}
+                onClick={() => setView('board')}
+              >
+                <Columns3 size={15} />
+                看板视图
+              </button>
+              <button
+                aria-pressed={view === 'list'}
+                className={view === 'list' ? 'selected' : ''}
+                onClick={() => setView('list')}
+              >
+                <List size={16} />
+                列表视图
+              </button>
+            </div>
+            <div className="toolbar-actions">
+              <div className="search-box">
+                <Search size={15} />
+                <input
+                  ref={searchRef}
+                  aria-label="搜索任务"
+                  placeholder="搜索任务…"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+                {query ? (
+                  <button className="icon-button" aria-label="清空搜索" onClick={() => setQuery('')}>
+                    <X size={13} />
+                  </button>
+                ) : (
+                  <kbd>Ctrl K</kbd>
+                )}
+              </div>
+              <label className="toolbar-select">
+                <Folder size={14} />
+                <select
+                  aria-label="筛选项目"
+                  value={projectId}
+                  onChange={(e) => setProjectId(e.target.value)}
+                >
+                  <option value="all">全部项目</option>
+                  {data.projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={12} />
+              </label>
+              <label className="toolbar-select">
+                <span className="filter-bars">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+                <select
+                  aria-label="筛选紧急程度"
+                  value={urgency}
+                  onChange={(e) => setUrgency(e.target.value as 'all' | Urgency)}
+                >
+                  <option value="all">紧急程度</option>
+                  {Object.entries(URGENCIES).map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={12} />
+              </label>
+              <label className="toolbar-select sort-select">
+                <ArrowDownWideNarrow size={15} />
+                <select aria-label="任务排序" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+                  <option value="created">创建时间</option>
+                  <option value="updated">最近更新</option>
+                  <option value="urgency">紧急优先</option>
+                </select>
+                <ChevronDown size={12} />
+              </label>
+            </div>
+          </div>
+          <div className="board-caption">
+            <span>
+              <i />
+              {query || urgency !== 'all' ? `找到 ${filtered.length} 项任务` : '一览全局，从容推进'}
+            </span>
+            <span>
+              <GripVertical size={12} />
+              拖动卡片可调整状态
+            </span>
+          </div>
+          {initial.error && (
+            <div className="storage-warning" role="alert">
+              {initial.error}
+            </div>
+          )}
+          {view === 'board' ? (
+            <div className="board-scroll">
+              <div className="kanban-board">
+                {STATUSES.map((status) => {
+                  const tasks = filtered.filter((t) => t.status === status.id)
+                  const Icon = STATUS_ICONS[status.id]
+                  return (
+                    <section
+                      key={status.id}
+                      className={`kanban-column ${dragId && dropStatus === status.id ? 'drop-active' : ''}`}
+                      style={{ '--column-color': status.color } as CSSProperties}
+                      aria-label={`${status.label}队列`}
+                      onDragOver={(e) => {
+                        if (e.dataTransfer.types.includes(DRAG_TYPE)) {
+                          e.preventDefault()
+                          e.dataTransfer.dropEffect = 'move'
+                          setDropStatus(status.id)
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropStatus(null)
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault()
+                        const id = e.dataTransfer.getData(DRAG_TYPE)
+                        if (id) moveTask(id, status.id)
+                        setDragId(null)
+                        setDropStatus(null)
+                      }}
+                    >
+                      <header className="column-header">
+                        <span className="column-status-icon">
+                          <Icon size={15} />
+                        </span>
+                        <h2>{status.label}</h2>
+                        <span className="column-count">{tasks.length}</span>
+                        {(status.id === 'saved' || status.id === 'todo') && (
+                          <button
+                            className="icon-button column-plus"
+                            aria-label={`在${status.label}中新建任务`}
+                            onClick={() => setForm({ status: status.id })}
+                          >
+                            <Plus size={15} />
+                          </button>
+                        )}
+                      </header>
+                      <p className="column-hint">{status.hint}</p>
+                      <div className="column-tasks">
+                        {tasks.map((task) => (
+                          <TaskCard
+                            key={task.id}
+                            task={task}
+                            project={data.projects.find((p) => p.id === task.projectId)}
+                            onOpen={() => setDetailId(task.id)}
+                            onDrag={(id) => {
+                              setDragId(id)
+                              if (!id) setDropStatus(null)
+                            }}
+                          />
+                        ))}
+                        {tasks.length === 0 && (
+                          <div className="column-empty">
+                            <Icon size={23} strokeWidth={1.3} />
+                            <span>{needle || urgency !== 'all' ? '暂无匹配任务' : '还没有任务'}</span>
+                            {needle || urgency !== 'all' ? (
+                              <button onClick={resetFilters}>清除筛选</button>
+                            ) : (
+                              <small>将任务拖到这里</small>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      {(status.id === 'saved' || status.id === 'todo') && (
+                        <button className="column-add" onClick={() => setForm({ status: status.id })}>
+                          <Plus size={14} />
+                          添加任务
+                        </button>
+                      )}
+                    </section>
+                  )
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="task-table-wrap">
+              <table className="task-table">
+                <thead>
+                  <tr>
+                    <th>任务</th>
+                    <th>状态</th>
+                    <th>所属项目</th>
+                    <th>紧急程度</th>
+                    <th>模型</th>
+                    <th>最近更新</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((task) => {
+                    const s = STATUSES.find((s) => s.id === task.status)!
+                    const Icon = STATUS_ICONS[task.status]
+                    return (
+                      <tr key={task.id}>
+                        <td>
+                          <button className="table-task" onClick={() => setDetailId(task.id)}>
+                            <span className="task-id">{task.id}</span>
+                            <strong>{task.title}</strong>
+                          </button>
+                        </td>
+                        <td>
+                          <span className="status-pill" style={{ color: s.color }}>
+                            <Icon size={13} />
+                            {s.label}
+                          </span>
+                        </td>
+                        <td>
+                          <ProjectDot project={data.projects.find((p) => p.id === task.projectId)} />
+                        </td>
+                        <td>
+                          <UrgencyMark value={task.urgency} />
+                        </td>
+                        <td className="muted">{MODELS.find((m) => m.id === task.modelId)?.name}</td>
+                        <td className="muted">{relativeTime(task.updatedAt)}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+              {!filtered.length && (
+                <div className="table-empty">
+                  <Search size={25} />
+                  <strong>没有找到匹配的任务</strong>
+                  <button className="button secondary" onClick={resetFilters}>
+                    清除筛选
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          <footer className="board-footer">
+            <span>
+              <span className="tiny-logo">
+                <Columns3 size={12} />
+              </span>
+              小步向前，也是一种了不起的进展。
+            </span>
+            <span>
+              {filtered.length} 项任务<span className="footer-dot">·</span>6 个队列
+            </span>
+          </footer>
+        </section>
+        <div className="page-footnote">
+          <HardDrive size={12} />
+          仅保存在当前浏览器 · 演示项目与模型 · 尚未连接执行工具
+        </div>
+      </main>
+
+      {form && (
+        <TaskForm
+          key={form.task?.id ?? `new-${form.status}`}
+          projects={data.projects}
+          task={form.task}
+          initialProject={activeProject?.id}
+          initialStatus={form.status}
+          onClose={() => setForm(null)}
+          onSave={saveTask}
+          feedback={toast?.error ? toast.text : undefined}
+        />
+      )}
+      {detail && !form && (
+        <TaskDetail
+          key={detail.id}
+          task={detail}
+          project={data.projects.find((p) => p.id === detail.projectId)}
+          onClose={() => { setDetailId(null); setDecision(null) }}
+          onEdit={() => {
+            setForm({ task: detail, status: detail.status })
+            setDetailId(null)
+            setDecision(null)
+          }}
+          onMove={(s) => moveTask(detail.id, s)}
+          decision={decision?.taskId === detail.id ? decision.kind : null}
+          onRequestDecision={(kind) => requestDecision(detail, kind)}
+          onCancelDecision={() => setDecision(null)}
+          onDecide={(note, allowIncomplete) => decision?.taskId === detail.id
+            ? decideTask(detail.id, decision.kind, note, allowIncomplete) : false}
+          onToggleChecklist={(itemId) => toggleChecklist(detail.id, itemId)}
+          onComment={(body) => addComment(detail.id, body)}
+          feedback={toast?.error ? toast.text : undefined}
+          onDelete={() => {
+            if (commit({ ...data, tasks: data.tasks.filter((t) => t.id !== detail.id) }, '任务已删除')) {
+              setDetailId(null)
+              setDecision(null)
+            }
+          }}
+        />
+      )}
+      {projectForm && (
+        <ProjectForm
+          onClose={() => setProjectForm(false)}
+          feedback={toast?.error ? toast.text : undefined}
+          onSave={(name, path) => {
+            if (data.projects.some((p) => p.name === name)) {
+              setToast({ text: '已有同名项目，请使用其他名称。', error: true })
+              return
+            }
+            const project: Project = {
+              id: crypto.randomUUID(),
+              name,
+              path,
+              color: ['#35967c', '#9981c3', '#c29759', '#648bc5'][data.projects.length % 4],
+            }
+            if (commit({ ...data, projects: [...data.projects, project] }, '项目已创建')) {
+              setProjectForm(false)
+              selectProject(project.id)
+              resetFilters()
+            }
+          }}
+        />
+      )}
+      {toast && (!toast.error || (!form && !detail && !projectForm)) && (
+        <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
+          {toast.error ? <Circle size={16} /> : <CircleCheck size={16} />}
+          <span>{toast.text}</span>
+          <button className="icon-button" aria-label="关闭提示" onClick={() => setToast(null)}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function LayersIcon() {
+  return <LayoutGrid size={19} />
+}

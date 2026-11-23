@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.vite/
+*.local
+*.log
+.DS_Store
+.preview/
+.npm-cache/
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
