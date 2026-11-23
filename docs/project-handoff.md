@@ -1,0 +1,132 @@
+# Kanban 已完成功能与项目交接说明
+
+更新日期：2026-11-23。代码基线：`ebfda28`。本文用于新会话快速接手，功能变化后应同步更新；实际行为以当前代码和检查结果为准。
+
+## 1. 项目定位与当前结论
+
+- 仓库：`E:\dsh-taskboard-dev\kanban`，独立 Git 仓库；原插件位于同级 `E:\dsh-taskboard-dev\dsh-taskboard-dev`，不在本项目修改范围内。
+- 从 DSH 任务看板插件独立重写，面向个人电脑本地使用；前后端使用 TypeScript，不依赖 DSH 运行。
+- 已实现可用的网页看板、本地文件台账、受限 MCP 工具、附件和项目 Git diff；网页与 agent 共享同一台账。
+- **尚未接通 Codex 桌面客户端，也不能从看板启动 Codex 执行任务。** MCP 服务已做标准客户端集成测试，不等于已在 Codex 桌面端配置验证。
+- 模型选项仍是展示字段；Codex 会话关联、实际模型/权限回读和权限控制均未实现。当前不接入 Hermes，不使用 CLI 启动 Codex。
+
+## 2. 启动与日常使用
+
+环境：Node.js 24 或更新版本、npm；Git diff 另需本机可执行的 Git。技术栈为 React 19、Vite 7、TypeScript 5、官方 MCP SDK 和 Zod，具体版本以 `package-lock.json` 为准。
+
+```powershell
+cd E:\dsh-taskboard-dev\kanban
+npm install
+npm run dev
+```
+
+- 依赖已安装且未变更时直接运行 `npm run dev`；入口是 `server/main.ts`，由同一服务提供网页、人工 API 和 MCP。
+- 默认监听 `127.0.0.1:5173`；打开终端输出的完整配对地址。首次访问或服务重启后需重新配对；配对地址是人工管理凭证，不写入任务、文档或 Git，也不交给 agent。
+- 可通过 `KANBAN_PORT`（1–65534）、`KANBAN_DATA_DIR` 指定端口与数据目录；Vite HMR 使用相邻的 `端口 + 1`。同一数据目录只允许一个服务实例。
+- `npx vite`、`npm run preview` 只提供前端，不包含台账 API，不能用于操作任务。目前交付的是本地开发运行方式，未交付独立生产部署方案。
+- 使用流程：建立项目 → 新建任务并填写描述/清单、添加附件 → 执行与讨论 → 提交审查 → 人工审查 → 人工验收。
+
+## 3. 已完成的网页功能
+
+| 功能 | 当前支持 |
+| --- | --- |
+| 六队列 | 已保存、待办、进行中、待审查、待验收、已完成；显示数量和任务卡片 |
+| 新建与编辑 | 弹窗填写模型、项目、标题、紧急程度、描述、验收清单和附件；保存到已保存，或创建到待办 |
+| 任务操作 | 查看详情、编辑、拖动移卡、详情状态切换、删除确认；状态变化受审查/验收流程约束 |
+| 项目 | 新建项目，填写名称和本地目录；侧栏按项目切换。Git diff 需要已有仓库的绝对根目录 |
+| 检索与展示 | 看板/列表切换；按项目、紧急程度筛选；搜索任务编号、标题、描述；按创建时间、更新时间、紧急程度排序 |
+| 概览 | 展示任务总量、进行中、等待审查/验收及已完成数量 |
+| 验收清单 | 最多 30 项，每项最多 200 字；详情勾选，卡片显示进度；修改条件文字后重置该项勾选状态 |
+| 评论与动态 | 追加评论，查看创建、编辑、移卡、清单和审查验收记录；可单独筛选评论；展示 agent 来源及结构化反馈 |
+| 响应式导航 | 桌面顶栏左侧按钮收起/展开侧栏，收起后释放看板宽度；小屏使用抽屉导航。桌面折叠状态目前只保留在本次页面内 |
+| 保存反馈 | 保存期间锁定输入，显示成功/失败反馈；冲突和未知保存结果不会静默覆盖当前输入 |
+| 快捷键 | `N` 新建、`Ctrl/Cmd + K` 搜索、任务弹窗 `Ctrl/Cmd + Enter` 提交、`Esc` 关闭弹窗 |
+
+### 六队列与人工审批
+
+| 显示名称 | 状态值 | 流程含义 |
+| --- | --- | --- |
+| 已保存 | `saved` | 暂存想法，尚未安排 |
+| 待办 | `todo` | 已安排，等待执行 |
+| 进行中 | `in_progress` | 正在处理，可提交审查 |
+| 待审查 | `in_review` | 人工审查通过进入待验收；退回进入进行中 |
+| 待验收 | `in_acceptance` | 人工验收通过进入已完成；退回进入进行中 |
+| 已完成 | `done` | 已经人工验收完成 |
+
+拖放和状态下拉不能绕过审查/验收确认；待审查、待验收只能通过相应的通过或退回操作流转。退回必须填原因，通过意见选填。验收清单未全勾选时，验收通过需要人工额外明确确认。人工页面流程见 `moveTask`、`requestDecision`、`decideTask` 及 `TASK_DECISIONS`；agent 限制另由服务端强制执行，修改流程时需同时核对两处。
+
+## 4. 已完成的 agent 工具与边界
+
+入口：运行中服务的 `/mcp`，使用无状态 Streamable HTTP。人工在网页顶栏“Agent 工具”中按项目签发/撤销凭证；明文只显示一次，服务端保存摘要。人工网页配对会话与 agent Bearer 凭证分离。
+
+| MCP 工具 | 用途 |
+| --- | --- |
+| `taskboard_list` / `taskboard_get` | 分页查板、按项目/状态筛选、读取完整任务及版本 |
+| `taskboard_create` | 建到已保存或待办，填写初始描述、模型、紧急程度；不创建验收条件 |
+| `taskboard_update_title` | 修改已有标题；已完成任务禁止修改标题 |
+| `taskboard_move` | 按服务端状态白名单移卡 |
+| `taskboard_comment_add` / `taskboard_comments` | 追加评论、分页读取评论与执行反馈 |
+| `taskboard_execution_report` | 追加摘要、改动文件、验证命令/结果、剩余问题 |
+| `taskboard_attachments` / `taskboard_attachment_get` | 查询已授权任务附件、分段读取 base64 内容 |
+
+- agent 移卡仅允许：`saved → todo`、`todo → saved / in_progress`、`in_progress → todo / in_review`。待审查、待验收、已完成不允许 agent 移卡。
+- 不提供修改已有描述、验收条件、项目、模型、执行权限、历史记录的工具；不提供删卡、附件写入/删除、勾选验收、审查通过或验收通过工具。
+- 所有写入要求 `operationId`；重试同一操作必须复用。修改已有任务还要求 `expectedVersion`；项目范围、版本、字段和状态由服务端核验，额外字段会被拒绝。
+- 结构化验证结果 `passed / failed / not_run` 是 agent 自述，不能代替人工验收。业务凭证隔离不等于操作系统文件权限隔离。
+- 尚未自动修改 Codex 全局配置，也未配置真实 Codex 客户端。接入细节见 [agent-tools.md](agent-tools.md)。
+
+## 5. 附件与 Git diff
+
+- 附件：支持 PNG/JPEG/WebP/GIF、PDF、TXT/MD/LOG、CSV/JSON、DOC/DOCX/XLS/XLSX/PPT/PPTX、ZIP；每任务最多 10 个，单文件最多 20 MiB。
+- 新建/编辑时上传，保存任务后关联；详情可预览图片、下载文件。文件按随机 ID 存储，普通文件强制下载，基础文件签名检查不代表病毒扫描。
+- 移除附件并保存只解除关联；删卡和关闭未保存草稿不会物理清理上传文件，尚无孤立文件自动回收。agent 附件工具只读且受项目和任务关联限制。详见 [attachments.md](attachments.md)。
+- Git：任务详情打开“查看项目 Git diff”，显示分支、HEAD，区分已暂存、未暂存、未跟踪文件，提供增删统计、单文件文本差异及刷新。
+- **显示的是整个项目的当前工作区差异，不是本任务专属差异**；尚无任务执行基线。仅向人工网页开放，不提供 Git MCP 工具，不执行暂存、回滚、提交、合并。
+- Git 命令固定参数、不开 shell，禁用外部 diff/textconv 等转换；校验仓库根目录和文件来源，拒绝路径越界、Git 元数据及链接旁路。
+- 最多展示 500 个文件；单文件最多 128 KiB / 2000 行，超限明确提示；二进制不作普通文本预览，子模块不展开。详见 [git-diff.md](git-diff.md)。
+
+## 6. 数据、接口与保护机制
+
+- 默认数据目录 `.kanban/`：`board.json` 保存项目/任务/版本/操作回执；`agents.json` 保存凭证摘要和授权项目；`uploads/` 保存附件。备份前停止对应服务，再复制整个数据目录。
+- 台账串行写入，临时文件落盘后原子替换；网页检查看板 `revision`，agent 检查任务 `version`；最近 100 个操作保留去重回执。
+- 网页每两秒同步。保存失败不更新成功状态；未知结果先核对落盘回执，仍不能确认则暂停本页写入；其他页面删除任务时保留详情草稿供复制。
+- 新服务以空任务列表开始，保留预设项目；`createDemoBoard()` 中的演示任务不代表已经写入真实台账。`loadBoard()`/旧存储兼容代码也不代表当前网页仍以 localStorage 为主存储。
+- 旧 localStorage 键为 `kanban-web-board-v1`；在原浏览器、原来源可显式导入空台账，不自动导入，不删除原数据，禁止覆盖已有服务台账。
+- 服务仅监听本机；校验 Host/Origin，人工写接口要求会话及 CSRF，MCP 要求专属 Bearer。静态文件服务阻止公开台账、凭证、上传原文件和敏感目录。
+- 台账损坏时停止启动以避免覆盖。异常死进程锁可恢复；损坏 `service.lock` 或残留 `recovery.lock` 须先确认服务已停止再备份处理，不在运行中删锁。
+- 人工 API：`/api/session`、`/api/board`、`/api/import`、`/api/agents`、`/api/uploads`、任务附件下载路径及 `/api/projects/:id/git`；精确方法、字段与检查见 `server/http.ts`。
+
+## 7. 修改时先看哪些代码
+
+| 文件 | 职责/修改入口 |
+| --- | --- |
+| `src/data.ts` | 状态/模型/限制常量、Project/Task/BoardData、`validateBoard`、旧数据兼容 |
+| `src/App.tsx` | 主页面；TaskForm/TaskDetail/TaskDecisionForm/TaskDiscussion/ProjectForm；`commit`、`moveTask`、`requestDecision`、`decideTask`、`saveTask` 和侧栏状态 |
+| `src/styles.css` | 页面、弹窗、看板、桌面折叠及小屏样式 |
+| `src/api.ts`、`src/api-response.ts` | 配对、会话、网页请求、响应类型/JSON 异常提示 |
+| `src/AgentSettings.tsx`、`src/Attachments.tsx` | 凭证授权面板、附件上传/预览/下载 |
+| `src/GitDiff.tsx`、`src/git-types.ts` | Git diff 弹窗与前后端共享类型 |
+| `server/main.ts`、`server/web.ts` | 本地服务入口、Vite 中间件、敏感目录静态访问保护 |
+| `server/http.ts` | HTTP 路由、人工认证、CSRF、MCP 分流 |
+| `server/store.ts` | BoardStore：锁、串行队列、版本检查、原子落盘和去重 |
+| `server/agents.ts`、`server/mcp.ts` | 凭证管理、工具 schema、项目/字段/状态限制及 MCP 传输 |
+| `server/attachments.ts`、`server/git.ts` | 附件存储/校验/下载，Git 只读命令及路径限制 |
+
+数据链路：网页组件 → `src/api.ts` → `server/http.ts` → `BoardStore`；MCP 客户端 → `/mcp` → 凭证验证 → `handleMcp` → `executeAgentTool` → 同一个 `BoardStore`。附件正文和 Git diff 另由对应模块按授权读取。
+
+## 8. 已做检查、近期修复和提交
+
+- 最近一次完整回归（2026-11-23）：`node --test --test-isolation=none tests/*.test.ts`，17 项通过。覆盖文件为 `board`、`agent`、`attachments`、`git`、`web`、`api-response` 六个测试文件。
+- 已做浏览器检查：独立测试数据的建卡、刷新恢复、清单/评论/审查验收、附件上传预览下载、Git diff；近期在原页面检查配对恢复、桌面折叠/键盘展开与小屏抽屉。具体证据及未覆盖项见 [implementation-queue.md](implementation-queue.md)。
+- 最近修复：旧纯 Vite 服务把 `/api/session` 回退为 HTML，导致 `Unexpected token '<'`；正确入口为 `npm run dev`，现在对非 JSON/损坏 JSON 提供明确提示。服务重启后的配对失效是预期行为。
+- 未运行类型检查或生产构建；上述历史测试不代表未来修改自动通过。本次整理文档没有重新运行测试。`npm test` 是测试命令；`npm run build` 同时执行类型检查与 Vite 构建，须用户明确要求后执行。
+- 主要提交：`6cf0f10` 本地台账；`c899e41` MCP；`0c68ccc` 附件；`67ad206` Codex 阻塞说明；`bb1de03` Git diff；`249152f` 接口报错；`ebfda28` 侧栏折叠。
+
+## 9. 未完成事项与下次接手约定
+
+- K-001、K-002、K-003、K-005 已完成；K-004 仍阻塞：未验证满足“不用 CLI”、桌面会话可见、自动执行、真实会话 ID 和生效权限回读的正式外部通道。历史核验见 [codex-session-integration.md](codex-session-integration.md)，继续该项时应重新核验能力，不能把历史限制视为永久结论。
+- 未实现：真实模型执行、Codex 权限设置、会话关联、任务执行基线、附件孤立文件回收、Git 写操作；不要用展示字段或模拟结果宣称完成。
+- 仅在 `kanban` 仓库按本次需求修改，先读相关代码；保留用户数据和未提交改动，不顺手重构。业务变化后同步更新本文与相关专题文档。
+- 延续此前约定，功能检查通过后单独提交，不自动 push；依赖、`.kanban/`、`.preview/`、缓存、密钥和构建产物不提交。详细忽略规则见 `.gitignore`；没有明确指令不执行编译/构建。
+
+新会话可直接使用：**“请先阅读 `kanban/docs/project-handoff.md` 和适用的 AGENTS.md，再核对 Git 状态及本次涉及的源码。保持现有人工/agent 边界，不用 CLI 启动 Codex，不自动编译构建。本次需要修改：……”**

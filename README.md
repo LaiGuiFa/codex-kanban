@@ -2,6 +2,8 @@
 
 独立的 TypeScript + React 任务看板。使用本地 TypeScript 服务保存台账，不依赖 DSH。尚未连接 Codex 或模型执行服务。
 
+新会话接手请先读：[已完成功能与项目交接说明](docs/project-handoff.md)，包含当前功能、权限边界、代码入口、验证记录和未完成事项。
+
 ## 本地启动
 
 需要 Node.js 24 或更新版本（直接运行 TypeScript）。
