@@ -364,6 +364,10 @@ select option {
   padding: 0 27px 18px;
 }
 .topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: #fafbf9;
   height: 65px;
   display: flex;
   align-items: center;
