@@ -2205,7 +2205,7 @@ select option {
   z-index: 3;
 }
 .task-modal .modal-footer,
-.detail-modal > .modal-footer {
+.detail-modal > .modal-fields > .modal-footer {
   position: sticky;
   bottom: 0;
   z-index: 3;
@@ -2224,4 +2224,7 @@ select option {
   .checklist-editor {
     padding: 10px;
   }
+}
+.modal-fields {
+  display: contents;
 }

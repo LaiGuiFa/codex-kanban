@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import {
   ArrowDown,
   ArrowDownWideNarrow,
@@ -36,7 +36,6 @@ import {
 } from 'lucide-react'
 import {
   loadBoard,
-  saveBoard,
   STATUSES,
   MODELS,
   URGENCIES,
@@ -54,6 +53,7 @@ import {
   type TaskDecision,
   type Urgency,
 } from './data'
+import { boardRequest, BoardRequestError } from './api'
 
 const STATUS_ICONS = {
   saved: Inbox,
@@ -66,6 +66,7 @@ const STATUS_ICONS = {
 const DRAG_TYPE = 'application/x-kanban-task'
 type View = 'board' | 'list'
 type Sort = 'created' | 'updated' | 'urgency'
+const SavingContext = createContext(false)
 
 function relativeTime(time: number): string {
   const minutes = Math.max(0, Math.floor((Date.now() - time) / 60_000))
@@ -100,14 +101,18 @@ function Modal({
   onClose,
   className = '',
   feedback,
+  unavailable = false,
 }: {
   children: ReactNode
   title: string
   onClose: () => void
   className?: string
   feedback?: string
+  unavailable?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const saving = useContext(SavingContext)
+  const [copyMessage, setCopyMessage] = useState('')
   const titleId = useId()
   useEffect(() => {
     const dialog = ref.current!
@@ -120,8 +125,10 @@ function Modal({
       ref={ref}
       className={`modal ${className}`}
       aria-labelledby={titleId}
-      onCancel={onClose}
+      aria-busy={saving}
+      onCancel={(e) => { if (saving) e.preventDefault(); else onClose() }}
       onClick={(e) => {
+        if (saving) return
         if (e.target === e.currentTarget) {
           const r = e.currentTarget.getBoundingClientRect()
           if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)
@@ -134,7 +141,7 @@ function Modal({
           <div className="eyebrow">KANBAN WORKSPACE</div>
           <h2 id={titleId}>{title}</h2>
         </div>
-        <button className="icon-button close-button" aria-label="关闭弹窗" onClick={onClose}>
+        <button className="icon-button close-button" aria-label="关闭弹窗" onClick={onClose} disabled={saving}>
           <X size={20} />
         </button>
       </header>
@@ -143,7 +150,17 @@ function Modal({
           {feedback}
         </div>
       )}
-      {children}
+      {unavailable && (
+        <div className="modal-feedback">
+          <button className="button secondary" onClick={async () => {
+            const text = Array.from(ref.current?.querySelectorAll('textarea') ?? []).map((input) => input.value).filter(Boolean).join('\n\n')
+            try { await navigator.clipboard.writeText(text); setCopyMessage(text ? '草稿已复制' : '没有未提交的文字草稿') }
+            catch { setCopyMessage('无法写入剪贴板；请保留此窗口并使用鼠标选择草稿。') }
+          }}>复制草稿</button>
+          <span role="status">{copyMessage}</span>
+        </div>
+      )}
+      <fieldset className="modal-fields" disabled={saving || unavailable}>{children}</fieldset>
     </dialog>
   )
 }
@@ -388,7 +405,7 @@ function TaskDecisionForm({
 }: {
   task: Task
   decision: TaskDecision
-  onSubmit: (note: string, allowIncomplete: boolean) => boolean
+  onSubmit: (note: string, allowIncomplete: boolean) => Promise<boolean>
   onCancel: () => void
 }) {
   const [note, setNote] = useState('')
@@ -407,7 +424,7 @@ function TaskDecisionForm({
     <form
       className="decision-form"
       aria-label={`${action.label}操作`}
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault()
         if (action.needsReason && !note.trim()) {
           setError('请填写退回原因，说明需要修改的内容。')
@@ -417,7 +434,7 @@ function TaskDecisionForm({
           setError(`还有 ${unchecked} 项验收条件未完成，请先完成清单或勾选确认。`)
           return
         }
-        onSubmit(note.trim(), allowIncomplete)
+        await onSubmit(note.trim(), allowIncomplete)
       }}
     >
       <label className="field">
@@ -458,7 +475,7 @@ function TaskDecisionForm({
   )
 }
 
-function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: string) => boolean }) {
+function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: string) => Promise<boolean> }) {
   const [body, setBody] = useState('')
   const [error, setError] = useState('')
   const [commentsOnly, setCommentsOnly] = useState(false)
@@ -472,10 +489,10 @@ function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: str
           <button type="button" aria-pressed={commentsOnly} onClick={() => setCommentsOnly(true)}>仅评论</button>
         </div>
       </div>
-      <form className="comment-composer" aria-label="发表评论" onSubmit={(e) => {
+      <form className="comment-composer" aria-label="发表评论" onSubmit={async (e) => {
         e.preventDefault()
         if (!body.trim()) { setError('评论不能为空，请填写内容。'); return }
-        if (onComment(body.trim())) { setBody(''); setError('') }
+        if (await onComment(body.trim())) { setBody(''); setError('') }
       }}>
         <label className="field">
           <span>补充说明<small>{body.length.toLocaleString()}/{MAX_COMMENT_TEXT.toLocaleString()}</small></span>
@@ -488,7 +505,7 @@ function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: str
           />
         </label>
         <div className="comment-composer-footer">
-          <span>评论和操作记录随任务保存在当前浏览器。</span>
+          <span>评论和操作记录随任务保存在本机台账。</span>
           <button className="button secondary" type="submit"><Send size={13} />发表评论</button>
         </div>
         {error && <p className="form-error" role="alert">{error}</p>}
@@ -522,6 +539,7 @@ function TaskDetail({
   onMove,
   onDelete,
   feedback,
+  unavailable,
   decision,
   onRequestDecision,
   onCancelDecision,
@@ -536,12 +554,13 @@ function TaskDetail({
   onMove: (status: Status) => void
   onDelete: () => void
   feedback?: string
+  unavailable?: boolean
   decision: TaskDecision | null
   onRequestDecision: (decision: TaskDecision) => void
   onCancelDecision: () => void
-  onDecide: (note: string, allowIncomplete: boolean) => boolean
+  onDecide: (note: string, allowIncomplete: boolean) => Promise<boolean>
   onToggleChecklist: (itemId: string) => void
-  onComment: (body: string) => boolean
+  onComment: (body: string) => Promise<boolean>
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const status = STATUSES.find((s) => s.id === task.status)!
@@ -549,7 +568,7 @@ function TaskDetail({
   const checked = task.checklist.filter((item) => item.checked).length
   const waiting = task.status === 'in_review' || task.status === 'in_acceptance'
   return (
-    <Modal title="任务详情" onClose={onClose} className="detail-modal" feedback={feedback}>
+    <Modal title="任务详情" onClose={onClose} className="detail-modal" feedback={feedback} unavailable={unavailable}>
       <div className="modal-body detail-body">
         <div className="detail-topline">
           <span className="task-id">{task.id}</span>
@@ -824,7 +843,15 @@ function TaskCard({
 
 export function App() {
   const [initial] = useState(loadBoard)
-  const [data, setData] = useState<BoardData>(initial.data)
+  const [data, setData] = useState<BoardData>(() => ({ ...initial.data, tasks: [], nextNumber: 1 }))
+  const [connected, setConnected] = useState(false)
+  const [serviceError, setServiceError] = useState('正在连接本地台账…')
+  const [hasLegacyData] = useState(() => {
+    try { return localStorage.getItem('kanban-web-board-v1') !== null } catch { return false }
+  })
+  const writing = useRef(false)
+  const uncertainWrite = useRef(false)
+  const [saving, setSaving] = useState(false)
   const [projectId, setProjectId] = useState('all')
   const [urgency, setUrgency] = useState<'all' | Urgency>('all')
   const [query, setQuery] = useState('')
@@ -840,7 +867,10 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
   const activeProject = data.projects.find((p) => p.id === projectId)
-  const detail = data.tasks.find((t) => t.id === detailId)
+  const liveDetail = data.tasks.find((t) => t.id === detailId)
+  const detailSnapshot = useRef<Task | undefined>(undefined)
+  if (liveDetail) detailSnapshot.current = liveDetail
+  const detail = liveDetail ?? (detailSnapshot.current?.id === detailId ? detailSnapshot.current : undefined)
   const projectTasks = data.tasks.filter((t) => projectId === 'all' || t.projectId === projectId)
   const done = projectTasks.filter((t) => t.status === 'done').length
   const active = projectTasks.filter((t) => t.status === 'in_progress').length
@@ -863,6 +893,25 @@ export function App() {
           : b.createdAt - a.createdAt,
     )
 
+  useEffect(() => {
+    let active = true
+    const sync = async () => {
+      if (writing.current) return
+      try {
+        const next = await boardRequest()
+        if (active && !writing.current) {
+          setData((current) => (next.revision ?? 0) >= (current.revision ?? -1) ? next : current)
+          setConnected(!uncertainWrite.current)
+          if (!uncertainWrite.current) setServiceError('')
+        }
+      } catch (error) {
+        if (active) { setConnected(false); setServiceError(error instanceof Error ? error.message : '无法连接本地服务，修改暂停。') }
+      }
+    }
+    void sync()
+    const timer = setInterval(() => { void sync() }, 2000)
+    return () => { active = false; clearInterval(timer) }
+  }, [])
   useEffect(() => {
     if (!toast || toast.error) return
     const timer = setTimeout(() => setToast(null), 3_500)
@@ -893,19 +942,39 @@ export function App() {
     return () => window.removeEventListener('keydown', handler)
   }, [form, detailId, projectForm])
 
-  const commit = (next: BoardData, message: string): boolean => {
-    if (initial.error) {
-      setToast({ text: initial.error, error: true })
+  const commit = async (next: BoardData, message: string, importing = false): Promise<boolean> => {
+    if (!connected || writing.current) {
+      setToast({ text: writing.current ? '正在保存，请稍候。' : '本地服务未连接，修改尚未保存。', error: true })
       return false
     }
+    writing.current = true
+    setSaving(true)
+    const operationId = crypto.randomUUID()
     try {
-      saveBoard(next)
-      setData(next)
+      const saved = await boardRequest(importing ? '/api/import' : '/api/board', { expectedRevision: data.revision ?? 0, board: next, operationId })
+      setData(saved)
       setToast({ text: message })
       return true
-    } catch {
-      setToast({ text: '保存失败，请检查浏览器存储权限或空间。此次修改尚未保存。', error: true })
+    } catch (error) {
+      try {
+        const current = await boardRequest()
+        setData(current)
+        if (current.operations?.includes(operationId)) {
+          setToast({ text: message })
+          return true
+        }
+      } catch { /* 回执未知时保留草稿，暂停写入，防止重复建卡或追加评论。 */ }
+      if (!(error instanceof BoardRequestError) || error.status >= 500) {
+        uncertainWrite.current = true
+        setConnected(false)
+        const message = '保存结果未确认。请刷新页面核对最新台账后再操作，避免重复提交。'
+        setServiceError(message)
+        setToast({ text: message, error: true })
+      } else setToast({ text: error.message, error: true })
       return false
+    } finally {
+      writing.current = false
+      setSaving(false)
     }
   }
 
@@ -919,7 +988,7 @@ export function App() {
     setDecision({ taskId: task.id, kind })
   }
 
-  const moveTask = (id: string, status: Status) => {
+  const moveTask = async (id: string, status: Status) => {
     const task = data.tasks.find((t) => t.id === id)
     if (!task || task.status === status) return
     // 拖放与下拉选择同样进入审查/验收确认，不能绕过意见和清单提示。
@@ -934,13 +1003,13 @@ export function App() {
     const fromLabel = STATUSES.find((s) => s.id === task.status)!.label
     const toLabel = STATUSES.find((s) => s.id === status)!.label
     const next = taskWithActivity({ ...task, status }, 'status', `任务从「${fromLabel}」移至「${toLabel}」。`)
-    if (commit(
+    if (await commit(
       { ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) },
       `已移至「${STATUSES.find((s) => s.id === status)!.label}」`,
     )) setDecision(null)
   }
 
-  const decideTask = (id: string, kind: TaskDecision, note: string, allowIncomplete: boolean): boolean => {
+  const decideTask = async (id: string, kind: TaskDecision, note: string, allowIncomplete: boolean): Promise<boolean> => {
     const task = data.tasks.find((t) => t.id === id)
     const action = TASK_DECISIONS[kind]
     if (!task || task.status !== action.from) {
@@ -959,7 +1028,7 @@ export function App() {
     const target = STATUSES.find((s) => s.id === action.to)!.label
     const text = `${action.label}，移至「${target}」。${note.trim() ? `\n${note.trim()}` : ''}${kind === 'acceptance_pass' && unchecked > 0 ? `\n人工确认：仍有 ${unchecked} 项验收条件未完成。` : ''}`
     const next = taskWithActivity({ ...task, status: action.to }, action.from === 'in_review' ? 'review' : 'acceptance', text)
-    if (!commit({ ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) }, `${action.label}，已移至「${target}」`)) return false
+    if (!await commit({ ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) }, `${action.label}，已移至「${target}」`)) return false
     setDecision(null)
     return true
   }
@@ -975,23 +1044,27 @@ export function App() {
     commit({ ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) }, '验收清单已保存')
   }
 
-  const addComment = (id: string, body: string): boolean => {
+  const addComment = async (id: string, body: string): Promise<boolean> => {
     const task = data.tasks.find((t) => t.id === id)
     if (!task || !body.trim() || body.length > MAX_COMMENT_TEXT) return false
     const next = taskWithActivity(task, 'comment', body.trim())
     return commit({ ...data, tasks: data.tasks.map((t) => t.id === id ? next : t) }, '评论已保存')
   }
 
-  const saveTask = (draft: TaskDraft, status: Status) => {
+  const saveTask = async (draft: TaskDraft, status: Status) => {
     if (!data.projects.some((p) => p.id === draft.projectId)) return
     const now = Date.now()
     if (form?.task) {
+      if (data.tasks.find((t) => t.id === form.task!.id)?.version !== form.task.version) {
+        setToast({ text: '任务在编辑期间已更新，请保留输入并重新打开最新任务后修改。', error: true })
+        return
+      }
       const next = {
         ...data,
         tasks: data.tasks.map((t) => (t.id === form.task!.id
           ? taskWithActivity({ ...t, ...draft }, 'updated', '保存了任务内容与验收清单。', now) : t)),
       }
-      if (commit(next, '任务修改已保存')) setForm(null)
+      if (await commit(next, '任务修改已保存')) setForm(null)
     } else {
       // ID 分配时避开已有记录，确保删除与重新创建不会误关联任务。
       let number = data.nextNumber
@@ -1005,7 +1078,7 @@ export function App() {
         activity: [],
       }, 'created', `创建任务，进入「${STATUSES.find((s) => s.id === status)!.label}」。`, now)
       if (
-        commit(
+        await commit(
           { ...data, tasks: [task, ...data.tasks], nextNumber: number + 1 },
           status === 'saved' ? '任务已保存，稍后再安排' : '任务已创建',
         )
@@ -1027,6 +1100,7 @@ export function App() {
     setUrgency('all')
   }
   return (
+    <SavingContext.Provider value={saving}>
     <div className="app-shell">
       {sidebarOpen && (
         <button className="sidebar-scrim" aria-label="关闭导航" onClick={() => setSidebarOpen(false)} />
@@ -1107,7 +1181,7 @@ export function App() {
             <p>从一个想法，到一件完成的事。</p>
             <span>
               <i />
-              数据保存在当前浏览器
+              数据保存在本机台账
             </span>
           </div>
           <div className="sidebar-profile">
@@ -1320,9 +1394,15 @@ export function App() {
               拖动卡片可调整状态
             </span>
           </div>
-          {initial.error && (
+          {serviceError && (
             <div className="storage-warning" role="alert">
-              {initial.error}
+              {serviceError}
+            </div>
+          )}
+          {connected && data.revision === 0 && hasLegacyData && (
+            <div className="storage-warning" role="status">
+              {initial.error ? '浏览器旧数据无法读取，原始数据已保留。' : `发现 ${initial.data.tasks.length} 项旧浏览器任务，可导入到本机台账，原数据仍保留。`}
+              {!initial.error && <button className="button secondary" onClick={() => { void commit(initial.data, '旧任务已导入，浏览器原数据仍保留', true) }}>导入旧任务</button>}
             </div>
           )}
           {view === 'board' ? (
@@ -1477,7 +1557,7 @@ export function App() {
         </section>
         <div className="page-footnote">
           <HardDrive size={12} />
-          仅保存在当前浏览器 · 演示项目与模型 · 尚未连接执行工具
+          保存在本机台账 · 每两秒同步 · 尚未连接执行工具
         </div>
       </main>
 
@@ -1497,6 +1577,7 @@ export function App() {
         <TaskDetail
           key={detail.id}
           task={detail}
+          unavailable={!liveDetail}
           project={data.projects.find((p) => p.id === detail.projectId)}
           onClose={() => { setDetailId(null); setDecision(null) }}
           onEdit={() => {
@@ -1509,12 +1590,12 @@ export function App() {
           onRequestDecision={(kind) => requestDecision(detail, kind)}
           onCancelDecision={() => setDecision(null)}
           onDecide={(note, allowIncomplete) => decision?.taskId === detail.id
-            ? decideTask(detail.id, decision.kind, note, allowIncomplete) : false}
+            ? decideTask(detail.id, decision.kind, note, allowIncomplete) : Promise.resolve(false)}
           onToggleChecklist={(itemId) => toggleChecklist(detail.id, itemId)}
           onComment={(body) => addComment(detail.id, body)}
-          feedback={toast?.error ? toast.text : undefined}
-          onDelete={() => {
-            if (commit({ ...data, tasks: data.tasks.filter((t) => t.id !== detail.id) }, '任务已删除')) {
+          feedback={!liveDetail ? '任务已在其他页面删除。当前草稿仍保留，请复制需要的内容后关闭。' : toast?.error ? toast.text : undefined}
+          onDelete={async () => {
+            if (await commit({ ...data, tasks: data.tasks.filter((t) => t.id !== detail.id) }, '任务已删除')) {
               setDetailId(null)
               setDecision(null)
             }
@@ -1525,7 +1606,7 @@ export function App() {
         <ProjectForm
           onClose={() => setProjectForm(false)}
           feedback={toast?.error ? toast.text : undefined}
-          onSave={(name, path) => {
+          onSave={async (name, path) => {
             if (data.projects.some((p) => p.name === name)) {
               setToast({ text: '已有同名项目，请使用其他名称。', error: true })
               return
@@ -1536,7 +1617,7 @@ export function App() {
               path,
               color: ['#35967c', '#9981c3', '#c29759', '#648bc5'][data.projects.length % 4],
             }
-            if (commit({ ...data, projects: [...data.projects, project] }, '项目已创建')) {
+            if (await commit({ ...data, projects: [...data.projects, project] }, '项目已创建')) {
               setProjectForm(false)
               selectProject(project.id)
               resetFilters()
@@ -1554,6 +1635,7 @@ export function App() {
         </div>
       )}
     </div>
+    </SavingContext.Provider>
   )
 }
 

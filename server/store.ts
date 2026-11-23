@@ -1,0 +1,126 @@
+import { link, mkdir, open, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { createDemoBoard, validateBoard, type BoardData } from '../src/data.ts'
+
+export class BoardError extends Error {
+  status: number
+  code: string
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+export class BoardStore {
+  private data: BoardData
+  private directory: string
+  private queue: Promise<unknown> = Promise.resolve()
+  private lock: string
+  private closed = false
+
+  private constructor(directory: string, data: BoardData, lock: string) {
+    this.directory = directory
+    this.data = data
+    this.lock = lock
+  }
+
+  static async open(directory: string): Promise<BoardStore> {
+    await mkdir(directory, { recursive: true })
+    const lock = join(directory, 'service.lock')
+    // 先完整写入候选锁，再原子建立硬链接，崩溃不会留下空锁阻止重启。
+    const candidate = join(directory, `service-${randomUUID()}.lock`)
+    await writeFile(candidate, JSON.stringify({ pid: process.pid }), { flag: 'wx' })
+    let acquired = false
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { await link(candidate, lock); acquired = true; break }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+        // 恢复者必须互斥，并在取得恢复锁后重新检查 PID，不能删除另一实例的新锁。
+        const recovery = join(directory, 'recovery.lock')
+        try { await mkdir(recovery) }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('台账锁正在恢复；若异常退出遗留 recovery.lock，请确认无服务运行后移除该空目录。')
+          throw error
+        }
+        try {
+          let held: { pid: number }
+          try { held = JSON.parse(await readFile(lock, 'utf8')) }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw new Error('锁文件损坏，请确认无其他服务后备份并移除 service.lock。') }
+          if (!Number.isSafeInteger(held.pid) || held.pid < 1) throw new Error('锁文件无效，请人工检查。')
+          try { process.kill(held.pid, 0); throw new Error('本地台账已被其他服务占用。') }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+          await unlink(lock)
+          try { await link(candidate, lock); acquired = true; break }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+        } finally { await rmdir(recovery) }
+      }
+      if (!acquired) throw new Error('无法取得本地台账锁，请稍后重试。')
+    } finally { await unlink(candidate) }
+    try {
+      const file = join(directory, 'board.json')
+      let data: BoardData
+      try {
+        data = validateBoard(JSON.parse(await readFile(file, 'utf8')))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('本地台账无法读取，已停止服务以避免覆盖原数据。', { cause: error })
+        data = { ...createDemoBoard(), tasks: [], nextNumber: 1, revision: 0 }
+      }
+      return new BoardStore(directory, { ...data, revision: data.revision ?? 0 }, lock)
+    } catch (error) {
+      await unlink(lock)
+      throw error
+    }
+  }
+
+  snapshot(): BoardData { return structuredClone(this.data) }
+
+  // 版本检查与修改放在同一个串行队列，先落盘成功，再替换内存快照。
+  mutate(expectedRevision: number, update: (draft: BoardData) => void, operationId?: string): Promise<BoardData> {
+    const result = this.queue.then(async () => {
+      if (this.closed) throw new BoardError(503, 'closed', '台账服务已关闭。')
+      if (operationId && this.data.operations?.includes(operationId)) return this.snapshot()
+      if (expectedRevision !== this.data.revision) throw new BoardError(409, 'conflict', '看板已被其他操作更新，请刷新后重试；当前输入仍保留。')
+      const draft = this.snapshot()
+      update(draft)
+      const next = validateBoard(draft)
+      next.revision = this.data.revision! + 1
+      next.operations = [...(this.data.operations ?? []), ...(operationId ? [operationId] : [])].slice(-100)
+      for (const task of next.tasks) {
+        const previous = this.data.tasks.find((entry) => entry.id === task.id)
+        const same = previous && JSON.stringify({ ...previous, version: 0 }) === JSON.stringify({ ...task, version: 0 })
+        task.version = previous ? (previous.version ?? 1) + (same ? 0 : 1) : 1
+      }
+      const temporary = join(this.directory, `board-${randomUUID()}.tmp`)
+      try {
+        const file = await open(temporary, 'wx')
+        try { await file.writeFile(JSON.stringify(next, null, 2)); await file.sync() } finally { await file.close() }
+        await rename(temporary, join(this.directory, 'board.json'))
+      } finally {
+        await unlink(temporary).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
+      }
+      this.data = next
+      return this.snapshot()
+    })
+    this.queue = result.catch(() => undefined)
+    return result
+  }
+
+  replace(expectedRevision: number, value: unknown, importing = false, operationId?: string): Promise<BoardData> {
+    let next: BoardData
+    try { next = validateBoard(value) }
+    catch { throw new BoardError(400, 'invalid_board', '台账格式无效，修改未保存。') }
+    return this.mutate(expectedRevision, (draft) => {
+      if (importing && (draft.revision !== 0 || draft.tasks.length > 0)) throw new BoardError(409, 'already_initialized', '服务端已有数据，不能覆盖导入；原浏览器数据仍保留。')
+      Object.assign(draft, next)
+    }, operationId)
+  }
+
+  async close() {
+    if (this.closed) return
+    this.closed = true
+    await this.queue
+    await unlink(this.lock)
+  }
+}

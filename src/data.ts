@@ -57,6 +57,7 @@ export interface TaskActivity {
   createdAt: number
 }
 export interface Task {
+  version?: number
   id: string
   title: string
   description: string
@@ -71,6 +72,8 @@ export interface Task {
 }
 export interface BoardData {
   version: 1
+  revision?: number
+  operations?: string[]
   tasks: Task[]
   projects: Project[]
   nextNumber: number
@@ -227,76 +230,60 @@ export function createDemoBoard(): BoardData {
 
 const STORAGE_KEY = 'kanban-web-board-v1'
 
+export function validateBoard(value: unknown): BoardData {
+  const data = value as BoardData
+  if (!data || data.version !== 1 || !Array.isArray(data.projects) || !Array.isArray(data.tasks) ||
+    !Number.isSafeInteger(data.nextNumber) || data.nextNumber < 1 ||
+    (data.revision !== undefined && (!Number.isSafeInteger(data.revision) || data.revision < 0))) throw new Error('invalid board')
+  if (data.operations !== undefined && (!Array.isArray(data.operations) || data.operations.length > 100 ||
+    data.operations.some((id) => typeof id !== 'string' || !/^[\da-f-]{36}$/i.test(id)))) throw new Error('invalid operations')
+  const projects = new Set<string>()
+  for (const p of data.projects) {
+    if (!p || typeof p.id !== 'string' || !p.id || projects.has(p.id) ||
+      typeof p.name !== 'string' || !p.name.trim() || p.name.length > 40 ||
+      typeof p.path !== 'string' || p.path.length > 1000 || typeof p.color !== 'string' ||
+      !/^#[0-9a-f]{6}$/i.test(p.color)) throw new Error('invalid project')
+    projects.add(p.id)
+  }
+  const ids = new Set<string>()
+  const tasks = data.tasks.map((t) => {
+    if (!t || typeof t.id !== 'string' || !t.id || ids.has(t.id) ||
+      typeof t.title !== 'string' || !t.title.trim() || t.title.length > 100 ||
+      typeof t.description !== 'string' || t.description.length > 10_000 || !projects.has(t.projectId) ||
+      !MODELS.some((m) => m.id === t.modelId) || !Object.hasOwn(URGENCIES, t.urgency) ||
+      !STATUSES.some((s) => s.id === t.status) || !Number.isFinite(t.createdAt) || !Number.isFinite(t.updatedAt) ||
+      !Number.isFinite(new Date(t.createdAt).getTime()) || !Number.isFinite(new Date(t.updatedAt).getTime()) ||
+      (t.version !== undefined && (!Number.isSafeInteger(t.version) || t.version < 1))) throw new Error('invalid task')
+    const checklist = t.checklist === undefined ? [] : t.checklist
+    const activity = t.activity === undefined ? [] : t.activity
+    if (!Array.isArray(checklist) || checklist.length > MAX_CHECKLIST_ITEMS || !Array.isArray(activity)) throw new Error('invalid task details')
+    const itemIds = new Set<string>()
+    for (const item of checklist) {
+      if (!item || typeof item.id !== 'string' || !item.id || itemIds.has(item.id) ||
+        typeof item.text !== 'string' || !item.text.trim() || item.text.length > MAX_CHECKLIST_TEXT ||
+        typeof item.checked !== 'boolean') throw new Error('invalid checklist')
+      itemIds.add(item.id)
+    }
+    const eventIds = new Set<string>()
+    for (const event of activity) {
+      if (!event || typeof event.id !== 'string' || !event.id || eventIds.has(event.id) ||
+        !Object.hasOwn(ACTIVITY_LABELS, event.kind) || typeof event.text !== 'string' || !event.text.trim() ||
+        !Number.isFinite(event.createdAt) || !Number.isFinite(new Date(event.createdAt).getTime())) throw new Error('invalid activity')
+      eventIds.add(event.id)
+    }
+    ids.add(t.id)
+    return { ...t, checklist, activity }
+  })
+  return { ...data, tasks }
+}
+
 // 数据集中保存，读取时校验引用与状态，避免损坏数据使页面无法打开。
 export function loadBoard(): { data: BoardData; error?: string } {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return { data: createDemoBoard() }
-    const data = JSON.parse(raw) as BoardData
-    if (
-      data.version !== 1 ||
-      !Array.isArray(data.projects) ||
-      !Array.isArray(data.tasks) ||
-      !Number.isSafeInteger(data.nextNumber) ||
-      data.nextNumber < 1
-    )
-      throw new Error('invalid board')
-    const projects = new Set<string>()
-    for (const p of data.projects) {
-      if (
-        !p ||
-        typeof p.id !== 'string' ||
-        !p.id ||
-        projects.has(p.id) ||
-        typeof p.name !== 'string' ||
-        typeof p.path !== 'string' ||
-        typeof p.color !== 'string'
-      )
-        throw new Error('invalid project')
-      projects.add(p.id)
-    }
-    const ids = new Set<string>()
-    const tasks: Task[] = []
-    for (const t of data.tasks) {
-      if (
-        !t ||
-        typeof t.id !== 'string' ||
-        !t.id ||
-        ids.has(t.id) ||
-        typeof t.title !== 'string' ||
-        typeof t.description !== 'string' ||
-        !projects.has(t.projectId) ||
-        !MODELS.some((m) => m.id === t.modelId) ||
-        !Object.hasOwn(URGENCIES, t.urgency) ||
-        !STATUSES.some((s) => s.id === t.status) ||
-        !Number.isFinite(t.createdAt) ||
-        !Number.isFinite(t.updatedAt)
-      )
-        throw new Error('invalid task')
-      // 旧版任务缺少新增字段时只在内存中补全，不覆盖原存储或虚构历史。
-      const checklist = t.checklist === undefined ? [] : t.checklist
-      const activity = t.activity === undefined ? [] : t.activity
-      if (!Array.isArray(checklist) || checklist.length > MAX_CHECKLIST_ITEMS || !Array.isArray(activity))
-        throw new Error('invalid task details')
-      const itemIds = new Set<string>()
-      for (const item of checklist) {
-        if (!item || typeof item.id !== 'string' || !item.id || itemIds.has(item.id) ||
-          typeof item.text !== 'string' || !item.text.trim() || item.text.length > MAX_CHECKLIST_TEXT ||
-          typeof item.checked !== 'boolean') throw new Error('invalid checklist')
-        itemIds.add(item.id)
-      }
-      const eventIds = new Set<string>()
-      for (const event of activity) {
-        if (!event || typeof event.id !== 'string' || !event.id || eventIds.has(event.id) ||
-          !Object.hasOwn(ACTIVITY_LABELS, event.kind) || typeof event.text !== 'string' ||
-          !event.text.trim() || !Number.isFinite(event.createdAt) ||
-          !Number.isFinite(new Date(event.createdAt).getTime())) throw new Error('invalid activity')
-        eventIds.add(event.id)
-      }
-      ids.add(t.id)
-      tasks.push({ ...t, checklist, activity })
-    }
-    return { data: { ...data, tasks } }
+    return { data: validateBoard(JSON.parse(raw)) }
+
   } catch {
     return {
       data: createDemoBoard(),
