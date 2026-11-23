@@ -25,6 +25,8 @@ import {
   ListChecks,
   MessageSquare,
   Monitor,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Plus,
   Search,
@@ -877,6 +879,7 @@ export function App() {
   const [dropStatus, setDropStatus] = useState<Status | null>(null)
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
   const activeProject = data.projects.find((p) => p.id === projectId)
   const liveDetail = data.tasks.find((t) => t.id === detailId)
@@ -1113,11 +1116,11 @@ export function App() {
   }
   return (
     <SavingContext.Provider value={saving}>
-    <div className="app-shell">
+    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       {sidebarOpen && (
         <button className="sidebar-scrim" aria-label="关闭导航" onClick={() => setSidebarOpen(false)} />
       )}
-      <aside className={`sidebar ${sidebarOpen ? 'sidebar-open' : ''}`}>
+      <aside id="workspace-sidebar" className={`sidebar ${sidebarOpen ? 'sidebar-open' : ''}`}>
         <a
           className="brand"
           href="#"
@@ -1211,8 +1214,20 @@ export function App() {
         <header className="topbar">
           <div className="breadcrumb">
             <button
+              className="icon-button desktop-menu"
+              aria-label={sidebarCollapsed ? '展开左侧菜单' : '收起左侧菜单'}
+              title={sidebarCollapsed ? '展开左侧菜单' : '收起左侧菜单'}
+              aria-expanded={!sidebarCollapsed}
+              aria-controls="workspace-sidebar"
+              onClick={() => setSidebarCollapsed((current) => !current)}
+            >
+              {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+            </button>
+            <button
               className="icon-button mobile-menu"
               aria-label="打开导航"
+              aria-expanded={sidebarOpen}
+              aria-controls="workspace-sidebar"
               onClick={() => setSidebarOpen(true)}
             >
               <Columns3 size={18} />

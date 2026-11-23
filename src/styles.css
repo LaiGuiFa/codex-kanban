@@ -1560,6 +1560,14 @@ select option {
 .sidebar-scrim {
   display: none;
 }
+@media (min-width: 761px) {
+  .sidebar-collapsed .sidebar {
+    display: none;
+  }
+  .app-shell.sidebar-collapsed .toast {
+    left: 50%;
+  }
+}
 @media (min-width: 1600px) {
   .sidebar {
     width: 224px;
@@ -1695,6 +1703,9 @@ select option {
   }
 }
 @media (max-width: 760px) {
+  .desktop-menu {
+    display: none;
+  }
   .sidebar {
     position: fixed;
     left: 0;
