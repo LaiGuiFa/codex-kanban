@@ -54,6 +54,7 @@ import {
   type Urgency,
 } from './data'
 import { boardRequest, BoardRequestError } from './api'
+import { AgentSettings } from './AgentSettings'
 
 const STATUS_ICONS = {
   saved: Inbox,
@@ -516,7 +517,7 @@ function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: str
             <span className="activity-marker">{event.kind === 'comment' ? <MessageSquare size={12} /> : <Circle size={8} />}</span>
             <div className="activity-content">
               <div className="activity-meta">
-                <strong>{ACTIVITY_LABELS[event.kind]}</strong>
+                <strong>{ACTIVITY_LABELS[event.kind]}{event.source?.kind === 'agent' ? ` · Agent ${event.source.label}` : ' · 人工/历史'}</strong>
                 <time dateTime={new Date(event.createdAt).toISOString()} title={new Date(event.createdAt).toLocaleString('zh-CN')}>
                   {relativeTime(event.createdAt)}
                 </time>
@@ -861,6 +862,7 @@ export function App() {
   const [detailId, setDetailId] = useState<string | null>(null)
   const [decision, setDecision] = useState<{ taskId: string; kind: TaskDecision } | null>(null)
   const [projectForm, setProjectForm] = useState(false)
+  const [agentSettings, setAgentSettings] = useState(false)
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropStatus, setDropStatus] = useState<Status | null>(null)
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null)
@@ -926,7 +928,7 @@ export function App() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (form || detailId || projectForm) return
+      if (form || detailId || projectForm || agentSettings) return
       const target = e.target as HTMLElement
       if (target.closest('input, textarea, select, [contenteditable="true"]')) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -940,7 +942,7 @@ export function App() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [form, detailId, projectForm])
+  }, [form, detailId, projectForm, agentSettings])
 
   const commit = async (next: BoardData, message: string, importing = false): Promise<boolean> => {
     if (!connected || writing.current) {
@@ -1213,6 +1215,7 @@ export function App() {
             <span>{activeProject?.name ?? '全部任务'}</span>
           </div>
           <div className="topbar-right">
+            <button className="button secondary" onClick={() => setAgentSettings(true)}><Code2 size={14} />Agent 工具</button>
             <span className="local-indicator">
               <i />
               本地模式
@@ -1625,6 +1628,7 @@ export function App() {
           }}
         />
       )}
+      {agentSettings && <Modal title="Agent 工具" onClose={() => setAgentSettings(false)} className="project-modal"><AgentSettings projects={data.projects} onBusyChange={setSaving} /></Modal>}
       {toast && (!toast.error || (!form && !detail && !projectForm)) && (
         <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
           {toast.error ? <Circle size={16} /> : <CircleCheck size={16} />}

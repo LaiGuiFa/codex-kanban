@@ -93,7 +93,7 @@ test('同一操作回执可确认落盘，重复请求不会重复执行', async
 test('网页 API 的会话、来源、CSRF、导入与版本检查', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'kanban-test-'))
   const store = await BoardStore.open(directory)
-  const server = createBoardServer(store)
+  const server = createBoardServer(store, undefined, { uiKey: 'test-key' })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const address = server.address() as { port: number }
@@ -101,7 +101,7 @@ test('网页 API 的会话、来源、CSRF、导入与版本检查', async () =>
   try {
     assert.equal((await fetch(`${origin}/api/board`)).status, 401)
     assert.equal((await fetch(`${origin}/api/session`, { headers: { Origin: 'https://untrusted.example' } })).status, 403)
-    const session = await fetch(`${origin}/api/session`)
+    const session = await fetch(`${origin}/api/session`, { headers: { 'X-Kanban-UI-Key': 'test-key' } })
     const cookie = session.headers.get('set-cookie')!.split(';')[0]
     const { csrf } = await session.json() as { csrf: string }
     const headers = { Cookie: cookie, 'Content-Type': 'application/json', 'X-Kanban-CSRF': csrf, Origin: origin }

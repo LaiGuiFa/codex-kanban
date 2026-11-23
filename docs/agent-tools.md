@@ -1,0 +1,36 @@
+# 本地 Agent 工具
+
+实现：标准 MCP SDK 的无状态 Streamable HTTP，地址为运行中的 `/mcp`。已经使用 SDK Client 做真实 HTTP 集成检查；尚未替用户配置或验证 Codex 桌面客户端。
+
+## 人工授权
+
+用服务启动时显示的完整配对地址打开网页，进入顶部“Agent 工具”，选择名称和项目后生成凭证。凭证只显示一次，服务端在数据目录 `agents.json` 保存 SHA-256 摘要和项目范围。可在同一面板撤销。
+
+MCP 客户端使用 `Authorization: Bearer <凭证>` 请求本机服务。不要将凭证、配对地址写入仓库或任务描述。此服务不自动修改 Codex 全局配置，不使用 CLI 启动 Codex。
+
+网页人工会话需要单独配对码与 CSRF，网页 API 不接受 agent Bearer。MCP 入口只接受专属 Bearer，不接受网页 Cookie 代替。项目权限和写入来源来自服务端凭证，不能由请求正文自称人工。
+
+这定义的是本地服务与工具的业务权限。拥有相同操作系统文件权限的程序仍可能读取本地台账或浏览器配置，不能把该机制视为操作系统级隔离。
+
+## 工具
+
+| 名称 | 用途 |
+| --- | --- |
+| taskboard_list | 只列授权项目的摘要，支持项目、状态、offset/limit，返回任务版本 |
+| taskboard_get | 完整任务、原始描述、验收清单、动态与版本 |
+| taskboard_create | 只建到 saved/todo；允许初始描述、模型、紧急程度，不生成验收条件 |
+| taskboard_update_title | 只改标题；done 禁止 |
+| taskboard_move | saved→todo、todo→saved/in_progress、in_progress→todo/in_review |
+| taskboard_comment_add | 追加评论，保留凭证来源和时间 |
+| taskboard_comments | 分页读取评论与执行反馈 |
+| taskboard_execution_report | 追加结构化摘要、改动文件、验证命令/结果、剩余问题 |
+
+工具不提供修改已有需求、验收条件、项目、模型、执行权限、删除历史、删卡、勾选验收、审查通过、验收通过的能力。工具 schema 严格拒绝额外字段。待审查、待验收、已完成禁止 agent 移卡。
+
+所有修改都要求 `operationId`（UUID）；重试同一操作必须复用原值。修改现有任务还要求 `expectedVersion`，应使用最近 get/list 返回的版本。版本检查在台账写入队列内执行，拒绝不会留下部分修改。最近 100 个操作有落盘去重回执；更早的重试必须先读回核对。
+
+执行反馈中的 passed/failed/not_run 是 agent 自述，网页保留来源，不能代替人工审查或验收结果。
+
+## 检查
+
+`npm test` 运行 Node 原生测试和标准 MCP Client 集成测试，不启动 Codex、不调用模型，不做类型检查或生产构建。测试使用独立临时数据目录。

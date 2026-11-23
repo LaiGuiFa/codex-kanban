@@ -1,16 +1,30 @@
 import { validateBoard, type BoardData } from './data'
 
 let session: Promise<string> | undefined
+function capturePairing() {
+  const pairing = new URLSearchParams(location.hash.slice(1)).get('pair')
+  if (pairing) { sessionStorage.setItem('kanban-ui-key', pairing); history.replaceState(null, '', location.pathname + location.search); session = undefined }
+}
+capturePairing()
+window.addEventListener('hashchange', capturePairing)
 export class BoardRequestError extends Error {
   status: number
   constructor(status: number, message: string) { super(message); this.status = status }
 }
 async function csrf(): Promise<string> {
-  session ??= fetch('/api/session', { credentials: 'same-origin', signal: AbortSignal.timeout(15_000) }).then(async (response) => {
-    if (!response.ok) throw new Error('无法建立本地服务连接。')
+  session ??= fetch('/api/session', { credentials: 'same-origin', headers: { 'X-Kanban-UI-Key': sessionStorage.getItem('kanban-ui-key') ?? '' }, signal: AbortSignal.timeout(15_000) }).then(async (response) => {
+    if (!response.ok) throw new Error((await response.json()).message ?? '无法建立本地服务连接。')
     return (await response.json() as { csrf: string }).csrf
   }).catch((error) => { session = undefined; throw error })
   return session
+}
+
+export async function serviceRequest(path: string, method = 'GET', body?: unknown) {
+  const token = await csrf()
+  const response = await fetch(path, { method, credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Kanban-CSRF': token }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15_000) })
+  const value = await response.json()
+  if (!response.ok) { if (response.status === 401) session = undefined; throw new BoardRequestError(response.status, value.message ?? '本地服务请求失败。') }
+  return value
 }
 
 export async function boardRequest(path = '/api/board', body?: unknown): Promise<BoardData> {

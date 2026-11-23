@@ -1,0 +1,35 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { once } from 'node:events'
+import { createWebUi } from '../server/web.ts'
+import { BoardStore } from '../server/store.ts'
+import { createBoardServer } from '../server/http.ts'
+
+test('默认/自定义含 glob 字符的数据目录不被静态服务公开，图标保持可用', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'kanban-web-'))
+  const directory = join(root, 'public', 'data[local]')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(root, 'index.html'), '<html><body>test</body></html>')
+  await writeFile(join(root, 'public/favicon.svg'), '<svg></svg>')
+  await writeFile(join(directory, 'secret.txt'), 'PRIVATE-LEDGER')
+  const alias = join(root, 'linked-data')
+  await symlink(directory, alias, 'junction')
+  const store = await BoardStore.open(alias)
+  const web = await createWebUi(root, alias, 0)
+  const server = createBoardServer(store, web.middleware, { uiKey: 'test' })
+  server.listen(0, '127.0.0.1'); await once(server, 'listening')
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  try {
+    for (const path of ['/data%5Blocal%5D/secret.txt', '/public/data%5Blocal%5D/secret.txt', '/linked-data/secret.txt', `/@fs/${directory.replaceAll('\\', '/')}/secret.txt`]) {
+      const response = await fetch(`${origin}${path}`)
+      assert.equal((await response.text()).includes('PRIVATE-LEDGER'), false, path)
+    }
+    assert.equal(await (await fetch(`${origin}/favicon.svg`)).text(), '<svg></svg>')
+  } finally {
+    server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done()))
+    await web.close(); await store.close(); await rm(root, { recursive: true })
+  }
+})

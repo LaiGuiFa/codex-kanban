@@ -1,6 +1,11 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { BoardError, type BoardStore } from './store.ts'
+import type { AgentRegistry } from './agents.ts'
+import { handleMcp } from './mcp.ts'
+import { z } from 'zod'
+
+interface ServiceOptions { uiKey: string; agents?: AgentRegistry }
 
 export function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -23,7 +28,7 @@ export async function readJson(request: IncomingMessage, limit = 5_000_000): Pro
   } catch { throw new BoardError(400, 'invalid_json', '请求 JSON 无效。') }
 }
 
-export function createBoardServer(store: BoardStore, fallback?: (request: IncomingMessage, response: ServerResponse) => void) {
+export function createBoardServer(store: BoardStore, fallback?: (request: IncomingMessage, response: ServerResponse) => void, options: ServiceOptions = { uiKey: randomBytes(32).toString('hex') }) {
   const sessions = new Map<string, { csrf: string; expires: number }>()
   return createServer(async (request, response) => {
     try {
@@ -33,6 +38,15 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       const origin = request.headers.origin
       if ((origin && origin !== `http://${request.headers.host}`) || request.headers['sec-fetch-site'] === 'cross-site') throw new BoardError(403, 'origin', '拒绝跨来源访问。')
       const url = new URL(request.url ?? '/', `http://${request.headers.host}`)
+      if (url.pathname === '/mcp') {
+        if (!options.agents) throw new BoardError(503, 'mcp_disabled', 'Agent 工具尚未配置。')
+        const authorization = request.headers.authorization
+        if (!authorization?.startsWith('Bearer ')) throw new BoardError(401, 'agent_auth', '需要 Agent Bearer 凭证。')
+        const actor = options.agents.authenticate(authorization.slice(7))
+        if (request.method !== 'POST') { response.writeHead(405, { Allow: 'POST' }); response.end(); return }
+        await handleMcp(request, response, await readJson(request, 1_000_000), store, actor)
+        return
+      }
       if (!url.pathname.startsWith('/api/')) {
         if (fallback) { fallback(request, response); return }
         json(response, 404, { error: 'not_found' }); return
@@ -43,6 +57,8 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       if (url.pathname === '/api/session' && request.method === 'GET') {
         for (const [id, entry] of sessions) if (entry.expires < Date.now()) sessions.delete(id)
         if (session && session.expires > Date.now()) { json(response, 200, { csrf: session.csrf }); return }
+        const key = request.headers['x-kanban-ui-key']
+        if (typeof key !== 'string' || key.length !== options.uiKey.length || !timingSafeEqual(Buffer.from(key), Buffer.from(options.uiKey))) throw new BoardError(401, 'pairing', '首次打开或服务重启后，请使用服务启动时显示的完整配对地址。')
         if (sessions.size >= 100) throw new BoardError(429, 'sessions', '本地会话过多，请稍后重试。')
         const id = randomBytes(32).toString('hex')
         const csrf = randomBytes(32).toString('hex')
@@ -56,6 +72,18 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (typeof csrf !== 'string' || csrf.length !== session.csrf.length || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
       if (url.pathname === '/api/board' && request.method === 'GET') { json(response, 200, store.snapshot()); return }
+      if (url.pathname === '/api/agents' && options.agents) {
+        if (request.method === 'GET') { json(response, 200, { agents: options.agents.list() }); return }
+        if (request.method === 'POST') {
+          const parsed = z.object({ label: z.string().trim().min(1).max(60), projectIds: z.array(z.string().min(1)).min(1).max(100) }).strict().safeParse(await readJson(request))
+          if (!parsed.success || parsed.data.projectIds.some((id) => !store.snapshot().projects.some((project) => project.id === id))) throw new BoardError(400, 'scope', '请填写名称并选择已有项目。')
+          json(response, 201, await options.agents.issue(parsed.data.label, parsed.data.projectIds)); return
+        }
+      }
+      if (url.pathname.startsWith('/api/agents/') && request.method === 'DELETE' && options.agents) {
+        await options.agents.revoke(url.pathname.slice('/api/agents/'.length))
+        json(response, 200, { revoked: true }); return
+      }
       if ((url.pathname === '/api/board' && request.method === 'PUT') || (url.pathname === '/api/import' && request.method === 'POST')) {
         const body = await readJson(request)
         if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0) throw new BoardError(400, 'revision', '缺少有效台账版本。')

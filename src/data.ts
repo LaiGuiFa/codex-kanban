@@ -22,6 +22,7 @@ export const ACTIVITY_LABELS = {
   comment: '评论',
   review: '审查意见',
   acceptance: '验收意见',
+  report: '执行反馈',
 } as const
 
 export const TASK_DECISIONS = {
@@ -55,6 +56,13 @@ export interface TaskActivity {
   kind: keyof typeof ACTIVITY_LABELS
   text: string
   createdAt: number
+  source?: { kind: 'agent'; id: string; label: string }
+  report?: {
+    summary: string
+    changedFiles: string[]
+    verification: { command: string; result: 'passed' | 'failed' | 'not_run'; details: string }[]
+    remainingIssues: string[]
+  }
 }
 export interface Task {
   version?: number
@@ -269,6 +277,13 @@ export function validateBoard(value: unknown): BoardData {
       if (!event || typeof event.id !== 'string' || !event.id || eventIds.has(event.id) ||
         !Object.hasOwn(ACTIVITY_LABELS, event.kind) || typeof event.text !== 'string' || !event.text.trim() ||
         !Number.isFinite(event.createdAt) || !Number.isFinite(new Date(event.createdAt).getTime())) throw new Error('invalid activity')
+      if (event.source && (event.source.kind !== 'agent' || typeof event.source.id !== 'string' || typeof event.source.label !== 'string')) throw new Error('invalid source')
+      if (event.report) {
+        const report = event.report
+        if (typeof report.summary !== 'string' || !Array.isArray(report.changedFiles) || report.changedFiles.some((file) => typeof file !== 'string') ||
+          !Array.isArray(report.remainingIssues) || report.remainingIssues.some((issue) => typeof issue !== 'string') || !Array.isArray(report.verification) ||
+          report.verification.some((item) => !item || typeof item.command !== 'string' || !['passed', 'failed', 'not_run'].includes(item.result) || typeof item.details !== 'string')) throw new Error('invalid report')
+      }
       eventIds.add(event.id)
     }
     ids.add(t.id)

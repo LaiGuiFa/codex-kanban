@@ -2228,3 +2228,10 @@ select option {
 .modal-fields {
   display: contents;
 }
+.agent-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+.agent-project { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
+.agent-token { margin-top: 18px; }
+.agent-token textarea { font-family: monospace; overflow-wrap: anywhere; }
+.agent-list { list-style: none; padding: 0; }
+.agent-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.agent-list p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
