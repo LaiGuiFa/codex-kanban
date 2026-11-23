@@ -6,6 +6,8 @@ import { handleMcp } from './mcp.ts'
 import { z } from 'zod'
 import type { AttachmentStore } from './attachments.ts'
 import { validateBoard } from '../src/data.ts'
+import { projectGitOverview, projectGitPatch } from './git.ts'
+import type { GitMode } from '../src/git-types.ts'
 
 interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore }
 
@@ -74,6 +76,17 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (typeof csrf !== 'string' || csrf.length !== session.csrf.length || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
       if (url.pathname === '/api/board' && request.method === 'GET') { json(response, 200, store.snapshot()); return }
+      const gitView = /^\/api\/projects\/([^/]+)\/git$/.exec(url.pathname)
+      if (gitView && request.method === 'GET') {
+        const project = store.snapshot().projects.find((project) => project.id === decodeURIComponent(gitView[1]))
+        if (!project) throw new BoardError(404, 'project', '项目不存在。')
+        if (url.searchParams.has('path')) {
+          if ([...url.searchParams.keys()].some((key) => key !== 'path' && key !== 'mode')) throw new BoardError(400, 'git_query', '差异查询参数无效。')
+          json(response, 200, await projectGitPatch(project.path, url.searchParams.get('path')!, url.searchParams.get('mode') as GitMode)); return
+        }
+        if ([...url.searchParams.keys()].length) throw new BoardError(400, 'git_query', '差异查询参数无效。')
+        json(response, 200, await projectGitOverview(project.path)); return
+      }
       if (url.pathname === '/api/uploads' && request.method === 'POST' && options.attachments) {
         const name = url.searchParams.get('name') ?? ''
         json(response, 201, await options.attachments.save(request, name, request.headers['content-length'] === undefined ? undefined : Number(request.headers['content-length']))); return

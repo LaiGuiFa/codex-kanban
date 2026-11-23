@@ -2246,3 +2246,34 @@ select option {
 .attachment-list small { display: block; margin-top: 3px; font-size: 11px; color: var(--muted); }
 .attachment-list img { width: 64px; height: 48px; border-radius: 6px; object-fit: cover; border: 1px solid var(--border); }
 .attachment-icon { display: grid; place-items: center; width: 64px; height: 48px; background: #f3f6f4; color: #819187; border-radius: 6px; }
+.git-modal { width: min(1120px, calc(100vw - 48px)); max-width: none; }
+.git-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.git-heading h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 16px; }
+.git-heading p, .git-repository { color: var(--muted); font-size: 12px; }
+.git-repository { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin: 16px 0; overflow-wrap: anywhere; }
+.git-tabs { display: flex; gap: 8px; border-bottom: 1px solid var(--border); }
+.git-tabs button { padding: 10px 14px; border: 0; background: transparent; color: var(--muted); }
+.git-tabs button[aria-pressed="true"] { color: #28785e; border-bottom: 2px solid #35967c; }
+.git-tabs span { margin-left: 8px; font-size: 11px; }
+.git-summary { display: flex; gap: 16px; margin: 12px 0; font-size: 12px; color: var(--muted); }
+.git-stat { color: #28785e; }
+.git-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); min-height: 300px; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+.git-files { max-height: 52vh; overflow: auto; border-right: 1px solid var(--border); padding: 6px; }
+.git-files button { display: block; width: 100%; text-align: left; padding: 10px; border: 0; border-radius: 5px; background: transparent; }
+.git-files button.selected { background: #eaf4ee; }
+.git-file-name { display: block; font-size: 12px; overflow-wrap: anywhere; }
+.git-files small { display: block; margin-top: 6px; color: var(--muted); font-size: 11px; }
+.git-patch { min-width: 0; }
+.git-patch-title { padding: 12px; background: #f5f7f5; font: 12px monospace; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); }
+.git-patch p { margin: 12px; }
+.git-patch pre { margin: 0; max-height: 47vh; overflow: auto; padding: 12px 0; font: 12px/1.7 Consolas, monospace; tab-size: 4; }
+.git-patch pre span { display: block; min-width: 100%; width: max-content; padding: 0 12px; }
+.diff-added { background: #e9f6ec; color: #205c38; }
+.diff-deleted { background: #fcecec; color: #963b3b; }
+.diff-hunk { background: #edf3fb; color: #426c9a; }
+@media (max-width: 720px) {
+  .git-modal { width: calc(100vw - 20px); }
+  .git-layout { grid-template-columns: minmax(0, 1fr); }
+  .git-files { max-height: 150px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .git-patch pre { max-height: 40vh; }
+}

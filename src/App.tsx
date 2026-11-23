@@ -56,6 +56,7 @@ import {
 import { boardRequest, BoardRequestError } from './api'
 import { AgentSettings } from './AgentSettings'
 import { Attachments } from './Attachments'
+import { GitDiff } from './GitDiff'
 
 const STATUS_ICONS = {
   saved: Inbox,
@@ -128,7 +129,7 @@ function Modal({
       className={`modal ${className}`}
       aria-labelledby={titleId}
       aria-busy={saving}
-      onCancel={(e) => { if (saving) e.preventDefault(); else onClose() }}
+      onCancel={(e) => { if (e.target !== e.currentTarget) return; if (saving) e.preventDefault(); else onClose() }}
       onClick={(e) => {
         if (saving) return
         if (e.target === e.currentTarget) {
@@ -569,6 +570,7 @@ function TaskDetail({
   onComment: (body: string) => Promise<boolean>
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [showDiff, setShowDiff] = useState(false)
   const status = STATUSES.find((s) => s.id === task.status)!
   const StatusIcon = STATUS_ICONS[task.status]
   const checked = task.checklist.filter((item) => item.checked).length
@@ -643,6 +645,7 @@ function TaskDetail({
             <span>{project.path}</span>
           </div>
         )}
+        {project && <section className="detail-section"><button className="button secondary" disabled={!project.path} onClick={() => setShowDiff(true)}><Code2 size={14} />查看项目 Git diff</button></section>}
         <div className="description-heading">
           <FileText size={15} />
           <h4>任务描述</h4>
@@ -711,6 +714,7 @@ function TaskDetail({
           </>
         )}
       </footer>
+      {showDiff && project && <Modal title="项目 Git diff" onClose={() => setShowDiff(false)} className="git-modal"><GitDiff project={project} /></Modal>}
     </Modal>
   )
 }
@@ -766,7 +770,7 @@ function ProjectForm({
               value={path}
               onChange={(e) => setPath(e.target.value)}
             />
-            <span className="field-caption">当前仅记录目录，不会读取本机文件。</span>
+            <span className="field-caption">Git diff 会只读查看此目录的仓库变更，请填写 Git 工作区根目录。</span>
           </label>
           {error && (
             <p className="form-error" role="alert">
