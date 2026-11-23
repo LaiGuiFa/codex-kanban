@@ -2235,3 +2235,14 @@ select option {
 .agent-list { list-style: none; padding: 0; }
 .agent-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
 .agent-list p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+.attachment-section { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
+.attachment-section h4 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 13px; }
+.attachment-upload { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; border: 1px dashed #b8c9c0; border-radius: 9px; padding: 14px; font-size: 12px; }
+.attachment-upload input { width: 100%; font-size: 12px; }
+.attachment-list { padding: 0; list-style: none; }
+.attachment-list li { display: flex; gap: 12px; align-items: center; padding: 9px 0; }
+.attachment-list li > div { flex: 1; min-width: 0; }
+.attachment-list a { color: #28785e; overflow-wrap: anywhere; font-size: 13px; }
+.attachment-list small { display: block; margin-top: 3px; font-size: 11px; color: var(--muted); }
+.attachment-list img { width: 64px; height: 48px; border-radius: 6px; object-fit: cover; border: 1px solid var(--border); }
+.attachment-icon { display: grid; place-items: center; width: 64px; height: 48px; background: #f3f6f4; color: #819187; border-radius: 6px; }

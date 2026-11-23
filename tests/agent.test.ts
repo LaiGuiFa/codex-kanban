@@ -33,7 +33,7 @@ test('标准 MCP 客户端：项目授权、工具链、字段/版本/人工状�
     assert.equal((await fetch(`${origin}/api/session`, { headers: { Authorization: `Bearer ${credential.token}` } })).status, 403)
     assert.equal((await fetch(`${origin}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401)
     await client.connect(transport)
-    assert.equal((await client.listTools()).tools.length, 8)
+    assert.equal((await client.listTools()).tools.length, 10)
     const listed = value(await call('taskboard_list', {}))
     assert.ok(listed.tasks.length > 0)
     assert.ok(listed.tasks.every((task: { projectId: string }) => task.projectId === 'kanban'))

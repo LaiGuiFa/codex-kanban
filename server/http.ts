@@ -4,8 +4,10 @@ import { BoardError, type BoardStore } from './store.ts'
 import type { AgentRegistry } from './agents.ts'
 import { handleMcp } from './mcp.ts'
 import { z } from 'zod'
+import type { AttachmentStore } from './attachments.ts'
+import { validateBoard } from '../src/data.ts'
 
-interface ServiceOptions { uiKey: string; agents?: AgentRegistry }
+interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore }
 
 export function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -44,7 +46,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (!authorization?.startsWith('Bearer ')) throw new BoardError(401, 'agent_auth', '需要 Agent Bearer 凭证。')
         const actor = options.agents.authenticate(authorization.slice(7))
         if (request.method !== 'POST') { response.writeHead(405, { Allow: 'POST' }); response.end(); return }
-        await handleMcp(request, response, await readJson(request, 1_000_000), store, actor)
+        await handleMcp(request, response, await readJson(request, 1_000_000), store, actor, options.attachments)
         return
       }
       if (!url.pathname.startsWith('/api/')) {
@@ -72,6 +74,16 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (typeof csrf !== 'string' || csrf.length !== session.csrf.length || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
       if (url.pathname === '/api/board' && request.method === 'GET') { json(response, 200, store.snapshot()); return }
+      if (url.pathname === '/api/uploads' && request.method === 'POST' && options.attachments) {
+        const name = url.searchParams.get('name') ?? ''
+        json(response, 201, await options.attachments.save(request, name, request.headers['content-length'] === undefined ? undefined : Number(request.headers['content-length']))); return
+      }
+      const preview = /^\/api\/uploads\/([a-f0-9-]{36})$/.exec(url.pathname)
+      const download = /^\/api\/tasks\/([^/]+)\/attachments\/([a-f0-9-]{36})$/.exec(url.pathname)
+      if ((preview || download) && (request.method === 'GET' || request.method === 'HEAD') && options.attachments) {
+        if (download && !store.snapshot().tasks.find((task) => task.id === decodeURIComponent(download[1]))?.attachments?.some((attachment) => attachment.id === download[2])) throw new BoardError(404, 'attachment', '任务附件不存在。')
+        await options.attachments.download(preview ? preview[1] : download![2], url.searchParams.get('inline') === '1', request, response); return
+      }
       if (url.pathname === '/api/agents' && options.agents) {
         if (request.method === 'GET') { json(response, 200, { agents: options.agents.list() }); return }
         if (request.method === 'POST') {
@@ -88,6 +100,11 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         const body = await readJson(request)
         if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0) throw new BoardError(400, 'revision', '缺少有效台账版本。')
         if (typeof body.operationId !== 'string' || !/^[\da-f-]{36}$/i.test(body.operationId)) throw new BoardError(400, 'operation', '缺少有效操作标识。')
+        if (options.attachments) {
+          let input
+          try { input = validateBoard(body.board) } catch { throw new BoardError(400, 'invalid_board', '台账格式无效，修改未保存。') }
+          await options.attachments.verify(input)
+        }
         const board = await store.replace(Number(body.expectedRevision), body.board, url.pathname === '/api/import', body.operationId)
         json(response, 200, board); return
       }

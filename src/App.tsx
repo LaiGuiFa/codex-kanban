@@ -55,6 +55,7 @@ import {
 } from './data'
 import { boardRequest, BoardRequestError } from './api'
 import { AgentSettings } from './AgentSettings'
+import { Attachments } from './Attachments'
 
 const STATUS_ICONS = {
   saved: Inbox,
@@ -174,6 +175,7 @@ function TaskForm({
   onClose,
   onSave,
   feedback,
+  onAttachmentBusy,
 }: {
   projects: Project[]
   task?: Task
@@ -182,6 +184,7 @@ function TaskForm({
   onClose: () => void
   onSave: (draft: TaskDraft, status: Status) => void
   feedback?: string
+  onAttachmentBusy: (busy: boolean) => void
 }) {
   const [draft, setDraft] = useState<TaskDraft>(() => ({
     title: task?.title ?? '',
@@ -190,6 +193,7 @@ function TaskForm({
     modelId: task?.modelId ?? 'default',
     urgency: task?.urgency ?? 'normal',
     checklist: task?.checklist.map((item) => ({ ...item })) ?? [],
+    attachments: task?.attachments?.map((file) => ({ ...file })) ?? [],
   }))
   const [error, setError] = useState('')
   const form = useRef<HTMLFormElement>(null)
@@ -349,6 +353,7 @@ function TaskForm({
               onClick={() => set('checklist', [...draft.checklist, { id: crypto.randomUUID(), text: '', checked: false }])}
             ><Plus size={14} />添加验收条件</button>
           </fieldset>
+          <Attachments value={draft.attachments ?? []} onChange={(files) => set('attachments', files)} onBusyChange={onAttachmentBusy} />
           <div className="form-notice">
             <Monitor size={14} />
             <span>当前为前端预览，模型选项仅作展示，创建任务不会启动执行。</span>
@@ -665,6 +670,7 @@ function TaskDetail({
             </ul>
           ) : <p className="detail-empty">尚未添加验收条件，可通过编辑任务补充。</p>}
         </section>
+        <Attachments value={task.attachments ?? []} taskId={task.id} />
         <TaskDiscussion task={task} onComment={onComment} />
         <div className="detail-time">
           <Clock3 size={13} />
@@ -1573,6 +1579,7 @@ export function App() {
           initialStatus={form.status}
           onClose={() => setForm(null)}
           onSave={saveTask}
+          onAttachmentBusy={setSaving}
           feedback={toast?.error ? toast.text : undefined}
         />
       )}

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
 import { MODELS, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
+import type { AttachmentStore } from './attachments.ts'
 
 export interface AgentIdentity { id: string; label: string; projectIds: string[] }
 interface Credential extends AgentIdentity { hash: string; createdAt: number }
@@ -60,6 +61,8 @@ export const AGENT_SCHEMAS = {
   taskboard_move: z.object({ taskId, expectedVersion, status: z.enum(['saved', 'todo', 'in_progress', 'in_review']), operationId }).strict(),
   taskboard_comment_add: z.object({ taskId, expectedVersion, text: text(4_000), operationId }).strict(),
   taskboard_comments: z.object({ taskId, offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(100).default(50) }).strict(),
+  taskboard_attachments: z.object({ taskId }).strict(),
+  taskboard_attachment_get: z.object({ taskId, attachmentId: z.uuid(), offset: z.number().int().min(0).default(0), maxBytes: z.number().int().min(1).max(256 * 1024).default(64 * 1024) }).strict(),
   taskboard_execution_report: z.object({ taskId, expectedVersion, operationId, summary: text(4_000), changedFiles: z.array(text(1_000)).max(100), verification: z.array(z.object({ command: text(1_000), result: z.enum(['passed', 'failed', 'not_run']), details: z.string().max(4_000) }).strict()).max(30), remainingIssues: z.array(text(2_000)).max(50) }).strict(),
 }
 export type AgentToolName = keyof typeof AGENT_SCHEMAS
@@ -71,9 +74,16 @@ function scopedTask(board: BoardData, id: string, actor: AgentIdentity): Task {
   return task
 }
 
-export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, name: AgentToolName, input: unknown) {
+export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, name: AgentToolName, input: unknown, attachments?: AttachmentStore) {
   const args = AGENT_SCHEMAS[name].parse(input)
   const board = store.snapshot()
+  if (name === 'taskboard_attachments' || name === 'taskboard_attachment_get') {
+    const value = args as z.infer<typeof AGENT_SCHEMAS.taskboard_attachment_get>
+    const task = scopedTask(board, value.taskId, actor)
+    if (name === 'taskboard_attachments') return { taskId: task.id, version: task.version, attachments: task.attachments ?? [] }
+    if (!attachments || !task.attachments?.some((file) => file.id === value.attachmentId)) throw new BoardError(404, 'attachment', '任务附件不存在。')
+    return attachments.read(value.attachmentId, value.offset, value.maxBytes)
+  }
   if (name === 'taskboard_list') {
     const value = args as z.infer<typeof AGENT_SCHEMAS.taskboard_list>
     if (value.projectId && !actor.projectIds.includes(value.projectId)) throw new BoardError(403, 'project_scope', '项目不在授权范围内。')

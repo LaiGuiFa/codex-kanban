@@ -5,6 +5,7 @@ import { BoardStore } from './store.ts'
 import { createBoardServer } from './http.ts'
 import { AgentRegistry } from './agents.ts'
 import { randomBytes } from 'node:crypto'
+import { AttachmentStore } from './attachments.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const port = Number(process.env.KANBAN_PORT ?? 5173)
@@ -12,9 +13,10 @@ if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('KANBAN
 const directory = resolve(process.env.KANBAN_DATA_DIR ?? resolve(root, '.kanban'))
 const store = await BoardStore.open(directory)
 const agents = await AgentRegistry.open(directory)
+const attachments = await AttachmentStore.open(directory)
 const uiKey = randomBytes(32).toString('hex')
 const web = await createWebUi(root, directory, port)
-const server = createBoardServer(store, web.middleware, { uiKey, agents })
+const server = createBoardServer(store, web.middleware, { uiKey, agents, attachments })
 let stopping = false
 async function stop() {
   if (stopping) return

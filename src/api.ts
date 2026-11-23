@@ -1,4 +1,4 @@
-import { validateBoard, type BoardData } from './data'
+import { validateBoard, type BoardData, type Attachment } from './data'
 
 let session: Promise<string> | undefined
 function capturePairing() {
@@ -25,6 +25,14 @@ export async function serviceRequest(path: string, method = 'GET', body?: unknow
   const value = await response.json()
   if (!response.ok) { if (response.status === 401) session = undefined; throw new BoardRequestError(response.status, value.message ?? '本地服务请求失败。') }
   return value
+}
+
+export async function uploadAttachment(file: File): Promise<Attachment> {
+  const token = await csrf()
+  const response = await fetch(`/api/uploads?name=${encodeURIComponent(file.name)}`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/octet-stream', 'X-Kanban-CSRF': token }, body: file, signal: AbortSignal.timeout(60_000) })
+  const value = await response.json()
+  if (!response.ok) throw new BoardRequestError(response.status, value.message ?? '附件上传失败。')
+  return value as Attachment
 }
 
 export async function boardRequest(path = '/api/board', body?: unknown): Promise<BoardData> {

@@ -14,6 +14,9 @@ export const URGENCIES: Record<Urgency, string> = { relaxed: '不紧急', normal
 export const MAX_CHECKLIST_ITEMS = 30
 export const MAX_CHECKLIST_TEXT = 200
 export const MAX_COMMENT_TEXT = 4_000
+export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+export const MAX_TASK_ATTACHMENTS = 10
+export const ATTACHMENT_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf', '.txt', '.md', '.log', '.csv', '.json', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.zip']
 export const ACTIVITY_LABELS = {
   created: '创建任务',
   updated: '更新任务',
@@ -77,7 +80,9 @@ export interface Task {
   updatedAt: number
   checklist: ChecklistItem[]
   activity: TaskActivity[]
+  attachments?: Attachment[]
 }
+export interface Attachment { id: string; name: string; size: number; mimeType: string; createdAt: number }
 export interface BoardData {
   version: 1
   revision?: number
@@ -86,7 +91,7 @@ export interface BoardData {
   projects: Project[]
   nextNumber: number
 }
-export type TaskDraft = Pick<Task, 'title' | 'description' | 'projectId' | 'modelId' | 'urgency' | 'checklist'>
+export type TaskDraft = Pick<Task, 'title' | 'description' | 'projectId' | 'modelId' | 'urgency' | 'checklist' | 'attachments'>
 
 export function taskWithActivity(task: Task, kind: TaskActivity['kind'], text: string, now = Date.now()): Task {
   return {
@@ -254,6 +259,7 @@ export function validateBoard(value: unknown): BoardData {
     projects.add(p.id)
   }
   const ids = new Set<string>()
+  const attachmentIds = new Set<string>()
   const tasks = data.tasks.map((t) => {
     if (!t || typeof t.id !== 'string' || !t.id || ids.has(t.id) ||
       typeof t.title !== 'string' || !t.title.trim() || t.title.length > 100 ||
@@ -263,6 +269,14 @@ export function validateBoard(value: unknown): BoardData {
       !Number.isFinite(new Date(t.createdAt).getTime()) || !Number.isFinite(new Date(t.updatedAt).getTime()) ||
       (t.version !== undefined && (!Number.isSafeInteger(t.version) || t.version < 1))) throw new Error('invalid task')
     const checklist = t.checklist === undefined ? [] : t.checklist
+    const attachments = t.attachments ?? []
+    if (!Array.isArray(attachments) || attachments.length > MAX_TASK_ATTACHMENTS) throw new Error('invalid attachments')
+    for (const file of attachments) {
+      if (!file || typeof file.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(file.id) || attachmentIds.has(file.id) ||
+        typeof file.name !== 'string' || !file.name || file.name.length > 200 || /[\\/\x00-\x1f]/.test(file.name) ||
+        !Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_ATTACHMENT_BYTES || typeof file.mimeType !== 'string' || !Number.isFinite(file.createdAt)) throw new Error('invalid attachment')
+      attachmentIds.add(file.id)
+    }
     const activity = t.activity === undefined ? [] : t.activity
     if (!Array.isArray(checklist) || checklist.length > MAX_CHECKLIST_ITEMS || !Array.isArray(activity)) throw new Error('invalid task details')
     const itemIds = new Set<string>()
@@ -287,7 +301,7 @@ export function validateBoard(value: unknown): BoardData {
       eventIds.add(event.id)
     }
     ids.add(t.id)
-    return { ...t, checklist, activity }
+    return { ...t, checklist, activity, attachments }
   })
   return { ...data, tasks }
 }
