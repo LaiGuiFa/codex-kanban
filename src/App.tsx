@@ -59,6 +59,7 @@ import { boardRequest, BoardRequestError } from './api'
 import { AgentSettings } from './AgentSettings'
 import { Attachments } from './Attachments'
 import { GitDiff } from './GitDiff'
+import { CodexPanel } from './CodexPanel'
 
 const STATUS_ICONS = {
   saved: Inbox,
@@ -648,6 +649,7 @@ function TaskDetail({
           </div>
         )}
         {project && <section className="detail-section"><button className="button secondary" disabled={!project.path} onClick={() => setShowDiff(true)}><Code2 size={14} />查看项目 Git diff</button></section>}
+        <CodexPanel key={task.id} task={task} project={project} />
         <div className="description-heading">
           <FileText size={15} />
           <h4>任务描述</h4>

@@ -2292,3 +2292,19 @@ select option {
   .git-files { max-height: 150px; border-right: 0; border-bottom: 1px solid var(--border); }
   .git-patch pre { max-height: 40vh; }
 }
+.codex-panel { padding: 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.codex-panel .detail-empty { margin: 10px 0; }
+.codex-controls { border: 0; margin: 0 0 12px; padding: 0; min-width: 0; }
+.codex-controls .form-grid { align-items: end; }
+.codex-check { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; font-size: 13px; line-height: 1.6; }
+.codex-check input { flex: 0 0 auto; margin-top: 4px; }
+.codex-record { margin-top: 20px; border-top: 1px solid var(--border); padding-top: 16px; font-size: 12px; }
+.codex-record p, .codex-path, .codex-thread { overflow-wrap: anywhere; }
+.codex-summary, .codex-thread { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
+.codex-path { display: block; }
+.codex-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; font: 12px/1.7 ui-monospace, monospace; }
+.codex-panel details { margin: 14px 0; }
+.codex-panel summary { cursor: pointer; }
+.codex-output { margin-top: 14px; padding: 12px; border-radius: 8px; background: #f5f7f8; }
+.codex-warning { margin: 12px 0; padding: 12px; border: 1px solid #d9b88b; border-radius: 8px; background: #fff8ed; }
+.codex-events { padding-left: 18px; }

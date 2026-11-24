@@ -107,12 +107,13 @@ export class BoardStore {
     return result
   }
 
-  replace(expectedRevision: number, value: unknown, importing = false, operationId?: string): Promise<BoardData> {
+  replace(expectedRevision: number, value: unknown, importing = false, operationId?: string, beforeReplace?: (current: BoardData, next: BoardData) => void): Promise<BoardData> {
     let next: BoardData
     try { next = validateBoard(value) }
     catch { throw new BoardError(400, 'invalid_board', '台账格式无效，修改未保存。') }
     return this.mutate(expectedRevision, (draft) => {
       if (importing && (draft.revision !== 0 || draft.tasks.length > 0)) throw new BoardError(409, 'already_initialized', '服务端已有数据，不能覆盖导入；原浏览器数据仍保留。')
+      beforeReplace?.(draft, next)
       Object.assign(draft, next)
     }, operationId)
   }

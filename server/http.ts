@@ -8,8 +8,9 @@ import type { AttachmentStore } from './attachments.ts'
 import { validateBoard } from '../src/data.ts'
 import { projectGitOverview, projectGitPatch } from './git.ts'
 import type { GitMode } from '../src/git-types.ts'
+import type { CodexService } from './codex.ts'
 
-interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore }
+interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService }
 
 export function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -76,6 +77,33 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (typeof csrf !== 'string' || csrf.length !== session.csrf.length || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
       if (url.pathname === '/api/board' && request.method === 'GET') { json(response, 200, store.snapshot()); return }
+      const codexModels = /^\/api\/projects\/([^/]+)\/codex\/models$/.exec(url.pathname)
+      const codexTask = /^\/api\/tasks\/([^/]+)\/codex\/runs$/.exec(url.pathname)
+      const codexAction = /^\/api\/codex\/runs\/([a-f0-9-]{36})\/(stop|refresh|approval)$/.exec(url.pathname)
+      if (codexModels || codexTask || codexAction) {
+        if (!options.codex) throw new BoardError(503, 'codex_disabled', 'Codex 会话服务未启用。')
+        if (codexModels && request.method === 'GET') { json(response, 200, { models: await options.codex.models(decodeURIComponent(codexModels[1])) }); return }
+        if (codexTask) {
+          const taskId = decodeURIComponent(codexTask[1])
+          if (!store.snapshot().tasks.some((task) => task.id === taskId)) throw new BoardError(404, 'task', '任务不存在。')
+          if (request.method === 'GET') { json(response, 200, { runs: options.codex.list(taskId) }); return }
+          if (request.method === 'POST') { json(response, 202, await options.codex.start(taskId, await readJson(request, 30_000))); return }
+        }
+        if (codexAction && request.method === 'POST') {
+          const body = await readJson(request, 2000)
+          if (codexAction[2] === 'approval') {
+            const parsed = z.object({ approvalId: z.uuid(), approved: z.boolean() }).strict().safeParse(body)
+            if (!parsed.success) throw new BoardError(400, 'codex_approval', '审批参数无效。')
+            await options.codex.decide(codexAction[1], parsed.data.approvalId, parsed.data.approved)
+          } else {
+            if (Object.keys(body).length) throw new BoardError(400, 'codex_input', '不接受额外参数。')
+            if (codexAction[2] === 'stop') await options.codex.stop(codexAction[1])
+            else await options.codex.refresh(codexAction[1])
+          }
+          json(response, 200, { ok: true }); return
+        }
+        throw new BoardError(405, 'method', '请求方法不支持。')
+      }
       const gitView = /^\/api\/projects\/([^/]+)\/git$/.exec(url.pathname)
       if (gitView && request.method === 'GET') {
         const project = store.snapshot().projects.find((project) => project.id === decodeURIComponent(gitView[1]))
@@ -118,7 +146,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           try { input = validateBoard(body.board) } catch { throw new BoardError(400, 'invalid_board', '台账格式无效，修改未保存。') }
           await options.attachments.verify(input)
         }
-        const board = await store.replace(Number(body.expectedRevision), body.board, url.pathname === '/api/import', body.operationId)
+        const board = await store.replace(Number(body.expectedRevision), body.board, url.pathname === '/api/import', body.operationId, options.codex ? (current, next) => options.codex!.assertBoardMutation(current, next) : undefined)
         json(response, 200, board); return
       }
       json(response, 404, { error: 'not_found', message: '接口不存在。' })

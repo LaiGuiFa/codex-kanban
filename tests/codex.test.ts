@@ -1,0 +1,339 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { CodexService } from '../server/codex.ts'
+import { CodexRpc, type CodexConnector, type RpcMessage } from '../server/codex-rpc.ts'
+import { BoardStore } from '../server/store.ts'
+import { createBoardServer } from '../server/http.ts'
+import { createDemoBoard } from '../src/data.ts'
+import type { CodexRun, CodexStart } from '../src/codex-types.ts'
+
+function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean; blockConnect?: boolean; wrongResumeThread?: boolean; emptyWritableRoots?: boolean } = {}) {
+  const calls: { method: string; params: any }[] = []
+  const answers: { id: string | number; value: any }[] = []
+  let notify: (message: RpcMessage) => void = () => {}
+  let disconnect: (error: Error) => void = () => {}
+  let cwd = ''
+  let status = 'completed'
+  let turn = 0
+  const histories: any[] = []
+  let markConnectStarted!: () => void
+  const connectStarted = new Promise<void>((resolve) => { markConnectStarted = resolve })
+  let releaseConnect: () => void = () => {}
+  const send = (method: string, params: any) => notify({ method, params: { threadId: 'thread-test', ...params } })
+  const connect: CodexConnector = async (path, onMessage, onFailure) => {
+    if (options.blockConnect) await new Promise<void>((resolve) => { releaseConnect = () => { options.blockConnect = false; resolve() }; markConnectStarted() })
+    else markConnectStarted()
+    cwd = path; notify = onMessage; disconnect = onFailure
+    return {
+      request: async (method, params) => {
+        calls.push({ method, params })
+        if (method === 'model/list') return { data: [{ model: 'test-model', displayName: '测试模型', isDefault: true }] }
+        if (method === 'thread/start' || method === 'thread/resume') return { thread: { id: method === 'thread/resume' && options.wrongResumeThread ? 'wrong-thread' : 'thread-test' }, cwd, model: params.model ?? 'test-model', approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
+          sandbox: options.mismatch ? { type: 'dangerFullAccess' } : params.sandbox === 'workspace-write' ? { type: 'workspaceWrite', networkAccess: false, writableRoots: options.emptyWritableRoots ? [] : [cwd], excludeTmpdirEnvVar: true, excludeSlashTmp: true } : params.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : { type: 'readOnly', networkAccess: false } }
+        if (method === 'turn/start') {
+          const id = `turn-${++turn}`
+          histories.push({ id, status: 'completed', items: [{ type: 'userMessage', content: params.input }, { type: 'agentMessage', text: '测试回复' }] })
+          if (options.uncertain) throw new Error('模拟发送后断线')
+          if (!options.hold) setTimeout(() => { send('item/completed', { turnId: id, item: { type: 'agentMessage', text: '测试回复' } }); send('turn/completed', { turn: { id, status: 'completed' } }) }, 10)
+          return { turn: { id } }
+        }
+        if (method === 'turn/interrupt') { status = 'interrupted'; setTimeout(() => send('turn/completed', { turn: { id: params.turnId, status } }), 10); return {} }
+        if (method === 'thread/read') return { thread: { id: 'thread-test', turns: histories } }
+        throw new Error(`Unexpected method: ${method}`)
+      },
+      respond: (id, value) => answers.push({ id, value }), reject: (id) => answers.push({ id, value: 'rejected' }), close: async () => {},
+    }
+  }
+  return { connect, connectStarted, calls, answers, send, releaseConnect: () => releaseConnect(), disconnect: () => disconnect(new Error('模拟连接中断')), approve: (id: number, method = 'item/commandExecution/requestApproval') => notify({ id, method, params: { threadId: 'thread-test', turnId: `turn-${turn}`, command: 'echo test', cwd } }) }
+}
+
+async function fixture(options: Parameters<typeof fake>[0] = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-codex-'))
+  const board = await BoardStore.open(directory)
+  const data = createDemoBoard()
+  data.projects = [{ ...data.projects[0], path: directory }]
+  data.tasks = [{ ...data.tasks[0], projectId: 'kanban', status: 'todo' }]
+  await board.replace(0, data)
+  const mock = fake(options)
+  const service = await CodexService.open(directory, board, mock.connect)
+  const args = (changes: Partial<CodexStart> = {}): CodexStart => ({ operationId: randomUUID(), expectedVersion: board.snapshot().tasks[0].version!, model: 'test-model', permission: 'read-only', approval: 'never', fullAccessConfirmed: false, ...changes })
+  const taskId = data.tasks[0].id
+  return { directory, board, mock, service, args, taskId, close: async () => { await service.close(); await board.close(); await rm(directory, { recursive: true }) } }
+}
+async function waitFor(service: CodexService, taskId: string, check: (run: CodexRun) => boolean) {
+  for (let count = 0; count < 250; count++) {
+    const run = service.list(taskId)[0]
+    if (run && check(run)) return run
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.fail(JSON.stringify(service.list(taskId)))
+}
+
+test('模拟 App Server：配置、需求快照、幂等和继续会话，结束不越过人工验收', async () => {
+  const f = await fixture()
+  try {
+    assert.deepEqual(await f.service.models('kanban'), [{ id: 'test-model', name: '测试模型', isDefault: true }])
+    const args = f.args()
+    const first = await f.service.start(f.taskId, args)
+    assert.equal((await f.service.start(f.taskId, args)).id, first.id)
+    await assert.rejects(f.service.start(f.taskId, { ...args, model: 'different' }), /不同执行请求/)
+    const finished = await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    assert.equal(finished.output, '测试回复'); assert.equal(finished.effective?.model, 'test-model')
+    assert.deepEqual(finished.turnPolicy, { type: 'readOnly', networkAccess: false })
+    assert.match(finished.prompt, /人工审查/)
+    assert.equal(f.board.snapshot().tasks[0].status, 'in_progress')
+    assert.equal(f.board.snapshot().tasks[0].description, createDemoBoard().tasks[0].description)
+    await f.service.start(f.taskId, f.args({ parentRunId: first.id, message: '请继续核对' }))
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    assert.equal(f.mock.calls.filter((call) => call.method === 'thread/start').length, 1)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'thread/resume').length, 1)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 2)
+    const persisted = JSON.parse(await readFile(join(f.directory, 'codex-runs/runs.json'), 'utf8'))
+    assert.equal(persisted.length, 2)
+  } finally { await f.close() }
+})
+
+test('权限不匹配时保留真实会话 ID，但绝不发送任务', async () => {
+  const f = await fixture({ mismatch: true })
+  try {
+    await f.service.start(f.taskId, f.args())
+    const run = await waitFor(f.service, f.taskId, (run) => run.status === 'failed')
+    assert.equal(run.threadId, 'thread-test'); assert.match(run.error!, /未发送任务/)
+    assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+  } finally { await f.close() }
+})
+
+test('续会话线程不匹配或工作区写目录缺失时拒绝发送', async () => {
+  const resumed = await fixture({ wrongResumeThread: true })
+  try {
+    const first = await resumed.service.start(resumed.taskId, resumed.args())
+    await waitFor(resumed.service, resumed.taskId, (run) => run.status === 'completed')
+    const before = resumed.mock.calls.filter((call) => call.method === 'turn/start').length
+    await resumed.service.start(resumed.taskId, resumed.args({ parentRunId: first.id, message: '继续' }))
+    const failed = await waitFor(resumed.service, resumed.taskId, (run) => run.parentRunId === first.id && run.status === 'failed')
+    assert.equal(failed.threadId, 'thread-test')
+    assert.equal(resumed.mock.calls.filter((call) => call.method === 'turn/start').length, before)
+  } finally { await resumed.close() }
+
+  const roots = await fixture({ emptyWritableRoots: true })
+  try {
+    await roots.service.start(roots.taskId, roots.args({ permission: 'workspace-write' }))
+    const failed = await waitFor(roots.service, roots.taskId, (run) => run.status === 'failed')
+    assert.match(failed.error!, /权限与请求不符/)
+    assert.equal(roots.mock.calls.some((call) => call.method === 'turn/start'), false)
+  } finally { await roots.close() }
+})
+
+test('续会话忽略旧轮次迟到事件', async () => {
+  const f = await fixture({ hold: true })
+  try {
+    const first = await f.service.start(f.taskId, f.args())
+    const firstRun = await waitFor(f.service, f.taskId, (run) => !!run.turnId)
+    f.mock.send('turn/completed', { turn: { id: firstRun.turnId, status: 'completed' } })
+    await waitFor(f.service, f.taskId, (run) => run.id === first.id && run.status === 'completed')
+
+    const second = await f.service.start(f.taskId, f.args({ parentRunId: first.id, message: '继续' }))
+    const secondRun = await waitFor(f.service, f.taskId, (run) => run.id === second.id && !!run.turnId)
+    f.mock.send('item/completed', { turnId: firstRun.turnId, item: { type: 'agentMessage', text: '迟到的旧输出' } })
+    f.mock.send('turn/completed', { turn: { id: firstRun.turnId, status: 'completed' } })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(f.service.list(f.taskId).find((run) => run.id === second.id)?.status, 'running')
+    assert.equal(f.service.list(f.taskId).find((run) => run.id === second.id)?.output, '')
+
+    f.mock.send('item/completed', { turnId: secondRun.turnId, item: { type: 'agentMessage', text: '新轮次输出' } })
+    f.mock.send('turn/completed', { turn: { id: secondRun.turnId, status: 'completed' } })
+    const finished = await waitFor(f.service, f.taskId, (run) => run.id === second.id && run.status === 'completed')
+    assert.equal(finished.output, '新轮次输出')
+  } finally { await f.close() }
+})
+
+test('Codex 限制额外字段、过期版本、人工状态、全权限确认和项目并发', async () => {
+  const f = await fixture({ hold: true })
+  try {
+    for (const changes of [{ cwd: 'C:\\' }, { actor: 'human' }, { expectedVersion: 100 }, { permission: 'danger-full-access' }, { parentRunId: randomUUID(), message: '伪造关联' }]) await assert.rejects(f.service.start(f.taskId, { ...f.args(), ...changes }))
+    assert.equal(f.service.list(f.taskId).length, 0)
+    await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'done' })
+    await assert.rejects(f.service.start(f.taskId, f.args()), /仅待办/)
+    await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'todo' })
+    await f.service.start(f.taskId, f.args({ permission: 'workspace-write' }))
+    const run = await waitFor(f.service, f.taskId, (run) => !!run.turnId)
+    assert.deepEqual(run.turnPolicy, { type: 'workspaceWrite', writableRoots: [f.directory], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true })
+    await assert.rejects(f.service.start(f.taskId, f.args()), /同一项目/)
+    await f.service.stop(run.id)
+    await waitFor(f.service, f.taskId, (run) => run.status === 'interrupted')
+    await assert.rejects(f.service.start(f.taskId, f.args({ parentRunId: run.id, message: '不允许静默提权', permission: 'danger-full-access', fullAccessConfirmed: true })), /沿用|同一任务/)
+  } finally { await f.close() }
+})
+
+test('审批仅人工单次决定，拒绝不支持的请求，不自动扩大权限', async () => {
+  const f = await fixture({ hold: true })
+  try {
+    await f.service.start(f.taskId, f.args({ approval: 'on-request' }))
+    const run = await waitFor(f.service, f.taskId, (run) => !!run.turnId)
+    f.mock.approve(99)
+    const waiting = await waitFor(f.service, f.taskId, (run) => run.status === 'waiting_approval')
+    assert.equal(f.mock.answers.length, 0)
+    await f.service.decide(run.id, waiting.pendingApprovals[0].id, false)
+    assert.deepEqual(f.mock.answers, [{ id: 99, value: { decision: 'decline' } }])
+    await assert.rejects(f.service.decide(run.id, waiting.pendingApprovals[0].id, true), /失效/)
+    f.mock.approve(100, 'item/permissions/requestApproval')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(f.mock.answers.at(-1)?.value, 'rejected')
+    f.mock.approve(101)
+    const next = await waitFor(f.service, f.taskId, (run) => run.pendingApprovals.length > 0)
+    await f.service.decide(run.id, next.pendingApprovals[0].id, true)
+    assert.deepEqual(f.mock.answers.at(-1), { id: 101, value: { decision: 'accept' } })
+    assert.equal(f.service.list(f.taskId)[0].requested.permission, 'read-only')
+  } finally { await f.close() }
+})
+
+test('审批与本轮完成并发时，完成状态优先且过期审批不能复活执行', async () => {
+  const f = await fixture({ hold: true })
+  try {
+    await f.service.start(f.taskId, f.args({ approval: 'on-request' }))
+    const run = await waitFor(f.service, f.taskId, (run) => !!run.turnId)
+    f.mock.approve(109)
+    const waiting = await waitFor(f.service, f.taskId, (run) => run.pendingApprovals.length > 0)
+    f.mock.send('turn/completed', { turn: { id: run.turnId, status: 'completed' } })
+    await waitFor(f.service, f.taskId, (entry) => entry.status === 'completed')
+    await assert.rejects(f.service.decide(run.id, waiting.pendingApprovals[0].id, true), /失效/)
+    assert.equal(f.service.list(f.taskId)[0].status, 'completed')
+    assert.equal(f.mock.answers.some((answer) => answer.id === 109 && answer.value?.decision === 'accept'), false)
+  } finally { await f.close() }
+})
+
+test('发送结果未知时阻止重复执行，可同步真实历史，重启不自动发送', async () => {
+  const f = await fixture({ uncertain: true })
+  try {
+    const run = await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (run) => run.status === 'disconnected')
+    await assert.rejects(f.service.start(f.taskId, f.args()), /同一项目/)
+    await f.service.refresh(run.id)
+    assert.equal(f.service.list(f.taskId)[0].status, 'completed')
+    assert.equal(f.service.list(f.taskId)[0].output, '测试回复')
+    assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 1)
+    await f.service.close()
+    const restarted = await CodexService.open(f.directory, f.board, f.mock.connect)
+    try { assert.equal(restarted.list(f.taskId)[0].status, 'completed'); assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 1) }
+    finally { await restarted.close() }
+  } finally { await f.close() }
+})
+
+test('重启将运行记录标记断线；损坏执行记录禁止覆盖', async () => {
+  const f = await fixture({ hold: true })
+  try {
+    await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (run) => !!run.turnId)
+    await f.service.close()
+    const restarted = await CodexService.open(f.directory, f.board, f.mock.connect)
+    try { assert.equal(restarted.list(f.taskId)[0].status, 'disconnected') }
+    finally { await restarted.close() }
+    await writeFile(join(f.directory, 'codex-runs/runs.json'), '{broken')
+    await assert.rejects(CodexService.open(f.directory, f.board, f.mock.connect), /损坏/)
+    assert.equal(await readFile(join(f.directory, 'codex-runs/runs.json'), 'utf8'), '{broken')
+  } finally { await f.close() }
+})
+
+test('重启恢复状态立即写入磁盘', async () => {
+  const f = await fixture({ hold: true })
+  try {
+    await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (run) => !!run.turnId)
+    await f.service.close()
+    const path = join(f.directory, 'codex-runs/runs.json')
+    const records = JSON.parse(await readFile(path, 'utf8'))
+    records[0].status = 'running'
+    records[0].pendingApprovals = []
+    await writeFile(path, JSON.stringify(records))
+    const restarted = await CodexService.open(f.directory, f.board, f.mock.connect)
+    try {
+      assert.equal(restarted.list(f.taskId)[0].status, 'disconnected')
+      await restarted.close()
+      const persisted = JSON.parse(await readFile(path, 'utf8'))
+      assert.equal(persisted[0].status, 'disconnected')
+    } finally { await restarted.close() }
+  } finally { await f.close() }
+})
+
+test('启动阶段关闭可恢复为未发送失败，不遗留项目执行锁', async () => {
+  const f = await fixture({ hold: true, blockConnect: true })
+  try {
+    const run = await f.service.start(f.taskId, f.args())
+    await f.mock.connectStarted
+    const closing = f.service.close()
+    await waitFor(f.service, f.taskId, (entry) => entry.status === 'failed')
+    f.mock.releaseConnect()
+    await closing
+    assert.equal(f.service.list(f.taskId)[0].status, 'failed')
+    assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+    const restarted = await CodexService.open(f.directory, f.board, f.mock.connect)
+    try {
+      assert.equal(restarted.list(f.taskId)[0].status, 'failed')
+      const task = f.board.snapshot().tasks[0]
+      await restarted.start(f.taskId, { ...f.args(), expectedVersion: task.version! })
+      const resumed = await waitFor(restarted, f.taskId, (entry) => entry.id !== run.id && !!entry.turnId)
+      f.mock.send('turn/completed', { turn: { id: resumed.turnId, status: 'completed' } })
+      await waitFor(restarted, f.taskId, (entry) => entry.id !== run.id && entry.status === 'completed')
+    } finally { await restarted.close() }
+  } finally { await f.close() }
+})
+
+test('Codex HTTP 接口要求人工配对、CSRF，拒绝 agent、任意路径与活动任务删除', async () => {
+  const f = await fixture({ hold: true })
+  const server = createBoardServer(f.board, undefined, { uiKey: 'codex-test-key', codex: f.service })
+  server.listen(0, '127.0.0.1'); await once(server, 'listening')
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  try {
+    const path = `/api/tasks/${f.taskId}/codex/runs`
+    assert.equal((await fetch(origin + path)).status, 401)
+    const pair = await fetch(origin + '/api/session', { headers: { 'X-Kanban-UI-Key': 'codex-test-key' } })
+    const { csrf } = await pair.json() as { csrf: string }
+    const headers = { Cookie: pair.headers.get('set-cookie')!.split(';')[0], 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json' }
+    assert.equal((await fetch(origin + path, { headers: { ...headers, Authorization: 'Bearer agent' } })).status, 403)
+    assert.equal((await fetch(origin + path, { method: 'POST', headers: { ...headers, 'X-Kanban-CSRF': '' }, body: JSON.stringify(f.args()) })).status, 403)
+    assert.equal((await fetch(origin + path, { method: 'POST', headers, body: JSON.stringify({ ...f.args(), cwd: f.directory }) })).status, 400)
+    const result = await fetch(origin + path, { method: 'POST', headers, body: JSON.stringify(f.args()) })
+    assert.equal(result.status, 202)
+    const run = await result.json() as CodexRun
+    await waitFor(f.service, f.taskId, (entry) => !!entry.turnId)
+    const original = f.board.snapshot()
+    const deleted = { ...original, tasks: [] }
+    const blocked = await fetch(`${origin}/api/board`, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: original.revision, operationId: randomUUID(), board: deleted }) })
+    assert.equal(blocked.status, 409)
+    assert.equal((await blocked.json() as { error: string }).error, 'codex_active_task')
+    assert.equal(f.board.snapshot().tasks[0].id, f.taskId)
+    f.mock.send('turn/completed', { turn: { id: 'turn-1', status: 'completed' } })
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    assert.equal((await fetch(`${origin}/api/codex/runs/${run.id}/refresh`, { method: 'POST', headers, body: '{"permission":"danger-full-access"}' })).status, 400)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 1)
+    const finishedBoard = f.board.snapshot()
+    const allowed = await fetch(`${origin}/api/board`, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: finishedBoard.revision, operationId: randomUUID(), board: { ...finishedBoard, tasks: [] } }) })
+    assert.equal(allowed.status, 200)
+  } finally { server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done())); await f.close() }
+})
+
+test('真实 stdio 传输初始化、消息往返和正常退出时拒绝未完成请求', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-rpc-'))
+  const file = join(directory, 'fake-server.mjs')
+  await writeFile(file, `import { createInterface } from 'node:readline';
+createInterface({input:process.stdin}).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'exit-now') process.exit(0);
+  else if (m.method === 'invalid-message') process.stdout.write('null\\n');
+  else if (m.id !== undefined) process.stdout.write(JSON.stringify({id:m.id,result:{method:m.method}})+'\\n');
+});`)
+  let failed = false
+  const rpc = await CodexRpc.connect(directory, () => {}, () => { failed = true }, { command: process.execPath, args: [file] })
+  try {
+    assert.deepEqual(await rpc.request('test', {}), { method: 'test' })
+    await assert.rejects(rpc.request('invalid-message', {}), /无效协议消息/)
+    assert.equal(failed, true)
+    await assert.rejects(rpc.request('exit-now', {}), /不可用/)
+    assert.equal(failed, true)
+  } finally { await rpc.close(); await rm(directory, { recursive: true }) }
+})

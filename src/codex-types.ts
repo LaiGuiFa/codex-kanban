@@ -1,0 +1,46 @@
+export const CODEX_PERMISSIONS = {
+  'read-only': '只读',
+  'workspace-write': '工作区写入',
+  'danger-full-access': '全权限',
+} as const
+export type CodexPermission = keyof typeof CODEX_PERMISSIONS
+export type CodexApproval = 'never' | 'on-request'
+export type CodexRunStatus = 'starting' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'interrupted' | 'disconnected'
+export const CODEX_RUN_LABELS: Record<CodexRunStatus, string> = {
+  starting: '正在连接', running: '执行中', waiting_approval: '等待人工审批', completed: '本轮已结束',
+  failed: '执行失败', interrupted: '已停止', disconnected: '连接中断，需同步',
+}
+export interface CodexModel { id: string; name: string; isDefault: boolean }
+export interface CodexStart {
+  operationId: string
+  expectedVersion: number
+  model: string
+  permission: CodexPermission
+  approval: CodexApproval
+  fullAccessConfirmed: boolean
+  parentRunId?: string
+  message?: string
+}
+export interface CodexRun {
+  id: string
+  taskId: string
+  projectId: string
+  taskVersion: number
+  title: string
+  cwd: string
+  createdAt: number
+  updatedAt: number
+  status: CodexRunStatus
+  requested: { model: string; permission: CodexPermission; approval: CodexApproval }
+  effective?: { model: string; cwd: string; approval: string; reviewer: string; sandbox: Record<string, unknown> }
+  turnPolicy?: Record<string, unknown>
+  threadId?: string
+  turnId?: string
+  parentRunId?: string
+  prompt: string
+  output: string
+  truncated: boolean
+  events: { time: number; text: string }[]
+  error?: string
+  pendingApprovals: { id: string; method: string; details: string }[]
+}
