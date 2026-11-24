@@ -55,8 +55,9 @@ import {
   type TaskDecision,
   type Urgency,
 } from './data'
-import { boardRequest, BoardRequestError } from './api'
+import { boardRequest, BoardRequestError, requestPairingAddress } from './api'
 import { AgentSettings } from './AgentSettings'
+import { BrowserSettings } from './BrowserSettings'
 import { Attachments } from './Attachments'
 import { GitDiff } from './GitDiff'
 import { CodexPanel } from './CodexPanel'
@@ -877,6 +878,9 @@ export function App() {
   const [decision, setDecision] = useState<{ taskId: string; kind: TaskDecision } | null>(null)
   const [projectForm, setProjectForm] = useState(false)
   const [agentSettings, setAgentSettings] = useState(false)
+  const [browserSettings, setBrowserSettings] = useState(false)
+  const [pairingRequestBusy, setPairingRequestBusy] = useState(false)
+  const [pairingMessage, setPairingMessage] = useState('')
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropStatus, setDropStatus] = useState<Status | null>(null)
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null)
@@ -943,7 +947,7 @@ export function App() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (form || detailId || projectForm || agentSettings) return
+      if (form || detailId || projectForm || agentSettings || browserSettings) return
       const target = e.target as HTMLElement
       if (target.closest('input, textarea, select, [contenteditable="true"]')) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -957,7 +961,7 @@ export function App() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [form, detailId, projectForm, agentSettings])
+  }, [form, detailId, projectForm, agentSettings, browserSettings])
 
   const commit = async (next: BoardData, message: string, importing = false): Promise<boolean> => {
     if (!connected || writing.current) {
@@ -1243,10 +1247,10 @@ export function App() {
           </div>
           <div className="topbar-right">
             <button className="button secondary" onClick={() => setAgentSettings(true)}><Code2 size={14} />Agent 工具</button>
-            <span className="local-indicator">
+            <button className="local-indicator browser-auth-button" onClick={() => setBrowserSettings(true)}>
               <i />
-              本地模式
-            </span>
+              浏览器认证
+            </button>
             <span className="topbar-divider" />
             <span className="topbar-avatar">我</span>
           </div>
@@ -1427,6 +1431,12 @@ export function App() {
           {serviceError && (
             <div className="storage-warning" role="alert">
               {serviceError}
+              {!connected && <div className="pairing-recovery"><button className="button secondary" disabled={pairingRequestBusy} onClick={async () => {
+                setPairingRequestBusy(true); setPairingMessage('')
+                try { setPairingMessage(await requestPairingAddress()) }
+                catch (error) { setPairingMessage(error instanceof Error ? error.message : '获取配对地址失败。') }
+                finally { setPairingRequestBusy(false) }
+              }}>{pairingRequestBusy ? '正在重新获取…' : '重新获取配对地址'}</button>{pairingMessage && <span role="status">{pairingMessage}</span>}</div>}
             </div>
           )}
           {connected && data.revision === 0 && hasLegacyData && (
@@ -1657,6 +1667,7 @@ export function App() {
         />
       )}
       {agentSettings && <Modal title="Agent 工具" onClose={() => setAgentSettings(false)} className="project-modal"><AgentSettings projects={data.projects} onBusyChange={setSaving} /></Modal>}
+      {browserSettings && <Modal title="浏览器认证" onClose={() => setBrowserSettings(false)} className="project-modal"><BrowserSettings connected={connected} onBusyChange={setSaving} /></Modal>}
       {toast && (!toast.error || (!form && !detail && !projectForm)) && (
         <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
           {toast.error ? <Circle size={16} /> : <CircleCheck size={16} />}

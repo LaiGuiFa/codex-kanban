@@ -9,8 +9,9 @@ import { validateBoard } from '../src/data.ts'
 import { projectGitOverview, projectGitPatch } from './git.ts'
 import type { GitMode } from '../src/git-types.ts'
 import type { CodexService } from './codex.ts'
+import { BrowserRegistry } from './browsers.ts'
 
-interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService }
+interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; browsers?: BrowserRegistry; onPairingRequested?: (url: string) => void }
 
 export function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -34,7 +35,9 @@ export async function readJson(request: IncomingMessage, limit = 5_000_000): Pro
 }
 
 export function createBoardServer(store: BoardStore, fallback?: (request: IncomingMessage, response: ServerResponse) => void, options: ServiceOptions = { uiKey: randomBytes(32).toString('hex') }) {
-  const sessions = new Map<string, { csrf: string; expires: number }>()
+  const sessions = new Map<string, { csrf: string; expires: number; browserId: string }>()
+  const browsers = options.browsers ?? new BrowserRegistry()
+  let lastPairingRequest = 0
   return createServer(async (request, response) => {
     try {
       const port = (response.socket?.address() as { port?: number }).port
@@ -57,24 +60,59 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         json(response, 404, { error: 'not_found' }); return
       }
       if (request.headers.authorization) throw new BoardError(403, 'human_only', '网页接口不接受 agent 凭证。')
+      const pairingUrl = `${url.origin}/#pair=${options.uiKey}`
+      if (url.pathname === '/api/pairing/request' && request.method === 'POST') {
+        if (origin !== url.origin) throw new BoardError(403, 'origin', '请从当前看板页面重新获取配对地址。')
+        if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'pairing_input', '不接受额外参数。')
+        if (Date.now() - lastPairingRequest < 30_000) throw new BoardError(429, 'pairing_rate', '配对地址刚刚已输出，请查看服务启动终端，或 30 秒后重试。')
+        if (!options.onPairingRequested) throw new BoardError(503, 'pairing_unavailable', '请到服务启动终端查看完整配对地址。')
+        options.onPairingRequested(pairingUrl)
+        lastPairingRequest = Date.now()
+        json(response, 200, { message: '配对地址已重新显示在服务启动终端，请复制完整地址到浏览器打开。' }); return
+      }
       const cookie = request.headers.cookie?.split(';').map((part) => part.trim()).find((part) => part.startsWith('kanban_ui='))?.slice(10)
       const session = cookie ? sessions.get(cookie) : undefined
       if (url.pathname === '/api/session' && request.method === 'GET') {
         for (const [id, entry] of sessions) if (entry.expires < Date.now()) sessions.delete(id)
-        if (session && session.expires > Date.now()) { json(response, 200, { csrf: session.csrf }); return }
         const key = request.headers['x-kanban-ui-key']
-        if (typeof key !== 'string' || key.length !== options.uiKey.length || !timingSafeEqual(Buffer.from(key), Buffer.from(options.uiKey))) throw new BoardError(401, 'pairing', '首次打开或服务重启后，请使用服务启动时显示的完整配对地址。')
+        const browserKey = request.headers['x-kanban-browser-key']
+        let browserId: string
+        let rememberedKey: string | undefined
+        if (typeof key === 'string' && key) {
+          if (Buffer.byteLength(key) !== Buffer.byteLength(options.uiKey) || !timingSafeEqual(Buffer.from(key), Buffer.from(options.uiKey))) throw new BoardError(401, 'pairing', '配对地址已失效，请重新获取配对地址。')
+          if (sessions.size >= 100) throw new BoardError(429, 'sessions', '本地会话过多，请稍后重试。')
+          const issued = await browsers.issue(request.headers['user-agent'] ?? '')
+          browserId = issued.id; rememberedKey = issued.token
+        } else {
+          if (typeof browserKey !== 'string' || !browserKey) throw new BoardError(401, 'pairing', '当前浏览器尚未配对，请使用完整配对地址；已配对的浏览器会自动恢复认证。')
+          browserId = browsers.authenticate(browserKey)
+          if (session && session.expires > Date.now() && session.browserId === browserId) { json(response, 200, { csrf: session.csrf }); return }
+        }
         if (sessions.size >= 100) throw new BoardError(429, 'sessions', '本地会话过多，请稍后重试。')
         const id = randomBytes(32).toString('hex')
         const csrf = randomBytes(32).toString('hex')
-        sessions.set(id, { csrf, expires: Date.now() + 12 * 3_600_000 })
+        sessions.set(id, { csrf, expires: Date.now() + 12 * 3_600_000, browserId })
         response.setHeader('Set-Cookie', `kanban_ui=${id}; HttpOnly; SameSite=Strict; Path=/`)
-        json(response, 200, { csrf }); return
+        json(response, 200, { csrf, ...(rememberedKey ? { browserKey: rememberedKey } : {}) }); return
       }
-      if (!session || session.expires < Date.now()) throw new BoardError(401, 'session', '网页会话已失效，请刷新页面。')
-      if (request.method !== 'GET') {
+      if (!session || session.expires < Date.now() || !browsers.has(session.browserId)) throw new BoardError(401, 'session', '网页会话已失效，正在尝试恢复浏览器认证；若已撤销，请重新配对。')
+      if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers') {
         const csrf = request.headers['x-kanban-csrf']
-        if (typeof csrf !== 'string' || csrf.length !== session.csrf.length || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
+        if (typeof csrf !== 'string' || Buffer.byteLength(csrf) !== Buffer.byteLength(session.csrf) || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
+      }
+      if (url.pathname === '/api/pairing' && request.method === 'POST') {
+        if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'pairing_input', '不接受额外参数。')
+        json(response, 200, { url: pairingUrl }); return
+      }
+      if (url.pathname === '/api/browsers' && request.method === 'GET') {
+        json(response, 200, { browsers: browsers.list().map((entry) => ({ ...entry, current: entry.id === session.browserId })) }); return
+      }
+      const browserRevoke = /^\/api\/browsers\/([a-f0-9-]{36})$/.exec(url.pathname)
+      if (browserRevoke && request.method === 'DELETE') {
+        await browsers.revoke(browserRevoke[1])
+        for (const [id, entry] of sessions) if (entry.browserId === browserRevoke[1]) sessions.delete(id)
+        if (session.browserId === browserRevoke[1]) response.setHeader('Set-Cookie', 'kanban_ui=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')
+        json(response, 200, { ok: true }); return
       }
       if (url.pathname === '/api/board' && request.method === 'GET') { json(response, 200, store.snapshot()); return }
       const codexModels = /^\/api\/projects\/([^/]+)\/codex\/models$/.exec(url.pathname)

@@ -2266,6 +2266,10 @@ select option {
 .agent-list { list-style: none; padding: 0; }
 .agent-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
 .agent-list p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+.browser-auth-button { white-space: nowrap; }
+.browser-auth-button:hover { color: var(--green); }
+.browser-list-heading { margin-top: 22px; }
+.pairing-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
 .attachment-section { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
 .attachment-section h4 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 13px; }
 .attachment-upload { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; border: 1px dashed #b8c9c0; border-radius: 9px; padding: 14px; font-size: 12px; }

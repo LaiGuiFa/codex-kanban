@@ -7,6 +7,7 @@ import { AgentRegistry } from './agents.ts'
 import { randomBytes } from 'node:crypto'
 import { AttachmentStore } from './attachments.ts'
 import { CodexService } from './codex.ts'
+import { BrowserRegistry } from './browsers.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const port = Number(process.env.KANBAN_PORT ?? 5173)
@@ -16,9 +17,11 @@ const store = await BoardStore.open(directory)
 const agents = await AgentRegistry.open(directory)
 const attachments = await AttachmentStore.open(directory)
 const codex = await CodexService.open(directory, store)
+const browsers = await BrowserRegistry.open(directory)
 const uiKey = randomBytes(32).toString('hex')
 const web = await createWebUi(root, directory, port)
-const server = createBoardServer(store, web.middleware, { uiKey, agents, attachments, codex })
+const printPairing = (url: string) => console.log(`Kanban: ${url}`)
+const server = createBoardServer(store, web.middleware, { uiKey, agents, attachments, codex, browsers, onPairingRequested: printPairing })
 let stopping = false
 async function stop() {
   if (stopping) return
@@ -32,4 +35,4 @@ async function stop() {
 server.on('error', async (error) => { console.error(error.message); await stop(); process.exitCode = 1 })
 process.once('SIGINT', async () => { await stop() })
 process.once('SIGTERM', async () => { await stop() })
-server.listen(port, '127.0.0.1', () => console.log(`Kanban: http://127.0.0.1:${port}/#pair=${uiKey}`))
+server.listen(port, '127.0.0.1', () => printPairing(`http://127.0.0.1:${port}/#pair=${uiKey}`))

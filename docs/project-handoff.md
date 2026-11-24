@@ -1,6 +1,6 @@
 # Kanban 已完成功能与项目交接说明
 
-更新日期：2026-11-24。代码基线：`2d5d052`。本文用于新会话快速接手，功能变化后应同步更新；实际行为以当前代码和检查结果为准。
+更新日期：2026-11-24。此前提交基线：`92b8b7b`；本次新增浏览器持久认证、撤销及配对地址恢复入口。本文用于新会话快速接手，功能变化后应同步更新；实际行为以当前代码和检查结果为准。
 
 ## 1. 项目定位与当前结论
 
@@ -21,7 +21,8 @@ npm run dev
 ```
 
 - 依赖已安装且未变更时直接运行 `npm run dev`；入口是 `server/main.ts`，由同一服务提供网页、人工 API 和 MCP。
-- 默认监听 `127.0.0.1:5173`；打开终端输出的完整配对地址。首次访问或服务重启后需重新配对；配对地址是人工管理凭证，不写入任务、文档或 Git，也不交给 agent。
+- 默认监听 `127.0.0.1:5173`；首次打开终端输出的完整配对地址后记住当前浏览器，关闭页面或服务重启后自动恢复认证。撤销、清除站点数据或更换浏览器/来源后需重新配对；配对地址是人工管理凭证，不写入任务、文档或 Git，也不交给 agent。
+- 顶栏“浏览器认证”提供浏览器列表、手动撤销和重新获取配对地址。已认证可直接显示/复制地址；未认证只触发地址重新输出到服务终端，30 秒限流，不向未认证响应返回配对码。撤销会同时失效该凭证的所有会话；当前浏览器撤销后退出。
 - 可通过 `KANBAN_PORT`（1–65534）、`KANBAN_DATA_DIR` 指定端口与数据目录；Vite HMR 使用相邻的 `端口 + 1`。同一数据目录只允许一个服务实例。
 - `npx vite`、`npm run preview` 只提供前端，不包含台账 API，不能用于操作任务。目前交付的是本地开发运行方式，未交付独立生产部署方案。
 - 使用流程：建立项目 → 新建任务并填写描述/清单、添加附件 → 执行与讨论 → 提交审查 → 人工审查 → 人工验收。
@@ -88,14 +89,14 @@ npm run dev
 
 ## 6. 数据、接口与保护机制
 
-- 默认数据目录 `.kanban/`：`board.json` 保存项目/任务/版本/操作回执；`agents.json` 保存凭证摘要和授权项目；`uploads/` 保存附件；`codex-runs/runs.json` 保存执行记录、需求快照、输出和权限核对信息。备份前停止对应服务，再复制整个数据目录。
+- 默认数据目录 `.kanban/`：`board.json` 保存项目/任务/版本/操作回执；`agents.json` 保存 agent 凭证摘要和授权项目；`browsers.json` 保存浏览器凭证摘要、名称与创建时间；`uploads/` 保存附件；`codex-runs/runs.json` 保存执行记录、需求快照、输出和权限核对信息。备份前停止对应服务，再复制整个数据目录。浏览器明文凭证保存在对应来源 localStorage，清除后须重新配对。
 - 台账串行写入，临时文件落盘后原子替换；网页检查看板 `revision`，agent 检查任务 `version`；最近 100 个操作保留去重回执。
 - 网页每两秒同步。保存失败不更新成功状态；未知结果先核对落盘回执，仍不能确认则暂停本页写入；其他页面删除任务时保留详情草稿供复制。
 - 新服务以空任务列表开始，保留预设项目；`createDemoBoard()` 中的演示任务不代表已经写入真实台账。`loadBoard()`/旧存储兼容代码也不代表当前网页仍以 localStorage 为主存储。
 - 旧 localStorage 键为 `kanban-web-board-v1`；在原浏览器、原来源可显式导入空台账，不自动导入，不删除原数据，禁止覆盖已有服务台账。
-- 服务仅监听本机；校验 Host/Origin，人工写接口要求会话及 CSRF，MCP 要求专属 Bearer。人工 GET 当前只要求有效会话，`/api/session` 可凭有效 Cookie 取回 CSRF；静态文件已有敏感目录限制，但最新工作区测试发现 `/@id/` 路径旁路，详见第 8 节。
+- 服务仅监听本机；校验 Host/Origin，人工写接口及 GET `/api/board`、`/api/browsers` 要求会话及 CSRF，MCP 要求专属 Bearer。`/api/session` 必须提供配对码或有效浏览器凭证，不能只凭 Cookie 恢复；其他人工 GET 沿用会话校验（附件图片/下载依赖 Cookie）。临时会话 12 小时，浏览器凭证持续有效至撤销。静态文件仍存在 `/@id/` 路径旁路，详见第 8 节。
 - 台账损坏时停止启动以避免覆盖。异常死进程锁可恢复；损坏 `service.lock` 或残留 `recovery.lock` 须先确认服务已停止再备份处理，不在运行中删锁。
-- 人工 API：`/api/session`、`/api/board`、`/api/import`、`/api/agents`、`/api/uploads`、任务附件下载路径、`/api/projects/:id/git`、`/api/projects/:id/codex/models`、`/api/tasks/:id/codex/runs` 及执行记录的停止/同步/审批路径；精确方法、字段与检查见 `server/http.ts`。
+- 人工 API：`/api/session`、`/api/browsers` 及撤销路径、`/api/pairing`、`/api/pairing/request`、`/api/board`、`/api/import`、`/api/agents`、`/api/uploads`、任务附件下载路径、`/api/projects/:id/git`、`/api/projects/:id/codex/models`、`/api/tasks/:id/codex/runs` 及执行记录的停止/同步/审批路径；精确方法、字段与检查见 `server/http.ts`。
 
 ## 7. 修改时先看哪些代码
 
@@ -105,6 +106,7 @@ npm run dev
 | `src/App.tsx` | 主页面；TaskForm/TaskDetail/TaskDecisionForm/TaskDiscussion/ProjectForm；`commit`、`moveTask`、`requestDecision`、`decideTask`、`saveTask` 和侧栏状态 |
 | `src/styles.css` | 页面、弹窗、看板、桌面折叠及小屏样式 |
 | `src/api.ts`、`src/api-response.ts` | 配对、会话、网页请求、响应类型/JSON 异常提示 |
+| `src/BrowserSettings.tsx`、`server/browsers.ts` | 已记住浏览器、手动撤销、配对地址恢复、凭证摘要持久化 |
 | `src/AgentSettings.tsx`、`src/Attachments.tsx` | 凭证授权面板、附件上传/预览/下载 |
 | `src/GitDiff.tsx`、`src/git-types.ts` | Git diff 弹窗与前后端共享类型 |
 | `server/main.ts`、`server/web.ts` | 本地服务入口、Vite 中间件、敏感目录静态访问保护 |
@@ -121,28 +123,28 @@ npm run dev
 
 ## 8. 已做检查、近期修复和提交
 
-- 本次文档核对运行 `npm test`（2026-11-24）：31 项中 28 项通过、3 项失败；其中 Codex 专项 13 项通过。本次结果来自包含既有 `tests/agent.test.ts`、`tests/board.test.ts`、`tests/web.test.ts` 未提交改动的工作区，三份测试未修改、未纳入本次文档提交；仅检出已提交代码不能直接复现同样的 31 项用例。
-- 历史交接记载完整 Node 回归 30 项通过；该记录不代表当前工作区。当前失败及代码核对如下，本次未进行业务代码修复：
+- 浏览器持久认证功能全量回归（2026-11-24）：`npm test` 共 36 项，34 项通过、2 项失败；Codex 专项 13 项通过。新增 `tests/browsers.test.ts` 的 5 项测试通过，覆盖摘要落盘、保存失败、重启恢复、会话撤销、配对地址恢复和请求边界。
+- 此前 31 项中 28 项通过、3 项失败的测试已随 `92b8b7b` 提交；本次网页读取凭证校验已通过，另外两项仍失败。更早的完整 30 项通过记录不能代表当前结果：
 
 | 检查 | 当前结果与影响 | 代码入口 |
 | --- | --- | --- |
 | agent 累积写入容量 | 接近人工全板请求上限后，新增任务未被 `board_capacity` 拒绝；台账可能超过人工保存的 5,000,000 字节请求上限 | `tests/agent.test.ts`；`server/store.ts` 的 `mutate`；`server/http.ts` 的 `readJson` |
-| 网页读取凭证校验 | 有效 Cookie 请求 `/api/session` 返回 200，既有测试预期 401；根据代码，GET `/api/board` 也不要求 CSRF，尚未满足新增读取校验断言 | `tests/board.test.ts`；`server/http.ts` 的会话分支与 GET 校验 |
+| 网页读取凭证校验 | 已通过：只有 Cookie 请求 `/api/session` 返回 401，GET `/api/board` 缺少 CSRF 返回 403；有效浏览器凭证可恢复会话 | `tests/board.test.ts`、`tests/browsers.test.ts`；`server/http.ts` |
 | 私有文件静态访问 | `/@id/` raw/import 路径在临时 junction 测试目录返回了私有文件内容，现有静态限制仍可被旁路 | `tests/web.test.ts`；`server/web.ts` 的路径解析与 Vite 转发 |
 
 - 已做浏览器检查：独立测试数据的建卡、刷新恢复、清单/评论/审查验收、附件上传预览下载、Git diff；近期在原页面检查配对恢复、桌面折叠/键盘展开与小屏抽屉。具体证据及未覆盖项见 [implementation-queue.md](implementation-queue.md)。
-- 最近修复：旧纯 Vite 服务把 `/api/session` 回退为 HTML，导致 `Unexpected token '<'`；正确入口为 `npm run dev`，现在对非 JSON/损坏 JSON 提供明确提示。服务重启后的配对失效是预期行为。
+- 最近修复：旧纯 Vite 服务把 `/api/session` 回退为 HTML，导致 `Unexpected token '<'`；正确入口为 `npm run dev`，现在对非 JSON/损坏 JSON 提供明确提示。浏览器认证新增自动恢复，401 或明确的 CSRF 403 最多恢复重试一次，避免跨标签共享 Cookie 更新后持续失败。
 - 未运行类型检查或生产构建。`npm test` 是测试命令；`npm run build` 同时执行类型检查与 Vite 构建，须用户明确要求后执行。
-- 本次核对源码、运行上述 Node 测试并更新文档；未重新进行浏览器交互或真实 Codex 权限验证，前述浏览器记录属于历史检查。
+- 本次以独立数据目录实测首次配对、新开普通地址、服务重启恢复、重新配对后旧标签恢复、已认证获取地址、撤销当前/其他凭证、撤销后刷新保持未认证及未认证重新输出地址。只读复查未发现新的阻塞问题；未验证真实 Codex 权限。
 - 本次服务启动检查：初次启动因旧 `service.lock` 的 PID 被微信进程复用而拒绝。确认没有对应看板服务后，将旧锁备份到忽略的 `.preview/` 再启动，未结束其他程序。当前锁只检查 PID 是否存活，不核验进程身份；遇到同类情况先核对服务和锁，再备份处理。
-- 恢复后 `node server/main.ts` 正常监听本机 5173 端口；首页、图标、Vite 客户端、前端入口模块、配对及已认证台账读取均返回 200，未认证台账读取返回 401。启动错误日志为空，台账 `board.json` 的 SHA-256 与启动前一致；本次未执行人工写入或真实模型任务。
+- 本次还确认旧后台未重启会导致“新页面、旧接口”，刷新无法解决；已切换至新后台。`node server/main.ts` 正常监听本机 5173，首页返回 200，启动错误日志为空，台账 `board.json` 的 SHA-256 与切换前一致；本次未执行真实模型任务。
 - 主要提交：`6cf0f10` 本地台账；`c899e41` MCP；`0c68ccc` 附件；`67ad206` Codex 阻塞说明；`bb1de03` Git diff；`249152f` 接口报错；`ebfda28` 侧栏折叠；`2d5d052` Codex App Server 会话。
 
 ## 9. 未完成事项与下次接手约定
 
 - K-001、K-002、K-003、K-004、K-005 已有代码实现；K-004 的真实桌面权限回读和读写边界仍需目标机器验收。历史核验见 [codex-session-integration.md](codex-session-integration.md)。
 - 未实现：任务专属 Git 执行基线、附件孤立文件回收、Git 写操作、执行上下文自动纳入追加评论及附件正文；Codex 真实权限验证未完成前，不要把受控连接器测试当作生产权限证明。
-- 当前工作区的容量、网页读取校验、静态文件旁路三项回归失败尚待处理；修复前先确认范围，不应为了通过测试直接放宽断言。
+- 当前累计容量、静态文件旁路两项回归失败尚待处理；修复前先确认范围，不应为了通过测试直接放宽断言。
 - 仅在 `kanban` 仓库按本次需求修改，先读相关代码；保留用户数据和未提交改动，不顺手重构。业务变化后同步更新本文与相关专题文档。
 - 仅在用户明确要求时执行 Git 提交，不自动 push；依赖、`.kanban/`、`.preview/`、缓存、密钥和构建产物不提交。详细忽略规则见 `.gitignore`；没有明确指令不执行编译/构建。
 
