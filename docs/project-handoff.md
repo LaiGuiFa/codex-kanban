@@ -88,14 +88,14 @@ npm run dev
 
 ## 6. 数据、接口与保护机制
 
-- 默认数据目录 `.kanban/`：`board.json` 保存项目/任务/版本/操作回执；`agents.json` 保存凭证摘要和授权项目；`uploads/` 保存附件。备份前停止对应服务，再复制整个数据目录。
+- 默认数据目录 `.kanban/`：`board.json` 保存项目/任务/版本/操作回执；`agents.json` 保存凭证摘要和授权项目；`uploads/` 保存附件；`codex-runs/runs.json` 保存执行记录、需求快照、输出和权限核对信息。备份前停止对应服务，再复制整个数据目录。
 - 台账串行写入，临时文件落盘后原子替换；网页检查看板 `revision`，agent 检查任务 `version`；最近 100 个操作保留去重回执。
 - 网页每两秒同步。保存失败不更新成功状态；未知结果先核对落盘回执，仍不能确认则暂停本页写入；其他页面删除任务时保留详情草稿供复制。
 - 新服务以空任务列表开始，保留预设项目；`createDemoBoard()` 中的演示任务不代表已经写入真实台账。`loadBoard()`/旧存储兼容代码也不代表当前网页仍以 localStorage 为主存储。
 - 旧 localStorage 键为 `kanban-web-board-v1`；在原浏览器、原来源可显式导入空台账，不自动导入，不删除原数据，禁止覆盖已有服务台账。
-- 服务仅监听本机；校验 Host/Origin，人工写接口要求会话及 CSRF，MCP 要求专属 Bearer。静态文件服务阻止公开台账、凭证、上传原文件和敏感目录。
+- 服务仅监听本机；校验 Host/Origin，人工写接口要求会话及 CSRF，MCP 要求专属 Bearer。人工 GET 当前只要求有效会话，`/api/session` 可凭有效 Cookie 取回 CSRF；静态文件已有敏感目录限制，但最新工作区测试发现 `/@id/` 路径旁路，详见第 8 节。
 - 台账损坏时停止启动以避免覆盖。异常死进程锁可恢复；损坏 `service.lock` 或残留 `recovery.lock` 须先确认服务已停止再备份处理，不在运行中删锁。
-- 人工 API：`/api/session`、`/api/board`、`/api/import`、`/api/agents`、`/api/uploads`、任务附件下载路径及 `/api/projects/:id/git`；精确方法、字段与检查见 `server/http.ts`。
+- 人工 API：`/api/session`、`/api/board`、`/api/import`、`/api/agents`、`/api/uploads`、任务附件下载路径、`/api/projects/:id/git`、`/api/projects/:id/codex/models`、`/api/tasks/:id/codex/runs` 及执行记录的停止/同步/审批路径；精确方法、字段与检查见 `server/http.ts`。
 
 ## 7. 修改时先看哪些代码
 
@@ -112,22 +112,36 @@ npm run dev
 | `server/store.ts` | BoardStore：锁、串行队列、版本检查、原子落盘和去重 |
 | `server/agents.ts`、`server/mcp.ts` | 凭证管理、工具 schema、项目/字段/状态限制及 MCP 传输 |
 | `server/attachments.ts`、`server/git.ts` | 附件存储/校验/下载，Git 只读命令及路径限制 |
+| `src/CodexPanel.tsx`、`src/codex-types.ts` | Codex 执行面板、真实模型选择、权限和执行记录类型 |
+| `server/codex.ts`、`server/codex-rpc.ts` | 执行生命周期、权限核对、审批、记录落盘、App Server 发现与 stdio 传输 |
 
 数据链路：网页组件 → `src/api.ts` → `server/http.ts` → `BoardStore`；MCP 客户端 → `/mcp` → 凭证验证 → `handleMcp` → `executeAgentTool` → 同一个 `BoardStore`。附件正文和 Git diff 另由对应模块按授权读取。
 
+执行链路：`CodexPanel` → 人工 Codex API → `CodexService` → `CodexRpc` → 本机 App Server。首次消息包含标题、描述和验收条件，尚未自动纳入评论中的追加需求或附件正文；续聊发送人工补充消息。任务表单模型仅作分类，执行面板的模型和返回记录才对应实际执行。执行结束只结算执行记录，卡片保留进行中，继续由人工提交审查和验收。
+
 ## 8. 已做检查、近期修复和提交
 
-- 最近一次完整 Node 回归（2026-11-24）：`node --test --test-isolation=none tests/*.test.ts`，30 项通过；其中 Codex 专项 13 项。覆盖启动关闭、审批竞争、错线程、迟到轮次、权限核验、重启落盘和畸形协议消息。
+- 本次文档核对运行 `npm test`（2026-11-24）：31 项中 28 项通过、3 项失败；其中 Codex 专项 13 项通过。本次结果来自包含既有 `tests/agent.test.ts`、`tests/board.test.ts`、`tests/web.test.ts` 未提交改动的工作区，三份测试未修改、未纳入本次文档提交；仅检出已提交代码不能直接复现同样的 31 项用例。
+- 历史交接记载完整 Node 回归 30 项通过；该记录不代表当前工作区。当前失败及代码核对如下，本次未进行业务代码修复：
+
+| 检查 | 当前结果与影响 | 代码入口 |
+| --- | --- | --- |
+| agent 累积写入容量 | 接近人工全板请求上限后，新增任务未被 `board_capacity` 拒绝；台账可能超过人工保存的 5,000,000 字节请求上限 | `tests/agent.test.ts`；`server/store.ts` 的 `mutate`；`server/http.ts` 的 `readJson` |
+| 网页读取凭证校验 | 有效 Cookie 请求 `/api/session` 返回 200，既有测试预期 401；根据代码，GET `/api/board` 也不要求 CSRF，尚未满足新增读取校验断言 | `tests/board.test.ts`；`server/http.ts` 的会话分支与 GET 校验 |
+| 私有文件静态访问 | `/@id/` raw/import 路径在临时 junction 测试目录返回了私有文件内容，现有静态限制仍可被旁路 | `tests/web.test.ts`；`server/web.ts` 的路径解析与 Vite 转发 |
+
 - 已做浏览器检查：独立测试数据的建卡、刷新恢复、清单/评论/审查验收、附件上传预览下载、Git diff；近期在原页面检查配对恢复、桌面折叠/键盘展开与小屏抽屉。具体证据及未覆盖项见 [implementation-queue.md](implementation-queue.md)。
 - 最近修复：旧纯 Vite 服务把 `/api/session` 回退为 HTML，导致 `Unexpected token '<'`；正确入口为 `npm run dev`，现在对非 JSON/损坏 JSON 提供明确提示。服务重启后的配对失效是预期行为。
 - 未运行类型检查或生产构建。`npm test` 是测试命令；`npm run build` 同时执行类型检查与 Vite 构建，须用户明确要求后执行。
+- 本次只核对源码、运行上述 Node 测试并更新文档；未重新进行浏览器交互或真实 Codex 权限验证，前述浏览器记录属于历史检查。
 - 主要提交：`6cf0f10` 本地台账；`c899e41` MCP；`0c68ccc` 附件；`67ad206` Codex 阻塞说明；`bb1de03` Git diff；`249152f` 接口报错；`ebfda28` 侧栏折叠；`2d5d052` Codex App Server 会话。
 
 ## 9. 未完成事项与下次接手约定
 
 - K-001、K-002、K-003、K-004、K-005 已有代码实现；K-004 的真实桌面权限回读和读写边界仍需目标机器验收。历史核验见 [codex-session-integration.md](codex-session-integration.md)。
-- 未实现：任务专属 Git 执行基线、附件孤立文件回收、Git 写操作；Codex 真实权限验证未完成前，不要把受控连接器测试当作生产权限证明。
+- 未实现：任务专属 Git 执行基线、附件孤立文件回收、Git 写操作、执行上下文自动纳入追加评论及附件正文；Codex 真实权限验证未完成前，不要把受控连接器测试当作生产权限证明。
+- 当前工作区的容量、网页读取校验、静态文件旁路三项回归失败尚待处理；修复前先确认范围，不应为了通过测试直接放宽断言。
 - 仅在 `kanban` 仓库按本次需求修改，先读相关代码；保留用户数据和未提交改动，不顺手重构。业务变化后同步更新本文与相关专题文档。
-- 延续此前约定，功能检查通过后单独提交，不自动 push；依赖、`.kanban/`、`.preview/`、缓存、密钥和构建产物不提交。详细忽略规则见 `.gitignore`；没有明确指令不执行编译/构建。
+- 仅在用户明确要求时执行 Git 提交，不自动 push；依赖、`.kanban/`、`.preview/`、缓存、密钥和构建产物不提交。详细忽略规则见 `.gitignore`；没有明确指令不执行编译/构建。
 
-新会话可直接使用：**“请先阅读 `kanban/docs/project-handoff.md` 和适用的 AGENTS.md，再核对 Git 状态及本次涉及的源码。保持现有人工/agent 边界，不用 CLI 启动 Codex，不自动编译构建。本次需要修改：……”**
+新会话可直接使用：**“请先阅读 `kanban/docs/project-handoff.md` 和适用的 AGENTS.md，再核对 Git 状态及本次涉及的源码。保持现有人工/agent 边界；会话桥接使用 App Server stdio，不调用 `codex exec` 执行任务，不自动编译构建。本次需要修改：……”**
