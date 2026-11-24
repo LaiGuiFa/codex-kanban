@@ -89,3 +89,33 @@ test('Agent 同一任务的并发写入按任务版本保护，不影响其他�
     await assert.rejects(executeAgentTool(store, actor, 'taskboard_comment_add', { taskId: foreign.id, expectedVersion: foreign.version, text: '越权', operationId: randomUUID() }), /授权项目/)
   } finally { await store.close(); await rm(directory, { recursive: true }) }
 })
+
+test('Agent 累积写入不能超过人工全板请求预算，拒绝保持原子性并可继续删减', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-agent-budget-'))
+  const store = await BoardStore.open(directory)
+  try {
+    const board = createDemoBoard()
+    const template = { ...board.tasks[0], description: '中'.repeat(3_000), activity: [], checklist: [] }
+    board.tasks = []
+    while (Buffer.byteLength(JSON.stringify(board)) < 4_940_000) board.tasks.push({ ...template, id: `seed-${board.tasks.length}` })
+    await store.replace(0, board)
+    const actor = { id: randomUUID(), label: 'budget-test', projectIds: ['kanban'] }
+    let rejected = false
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const before = store.snapshot()
+      const persisted = await readFile(join(directory, 'board.json'), 'utf8')
+      try { await executeAgentTool(store, actor, 'taskboard_create', { title: '合法小请求', description: '中'.repeat(3_000), projectId: 'kanban', operationId: randomUUID() }) }
+      catch (error) {
+        assert.equal((error as { code: string }).code, 'board_capacity')
+        assert.deepEqual(store.snapshot(), before)
+        assert.equal(await readFile(join(directory, 'board.json'), 'utf8'), persisted)
+        rejected = true; break
+      }
+    }
+    assert.equal(rejected, true)
+    const current = store.snapshot()
+    assert.ok(Buffer.byteLength(JSON.stringify({ board: current, expectedRevision: current.revision, operationId: randomUUID() })) < 5_000_000)
+    current.tasks.pop()
+    assert.equal((await store.replace(current.revision!, current, false, randomUUID())).tasks.length, current.tasks.length)
+  } finally { await store.close(); await rm(directory, { recursive: true }) }
+})

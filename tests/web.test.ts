@@ -14,6 +14,7 @@ test('默认/自定义含 glob 字符的数据目录不被静态服务公开，�
   await mkdir(directory, { recursive: true })
   await writeFile(join(root, 'index.html'), '<html><body>test</body></html>')
   await writeFile(join(root, 'public/favicon.svg'), '<svg></svg>')
+  await writeFile(join(root, 'safe.js'), 'export const message = "PUBLIC-MODULE"')
   await writeFile(join(directory, 'secret.txt'), 'PRIVATE-LEDGER')
   const alias = join(root, 'linked-data')
   await symlink(directory, alias, 'junction')
@@ -23,11 +24,12 @@ test('默认/自定义含 glob 字符的数据目录不被静态服务公开，�
   server.listen(0, '127.0.0.1'); await once(server, 'listening')
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
   try {
-    for (const path of ['/data%5Blocal%5D/secret.txt', '/public/data%5Blocal%5D/secret.txt', '/linked-data/secret.txt', `/@fs/${directory.replaceAll('\\', '/')}/secret.txt`]) {
+    for (const path of ['/data%5Blocal%5D/secret.txt', '/public/data%5Blocal%5D/secret.txt', '/linked-data/secret.txt', `/@fs/${directory.replaceAll('\\', '/')}/secret.txt`, '/@id//linked-data/secret.txt?raw&import', '/@id//public/data%5Blocal%5D/secret.txt?raw&import', `/@id/${directory.replaceAll('\\', '/')}/secret.txt?raw&import`]) {
       const response = await fetch(`${origin}${path}`)
       assert.equal((await response.text()).includes('PRIVATE-LEDGER'), false, path)
     }
     assert.equal(await (await fetch(`${origin}/favicon.svg`)).text(), '<svg></svg>')
+    assert.equal((await (await fetch(`${origin}/safe.js`)).text()).includes('PUBLIC-MODULE'), true)
   } finally {
     server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done()))
     await web.close(); await store.close(); await rm(root, { recursive: true })

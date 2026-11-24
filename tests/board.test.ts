@@ -105,6 +105,12 @@ test('网页 API 的会话、来源、CSRF、导入与版本检查', async () =>
     const cookie = session.headers.get('set-cookie')!.split(';')[0]
     const { csrf } = await session.json() as { csrf: string }
     const headers = { Cookie: cookie, 'Content-Type': 'application/json', 'X-Kanban-CSRF': csrf, Origin: origin }
+    assert.equal((await fetch(`${origin}/api/session`, { headers: { Cookie: cookie } })).status, 401)
+    assert.equal((await fetch(`${origin}/api/session`, { headers: { Cookie: cookie, 'X-Kanban-UI-Key': 'wrong-key' } })).status, 401)
+    assert.equal((await fetch(`${origin}/api/session`, { headers: { Cookie: cookie, 'X-Kanban-UI-Key': 'test-key' } })).status, 200)
+    assert.equal((await fetch(`${origin}/api/board`, { headers: { Cookie: cookie } })).status, 403)
+    assert.equal((await fetch(`${origin}/api/board`, { headers: { Cookie: cookie, 'X-Kanban-CSRF': 'wrong-token' } })).status, 403)
+    assert.equal((await fetch(`${origin}/api/board`, { headers })).status, 200)
     assert.equal((await fetch(`${origin}/api/board`, { method: 'PUT', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: '{}' })).status, 403)
     assert.equal((await fetch(`${origin}/api/board`, { headers: { ...headers, Authorization: 'Bearer agent' } })).status, 403)
     const board = createDemoBoard()
