@@ -47,6 +47,8 @@ import {
   MAX_COMMENT_TEXT,
   TASK_DECISIONS,
   taskWithActivity,
+  isTaskProjectLocked,
+  taskProject,
   type BoardData,
   type Project,
   type Status,
@@ -202,6 +204,7 @@ function TaskForm({
   }))
   const [error, setError] = useState('')
   const form = useRef<HTMLFormElement>(null)
+  const lockedProject = task && isTaskProjectLocked(task) ? taskProject(task, projects) : undefined
   const set = <K extends keyof TaskDraft>(key: K, value: TaskDraft[K]) => {
     setDraft((d) => ({ ...d, [key]: value }))
     setError('')
@@ -252,8 +255,8 @@ function TaskForm({
                 所属项目 <em>*</em>
               </span>
               <div className="select-wrap">
-                <select required value={draft.projectId} onChange={(e) => set('projectId', e.target.value)}>
-                  {projects.map((p) => (
+                <select required disabled={!!lockedProject} value={draft.projectId} onChange={(e) => set('projectId', e.target.value)}>
+                  {(lockedProject ? [lockedProject] : projects).map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
                     </option>
@@ -261,6 +264,7 @@ function TaskForm({
                 </select>
                 <ChevronDown size={14} />
               </div>
+              {lockedProject && <span className="field-caption">已开始任务的项目信息已锁定。目录：{lockedProject.path || '未设置项目目录'}</span>}
             </label>
             <label className="field">
               <span>
@@ -643,10 +647,10 @@ function TaskDetail({
             <ChevronDown size={14} />
           </div>
         </div>
-        {project?.path && (
+        {project && (
           <div className="project-path">
             <FolderOpen size={14} />
-            <span>{project.path}</span>
+            <span>{project.path || '未设置项目目录'}{isTaskProjectLocked(task) && <><br />已锁定开始时的项目信息，不受项目后续修改影响。</>}</span>
           </div>
         )}
         {project && <section className="detail-section"><button className="button secondary" disabled={!project.path} onClick={() => setShowDiff(true)}><Code2 size={14} />查看项目 Git diff</button></section>}
@@ -719,22 +723,24 @@ function TaskDetail({
           </>
         )}
       </footer>
-      {showDiff && project && <Modal title="项目 Git diff" onClose={() => setShowDiff(false)} className="git-modal"><GitDiff project={project} /></Modal>}
+      {showDiff && project && <Modal title="项目 Git diff" onClose={() => setShowDiff(false)} className="git-modal"><GitDiff project={project} taskId={task.id} /></Modal>}
     </Modal>
   )
 }
 
 function ProjectForm({
+  project,
   onClose,
   onSave,
   feedback,
 }: {
+  project?: Project
   onClose: () => void
   onSave: (name: string, path: string) => void
   feedback?: string
 }) {
-  const [name, setName] = useState('')
-  const [path, setPath] = useState('')
+  const [name, setName] = useState(project?.name ?? '')
+  const [path, setPath] = useState(project?.path ?? '')
   const [error, setError] = useState('')
   const submit = (e: FormEvent) => {
     e.preventDefault()
@@ -745,10 +751,10 @@ function ProjectForm({
     onSave(name.trim(), path.trim())
   }
   return (
-    <Modal title="新建项目" onClose={onClose} className="project-modal" feedback={feedback}>
+    <Modal title={project ? '编辑项目' : '新建项目'} onClose={onClose} className="project-modal" feedback={feedback}>
       <form onSubmit={submit}>
         <div className="modal-body">
-          <p className="modal-intro">为同一目标下的任务，留一个专属空间。</p>
+          <p className="modal-intro">{project ? '修改仅影响新建、已保存和待办任务；已进入进行中及后续状态的任务保留原项目信息。' : '为同一目标下的任务，留一个专属空间。'}</p>
           <label className="field">
             <span>
               项目名称 <em>*</em>
@@ -775,7 +781,7 @@ function ProjectForm({
               value={path}
               onChange={(e) => setPath(e.target.value)}
             />
-            <span className="field-caption">Git diff 会只读查看此目录的仓库变更，请填写 Git 工作区根目录。</span>
+            <span className="field-caption">Git diff 和 Codex 执行使用此目录，请填写 Git 工作区根目录。</span>
           </label>
           {error && (
             <p className="form-error" role="alert">
@@ -788,8 +794,8 @@ function ProjectForm({
             取消
           </button>
           <button className="button primary" type="submit">
-            <Plus size={16} />
-            创建项目
+            {project ? <Check size={16} /> : <Plus size={16} />}
+            {project ? '保存修改' : '创建项目'}
           </button>
         </footer>
       </form>
@@ -877,7 +883,7 @@ export function App() {
   const [form, setForm] = useState<{ task?: Task; status: Status } | null>(null)
   const [detailId, setDetailId] = useState<string | null>(null)
   const [decision, setDecision] = useState<{ taskId: string; kind: TaskDecision } | null>(null)
-  const [projectForm, setProjectForm] = useState(false)
+  const [projectForm, setProjectForm] = useState<{ project?: Project } | null>(null)
   const [agentSettings, setAgentSettings] = useState(false)
   const [browserSettings, setBrowserSettings] = useState(false)
   const [pairingRequestBusy, setPairingRequestBusy] = useState(false)
@@ -1180,7 +1186,7 @@ export function App() {
         </nav>
         <div className="sidebar-section-label project-section-label">
           项目{' '}
-          <button className="icon-button" aria-label="新建项目" onClick={() => setProjectForm(true)}>
+          <button className="icon-button" aria-label="新建项目" onClick={() => setProjectForm({})}>
             <Plus size={15} />
           </button>
         </div>
@@ -1198,7 +1204,7 @@ export function App() {
               <span className="nav-count">{data.tasks.filter((t) => t.projectId === p.id).length}</span>
             </button>
           ))}
-          <button className="nav-item add-project" onClick={() => setProjectForm(true)}>
+          <button className="nav-item add-project" onClick={() => setProjectForm({})}>
             <Plus size={16} />
             <span>新建项目</span>
           </button>
@@ -1278,6 +1284,10 @@ export function App() {
                 ? '把项目拆成清晰的小步，让进展看得见。'
                 : '理清思路，专注执行。让每一个想法，都走向完成。'}
             </p>
+            {activeProject && <div className="project-info">
+              <div className="project-directory"><FolderOpen size={14} /><span>{activeProject.path || '未设置项目目录'}</span></div>
+              <button className="button secondary" disabled={!connected || saving} onClick={() => setProjectForm({ project: activeProject })}><Pencil size={14} />编辑项目</button>
+            </div>}
           </section>
 
           <section className="overview" aria-label="任务概览">
@@ -1508,7 +1518,7 @@ export function App() {
                           <TaskCard
                             key={task.id}
                             task={task}
-                            project={data.projects.find((p) => p.id === task.projectId)}
+                            project={taskProject(task, data.projects)}
                             onOpen={() => setDetailId(task.id)}
                             onDrag={(id) => {
                               setDragId(id)
@@ -1571,7 +1581,7 @@ export function App() {
                           </span>
                         </td>
                         <td>
-                          <ProjectDot project={data.projects.find((p) => p.id === task.projectId)} />
+                          <ProjectDot project={taskProject(task, data.projects)} />
                         </td>
                         <td>
                           <UrgencyMark value={task.urgency} />
@@ -1630,7 +1640,7 @@ export function App() {
           key={detail.id}
           task={detail}
           unavailable={!liveDetail}
-          project={data.projects.find((p) => p.id === detail.projectId)}
+          project={taskProject(detail, data.projects)}
           onClose={() => { setDetailId(null); setDecision(null) }}
           onEdit={() => {
             setForm({ task: detail, status: detail.status })
@@ -1656,21 +1666,27 @@ export function App() {
       )}
       {projectForm && (
         <ProjectForm
-          onClose={() => setProjectForm(false)}
+          project={projectForm.project}
+          onClose={() => setProjectForm(null)}
           feedback={toast?.error ? toast.text : undefined}
           onSave={async (name, path) => {
-            if (data.projects.some((p) => p.name === name)) {
+            const editing = projectForm.project
+            if (editing && !data.projects.some((p) => p.id === editing.id && p.name === editing.name && p.path === editing.path && p.color === editing.color)) {
+              setToast({ text: '项目在编辑期间已更新，请保留输入并重新打开最新项目后修改。', error: true })
+              return
+            }
+            if (data.projects.some((p) => p.name === name && p.id !== editing?.id)) {
               setToast({ text: '已有同名项目，请使用其他名称。', error: true })
               return
             }
             const project: Project = {
-              id: crypto.randomUUID(),
+              id: editing?.id ?? crypto.randomUUID(),
               name,
               path,
-              color: ['#35967c', '#9981c3', '#c29759', '#648bc5'][data.projects.length % 4],
+              color: editing?.color ?? ['#35967c', '#9981c3', '#c29759', '#648bc5'][data.projects.length % 4],
             }
-            if (await commit({ ...data, projects: [...data.projects, project] }, '项目已创建')) {
-              setProjectForm(false)
+            if (await commit({ ...data, projects: editing ? data.projects.map((p) => p.id === editing.id ? project : p) : [...data.projects, project] }, editing ? '项目信息已保存，已开始任务保留原项目信息' : '项目已创建')) {
+              setProjectForm(null)
               selectProject(project.id)
               resetFilters()
             }

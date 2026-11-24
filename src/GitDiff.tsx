@@ -7,7 +7,7 @@ import type { GitMode, GitOverview, GitPatch, GitStat } from './git-types'
 const modes: { id: GitMode; label: string }[] = [{ id: 'unstaged', label: '未暂存' }, { id: 'staged', label: '已暂存' }, { id: 'untracked', label: '未跟踪' }]
 function statText(stat?: GitStat) { return !stat ? '' : stat.added === null ? '二进制' : `+${stat.added} −${stat.deleted}` }
 
-export function GitDiff({ project }: { project: Project }) {
+export function GitDiff({ project, taskId }: { project: Project; taskId: string }) {
   const [board, setBoard] = useState<GitOverview>()
   const [mode, setMode] = useState<GitMode>('unstaged')
   const [path, setPath] = useState('')
@@ -17,7 +17,7 @@ export function GitDiff({ project }: { project: Project }) {
   const [busy, setBusy] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const generation = useRef(0)
-  const endpoint = `/api/projects/${encodeURIComponent(project.id)}/git`
+  const endpoint = `/api/projects/${encodeURIComponent(project.id)}/git?taskId=${encodeURIComponent(taskId)}`
   useEffect(() => {
     let active = true
     generation.current++
@@ -30,7 +30,7 @@ export function GitDiff({ project }: { project: Project }) {
   const selectFile = async (next: string) => {
     const request = ++generation.current
     setPath(next); setPatch(undefined); setPatchError('')
-    try { const value = await serviceRequest(`${endpoint}?mode=${mode}&path=${encodeURIComponent(next)}`) as GitPatch; if (request === generation.current) setPatch(value) }
+    try { const value = await serviceRequest(`${endpoint}&mode=${mode}&path=${encodeURIComponent(next)}`) as GitPatch; if (request === generation.current) setPatch(value) }
     catch (error) { if (request === generation.current) setPatchError(error instanceof Error ? error.message : '读取失败。') }
   }
   return <div className="modal-body git-view">

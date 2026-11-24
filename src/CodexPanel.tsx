@@ -84,7 +84,7 @@ export function CodexPanel({ task, project }: { task: Task; project?: Project })
         {!continuing && <div className="form-grid">
           <label className="field"><span>实际模型</span><select value={model} onChange={(event) => setModel(event.target.value)}><option value="default">跟随 Codex 默认模型</option>{models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}</select></label>
           <button type="button" className="button secondary" onClick={() => void perform(async () => {
-            const value = await serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models`) as { models: CodexModel[] }
+            const value = await serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}`) as { models: CodexModel[] }
             if (mounted.current) setModels(value.models)
           })}>读取可用模型</button>
           <label className="field"><span>执行权限</span><select value={permission} onChange={(event) => { setPermission(event.target.value as CodexPermission); setFullAccess(false) }}>{Object.entries(CODEX_PERMISSIONS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -14,6 +14,7 @@ import type { CodexRun, CodexStart } from '../src/codex-types.ts'
 
 function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean; blockConnect?: boolean; wrongResumeThread?: boolean; emptyWritableRoots?: boolean } = {}) {
   const calls: { method: string; params: any }[] = []
+  const paths: string[] = []
   const answers: { id: string | number; value: any }[] = []
   let notify: (message: RpcMessage) => void = () => {}
   let disconnect: (error: Error) => void = () => {}
@@ -29,6 +30,7 @@ function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean
     if (options.blockConnect) await new Promise<void>((resolve) => { releaseConnect = () => { options.blockConnect = false; resolve() }; markConnectStarted() })
     else markConnectStarted()
     cwd = path; notify = onMessage; disconnect = onFailure
+    paths.push(path)
     return {
       request: async (method, params) => {
         calls.push({ method, params })
@@ -49,7 +51,7 @@ function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean
       respond: (id, value) => answers.push({ id, value }), reject: (id) => answers.push({ id, value: 'rejected' }), close: async () => {},
     }
   }
-  return { connect, connectStarted, calls, answers, send, releaseConnect: () => releaseConnect(), disconnect: () => disconnect(new Error('模拟连接中断')), approve: (id: number, method = 'item/commandExecution/requestApproval') => notify({ id, method, params: { threadId: 'thread-test', turnId: `turn-${turn}`, command: 'echo test', cwd } }) }
+  return { connect, connectStarted, calls, paths, answers, send, releaseConnect: () => releaseConnect(), disconnect: () => disconnect(new Error('模拟连接中断')), approve: (id: number, method = 'item/commandExecution/requestApproval') => notify({ id, method, params: { threadId: 'thread-test', turnId: `turn-${turn}`, command: 'echo test', cwd } }) }
 }
 
 async function fixture(options: Parameters<typeof fake>[0] = {}) {
@@ -136,6 +138,36 @@ test('模拟 App Server：配置、需求快照、幂等和继续会话，结束
     assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 2)
     const persisted = JSON.parse(await readFile(join(f.directory, 'codex-runs/runs.json'), 'utf8'))
     assert.equal(persisted.length, 2)
+  } finally { await f.close() }
+})
+
+test('项目编辑后已开始任务读取模型和继续执行沿用旧目录，新任务使用新目录', async () => {
+  const f = await fixture()
+  try {
+    const first = await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    const newPath = join(f.directory, 'new-project')
+    await mkdir(newPath)
+    await f.board.mutate(undefined, (board) => {
+      board.projects[0].name = '修改后的项目'; board.projects[0].path = newPath
+      const task = { ...board.tasks[0], id: 'new-task', status: 'todo' as const }
+      delete task.projectSnapshot
+      board.tasks.push(task)
+    })
+    await f.service.models('kanban', f.taskId)
+    assert.equal(f.mock.paths.at(-1), f.directory)
+    await f.service.models('kanban')
+    assert.equal(f.mock.paths.at(-1), newPath)
+    await assert.rejects(f.service.models('kanban', 'missing'), /任务不存在/)
+    await f.service.start(f.taskId, f.args({ parentRunId: first.id, message: '继续原项目' }))
+    const resumed = await waitFor(f.service, f.taskId, (run) => run.parentRunId === first.id && run.status === 'completed')
+    assert.equal(resumed.cwd, f.directory)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').at(-1)!.params.cwd, f.directory)
+    const fresh = f.board.snapshot().tasks.find((task) => task.id === 'new-task')!
+    const run = await f.service.start(fresh.id, f.args({ expectedVersion: fresh.version }))
+    await waitFor(f.service, fresh.id, (entry) => entry.status === 'completed')
+    assert.equal(run.cwd, newPath)
+    assert.equal(f.board.snapshot().tasks.find((task) => task.id === fresh.id)!.projectSnapshot!.path, newPath)
   } finally { await f.close() }
 })
 

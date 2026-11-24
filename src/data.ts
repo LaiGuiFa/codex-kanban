@@ -73,6 +73,7 @@ export interface Task {
   title: string
   description: string
   projectId: string
+  projectSnapshot?: Project
   modelId: string
   urgency: Urgency
   status: Status
@@ -92,6 +93,21 @@ export interface BoardData {
   nextNumber: number
 }
 export type TaskDraft = Pick<Task, 'title' | 'description' | 'projectId' | 'modelId' | 'urgency' | 'checklist' | 'attachments'>
+
+export function isTaskProjectLocked(task: Task): boolean {
+  if (task.projectSnapshot || (task.status !== 'saved' && task.status !== 'todo')) return true
+  // 兼容升级前已开始又退回的任务，仅识别原流程生成的明确历史。
+  const started = STATUSES.filter((status) => status.id !== 'saved' && status.id !== 'todo')
+  return task.activity.some((event) => event.kind === 'review' || event.kind === 'acceptance' ||
+    event.kind === 'comment' && event.text === '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。' ||
+    (event.kind === 'status' || event.kind === 'created') && started.some((status) =>
+      (event.text.startsWith('任务从「') || event.text.startsWith('创建任务，进入「')) && event.text.includes(`「${status.label}」`) ||
+      event.text.startsWith('Agent 将任务从 ') && (event.text.includes(` ${status.id} `) || event.text.includes(` ${status.id}。`))))
+}
+
+export function taskProject(task: Task, projects: Project[]): Project | undefined {
+  return task.projectSnapshot ?? projects.find((project) => project.id === task.projectId)
+}
 
 export function taskWithActivity(task: Task, kind: TaskActivity['kind'], text: string, now = Date.now()): Task {
   return {
@@ -243,6 +259,12 @@ export function createDemoBoard(): BoardData {
 
 const STORAGE_KEY = 'kanban-web-board-v1'
 
+function validProject(p: Project): boolean {
+  return !!p && typeof p.id === 'string' && !!p.id &&
+    typeof p.name === 'string' && !!p.name.trim() && p.name.length <= 40 &&
+    typeof p.path === 'string' && p.path.length <= 1000 && typeof p.color === 'string' && /^#[0-9a-f]{6}$/i.test(p.color)
+}
+
 export function validateBoard(value: unknown): BoardData {
   const data = value as BoardData
   if (!data || data.version !== 1 || !Array.isArray(data.projects) || !Array.isArray(data.tasks) ||
@@ -252,10 +274,7 @@ export function validateBoard(value: unknown): BoardData {
     data.operations.some((id) => typeof id !== 'string' || !/^[\da-f-]{36}$/i.test(id)))) throw new Error('invalid operations')
   const projects = new Set<string>()
   for (const p of data.projects) {
-    if (!p || typeof p.id !== 'string' || !p.id || projects.has(p.id) ||
-      typeof p.name !== 'string' || !p.name.trim() || p.name.length > 40 ||
-      typeof p.path !== 'string' || p.path.length > 1000 || typeof p.color !== 'string' ||
-      !/^#[0-9a-f]{6}$/i.test(p.color)) throw new Error('invalid project')
+    if (!validProject(p) || projects.has(p.id)) throw new Error('invalid project')
     projects.add(p.id)
   }
   const ids = new Set<string>()
@@ -268,6 +287,7 @@ export function validateBoard(value: unknown): BoardData {
       !STATUSES.some((s) => s.id === t.status) || !Number.isFinite(t.createdAt) || !Number.isFinite(t.updatedAt) ||
       !Number.isFinite(new Date(t.createdAt).getTime()) || !Number.isFinite(new Date(t.updatedAt).getTime()) ||
       (t.version !== undefined && (!Number.isSafeInteger(t.version) || t.version < 1))) throw new Error('invalid task')
+    if (t.projectSnapshot !== undefined && (!validProject(t.projectSnapshot) || t.projectSnapshot.id !== t.projectId)) throw new Error('invalid task project')
     const checklist = t.checklist === undefined ? [] : t.checklist
     const attachments = t.attachments ?? []
     if (!Array.isArray(attachments) || attachments.length > MAX_TASK_ATTACHMENTS) throw new Error('invalid attachments')

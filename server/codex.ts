@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
 import type { CodexModel, CodexRun, CodexStart } from '../src/codex-types.ts'
+import { taskProject } from '../src/data.ts'
 
 export const codexStartSchema = z.object({
   operationId: z.uuid(), expectedVersion: z.number().int().positive(), model: z.string().trim().min(1).max(200),
@@ -101,8 +102,11 @@ export class CodexService {
   }
   private event(run: CodexRun, text: string) { run.events = [...run.events, { time: Date.now(), text: text.slice(0, 4000) }].slice(-100) }
 
-  async models(projectId: string): Promise<CodexModel[]> {
-    const project = this.board.snapshot().projects.find((entry) => entry.id === projectId)
+  async models(projectId: string, taskId?: string): Promise<CodexModel[]> {
+    const board = this.board.snapshot()
+    const task = taskId === undefined ? undefined : board.tasks.find((entry) => entry.id === taskId && entry.projectId === projectId)
+    if (taskId !== undefined && !task) throw new BoardError(404, 'task', '任务不存在或不属于此项目。')
+    const project = task ? taskProject(task, board.projects) : board.projects.find((entry) => entry.id === projectId)
     if (!project) throw new BoardError(404, 'project', '项目不存在。')
     const cwd = await this.projectPath(project.path)
     let rpc: CodexConnection | undefined
@@ -140,7 +144,7 @@ export class CodexService {
       if (!task) throw new BoardError(404, 'task', '任务不存在。')
       if (task.version !== args.expectedVersion) throw new BoardError(409, 'conflict', '任务已更新，请刷新后确认最新内容。')
       if (!['todo', 'in_progress'].includes(task.status)) throw new BoardError(409, 'codex_status', '仅待办或进行中的任务可启动执行。')
-      const project = board.projects.find((entry) => entry.id === task.projectId)!
+      const project = taskProject(task, board.projects)!
       const cwd = await this.projectPath(project.path)
       if ([...this.runs.values()].some((entry) => active(entry) && samePath(entry.cwd, cwd))) throw new BoardError(409, 'codex_busy', '同一项目已有执行或结果未知的会话，请先停止或同步历史。')
       const parent = args.parentRunId ? this.get(args.parentRunId) : undefined
@@ -171,7 +175,7 @@ export class CodexService {
       const run = this.get(id)
       await this.board.mutate(undefined, (board) => {
         const task = board.tasks.find((entry) => entry.id === run.taskId)
-        if (!task || task.version !== args.expectedVersion || !['todo', 'in_progress'].includes(task.status) || board.projects.find((entry) => entry.id === task.projectId)?.path !== run.cwd && !samePath(board.projects.find((entry) => entry.id === task.projectId)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
+        if (!task || task.version !== args.expectedVersion || !['todo', 'in_progress'].includes(task.status) || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
         task.status = 'in_progress'; task.updatedAt = Date.now()
         task.activity.push({ id: randomUUID(), kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: Date.now() })
       })

@@ -1,7 +1,7 @@
 import { link, mkdir, open, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { createDemoBoard, validateBoard, type BoardData } from '../src/data.ts'
+import { createDemoBoard, isTaskProjectLocked, taskProject, validateBoard, type BoardData } from '../src/data.ts'
 
 export class BoardError extends Error {
   status: number
@@ -67,6 +67,10 @@ export class BoardStore {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('本地台账无法读取，已停止服务以避免覆盖原数据。', { cause: error })
         data = { ...createDemoBoard(), tasks: [], nextNumber: 1, revision: 0 }
       }
+      // 旧台账尚无快照，已开始的任务以升级时的项目信息锁定。
+      for (const task of data.tasks) {
+        if (isTaskProjectLocked(task) && !task.projectSnapshot) task.projectSnapshot = { ...taskProject(task, data.projects)! }
+      }
       return new BoardStore(directory, { ...data, revision: data.revision ?? 0 }, lock)
     } catch (error) {
       await unlink(lock)
@@ -84,6 +88,25 @@ export class BoardStore {
       if (expectedRevision !== undefined && expectedRevision !== this.data.revision) throw new BoardError(409, 'conflict', '看板已被其他操作更新，请刷新后重试；当前输入仍保留。')
       const draft = this.snapshot()
       update(draft)
+      for (const task of draft.tasks) {
+        const previous = this.data.tasks.find((entry) => entry.id === task.id)
+        if (previous && isTaskProjectLocked(previous)) {
+          const project = taskProject(previous, this.data.projects)!
+          if (task.projectId !== previous.projectId || task.projectSnapshot &&
+            (['id', 'name', 'path', 'color'] as const).some((key) => task.projectSnapshot![key] !== project[key])) {
+            throw new BoardError(409, 'task_project_locked', '任务已进入进行中或后续状态，不能修改其所属项目或项目信息。')
+          }
+          // 即使退回已保存/待办或旧客户端省略快照，也不能解除锁定。
+          task.projectSnapshot = { ...project }
+        } else if (isTaskProjectLocked(task)) {
+          const project = draft.projects.find((entry) => entry.id === task.projectId)
+          if (previous && task.projectSnapshot && project &&
+            (['id', 'name', 'path', 'color'] as const).some((key) => task.projectSnapshot![key] !== project[key])) {
+            throw new BoardError(409, 'task_project_locked', '任务项目快照与当前项目不一致，请刷新后重试。')
+          }
+          if (!task.projectSnapshot && project) task.projectSnapshot = { ...project }
+        }
+      }
       const next = validateBoard(draft)
       next.revision = this.data.revision! + 1
       next.operations = [...(this.data.operations ?? []), ...(operationId ? [operationId] : [])].slice(-100)

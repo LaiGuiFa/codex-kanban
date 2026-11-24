@@ -469,6 +469,29 @@ select option {
   color: #98a08f;
   margin-top: 8px;
 }
+.project-info {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+.project-directory {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  padding-top: 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #87937d;
+  overflow-wrap: anywhere;
+}
+.project-directory svg {
+  flex-shrink: 0;
+  margin-top: 3px;
+}
 .button {
   display: inline-flex;
   align-items: center;

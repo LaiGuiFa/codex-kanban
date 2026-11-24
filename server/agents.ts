@@ -3,7 +3,7 @@ import { readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
-import { MODELS, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
+import { MODELS, taskProject, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
 import type { AttachmentStore } from './attachments.ts'
 
 export interface AgentIdentity { id: string; label: string; projectIds: string[] }
@@ -88,12 +88,15 @@ export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, 
     const value = args as z.infer<typeof AGENT_SCHEMAS.taskboard_list>
     if (value.projectId && !actor.projectIds.includes(value.projectId)) throw new BoardError(403, 'project_scope', '项目不在授权范围内。')
     const tasks = board.tasks.filter((task) => actor.projectIds.includes(task.projectId) && (!value.projectId || task.projectId === value.projectId) && (!value.status || task.status === value.status))
-    return { projects: board.projects.filter((project) => actor.projectIds.includes(project.id)), total: tasks.length, tasks: tasks.slice(value.offset, value.offset + value.limit).map(({ id, title, status, urgency, projectId, version, updatedAt, checklist }) => ({ id, title, status, urgency, projectId, version, updatedAt, checklist: { total: checklist.length, checked: checklist.filter((item) => item.checked).length } })) }
+    return { projects: board.projects.filter((project) => actor.projectIds.includes(project.id)), total: tasks.length, tasks: tasks.slice(value.offset, value.offset + value.limit).map((task) => {
+      const { id, title, status, urgency, projectId, version, updatedAt, checklist } = task
+      return { id, title, status, urgency, projectId, version, updatedAt, project: taskProject(task, board.projects), checklist: { total: checklist.length, checked: checklist.filter((item) => item.checked).length } }
+    }) }
   }
   if (name === 'taskboard_get' || name === 'taskboard_comments') {
     const value = args as z.infer<typeof AGENT_SCHEMAS.taskboard_comments>
     const task = scopedTask(board, value.taskId, actor)
-    if (name === 'taskboard_get') return { task }
+    if (name === 'taskboard_get') return { task, project: taskProject(task, board.projects) }
     const events = task.activity.filter((event) => event.kind === 'comment' || event.kind === 'report')
     return { taskId: task.id, version: task.version, total: events.length, events: events.slice(value.offset, value.offset + value.limit) }
   }

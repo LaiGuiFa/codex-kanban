@@ -5,7 +5,7 @@ import type { AgentRegistry } from './agents.ts'
 import { handleMcp } from './mcp.ts'
 import { z } from 'zod'
 import type { AttachmentStore } from './attachments.ts'
-import { validateBoard } from '../src/data.ts'
+import { taskProject, validateBoard } from '../src/data.ts'
 import { projectGitOverview, projectGitPatch } from './git.ts'
 import type { GitMode } from '../src/git-types.ts'
 import type { CodexService } from './codex.ts'
@@ -162,7 +162,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       const codexAction = /^\/api\/codex\/runs\/([a-f0-9-]{36})\/(stop|refresh|approval)$/.exec(url.pathname)
       if (codexModels || codexTask || codexAction) {
         if (!options.codex) throw new BoardError(503, 'codex_disabled', 'Codex 会话服务未启用。')
-        if (codexModels && request.method === 'GET') { json(response, 200, { models: await options.codex.models(decodeURIComponent(codexModels[1])) }); return }
+        if (codexModels && request.method === 'GET') { json(response, 200, { models: await options.codex.models(decodeURIComponent(codexModels[1]), url.searchParams.get('taskId') ?? undefined) }); return }
         if (codexTask) {
           const taskId = decodeURIComponent(codexTask[1])
           if (!store.snapshot().tasks.some((task) => task.id === taskId)) throw new BoardError(404, 'task', '任务不存在。')
@@ -186,13 +186,18 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       }
       const gitView = /^\/api\/projects\/([^/]+)\/git$/.exec(url.pathname)
       if (gitView && request.method === 'GET') {
-        const project = store.snapshot().projects.find((project) => project.id === decodeURIComponent(gitView[1]))
+        const board = store.snapshot()
+        const projectId = decodeURIComponent(gitView[1])
+        const taskId = url.searchParams.get('taskId')
+        const task = taskId === null ? undefined : board.tasks.find((entry) => entry.id === taskId && entry.projectId === projectId)
+        if (taskId !== null && !task) throw new BoardError(404, 'task', '任务不存在或不属于此项目。')
+        const project = task ? taskProject(task, board.projects) : board.projects.find((project) => project.id === projectId)
         if (!project) throw new BoardError(404, 'project', '项目不存在。')
         if (url.searchParams.has('path')) {
-          if ([...url.searchParams.keys()].some((key) => key !== 'path' && key !== 'mode')) throw new BoardError(400, 'git_query', '差异查询参数无效。')
+          if ([...url.searchParams.keys()].some((key) => !['path', 'mode', 'taskId'].includes(key))) throw new BoardError(400, 'git_query', '差异查询参数无效。')
           json(response, 200, await projectGitPatch(project.path, url.searchParams.get('path')!, url.searchParams.get('mode') as GitMode)); return
         }
-        if ([...url.searchParams.keys()].length) throw new BoardError(400, 'git_query', '差异查询参数无效。')
+        if ([...url.searchParams.keys()].some((key) => key !== 'taskId')) throw new BoardError(400, 'git_query', '差异查询参数无效。')
         json(response, 200, await projectGitOverview(project.path)); return
       }
       if (url.pathname === '/api/uploads' && request.method === 'POST' && options.attachments) {
