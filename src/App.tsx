@@ -1677,7 +1677,7 @@ export function App() {
           }}
         />
       )}
-      {agentSettings && <Modal title="Agent 工具" onClose={() => setAgentSettings(false)} className="project-modal"><AgentSettings projects={data.projects} onBusyChange={setSaving} /></Modal>}
+      {agentSettings && <Modal title="Agent 工具" onClose={() => setAgentSettings(false)} className="agent-modal"><AgentSettings projects={data.projects} onBusyChange={setSaving} /></Modal>}
       {browserSettings && <Modal title="浏览器认证" onClose={() => setBrowserSettings(false)} className="project-modal"><BrowserSettings connected={connected} onBusyChange={setSaving} /></Modal>}
       {toast && (!toast.error || (!form && !detail && !projectForm)) && (
         <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
