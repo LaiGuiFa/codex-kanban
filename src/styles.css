@@ -420,12 +420,15 @@ select option {
   color: #8b9b78;
   font-size: 12px;
 }
-.page-heading {
-  display: flex;
-  justify-content: space-between;
+.page-header {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(0, 3fr);
   align-items: center;
   padding: 33px 0 26px;
-  gap: 15px;
+  gap: 24px;
+}
+.page-heading {
+  min-width: 0;
 }
 .heading-eyebrow {
   font-size: 10px;
@@ -443,6 +446,7 @@ select option {
   gap: 12px;
   color: #2d3930;
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 .title-badge {
   font-size: 13px;
@@ -456,6 +460,7 @@ select option {
   border: 1px solid #e4e9de;
   border-radius: 6px;
   letter-spacing: 0;
+  flex-shrink: 0;
 }
 .page-heading p {
   font-size: 13px;
@@ -500,7 +505,7 @@ select option {
 .new-task-button {
   padding: 8px 12px;
   align-self: center;
-  margin-top: 14px;
+  justify-self: center;
   gap: 7px;
 }
 .new-task-button kbd {
@@ -522,14 +527,14 @@ select option {
   background: #fff;
   border-radius: 9px;
   min-height: 89px;
-  margin-bottom: 28px;
+  min-width: 0;
   box-shadow: 0 2px 4px #254d2211;
 }
 .overview-item {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 20px 22px;
+  gap: 10px;
+  padding: 18px 16px;
   position: relative;
 }
 .overview-item + .overview-item:before {
@@ -611,7 +616,8 @@ select option {
   min-width: 0;
 }
 .board-toolbar {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(130px, 1fr) auto;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
@@ -625,6 +631,7 @@ select option {
   border: 1px solid #e7ebe1;
   border-radius: 7px;
   flex-shrink: 0;
+  justify-self: start;
   gap: 1px;
 }
 .view-switch button {
@@ -1606,15 +1613,17 @@ select option {
   .column-hint {
     font-size: 11px;
   }
-  .page-heading {
+  .page-header {
     padding-top: 39px;
     padding-bottom: 31px;
   }
-  .overview {
-    margin-bottom: 32px;
-  }
   .board-scroll {
     min-height: 565px;
+  }
+}
+@media (max-width: 1599px) {
+  .overview-item.completion-overview small {
+    display: none;
   }
 }
 @media (max-width: 1250px) {
@@ -1625,6 +1634,10 @@ select option {
     width: 188px;
     flex-basis: 188px;
     padding-inline: 12px;
+  }
+  .page-header {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
   }
   .overview-item {
     padding: 18px 15px;
@@ -1638,12 +1651,19 @@ select option {
   }
   .toolbar-actions {
     gap: 6px;
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    width: 100%;
   }
   .sort-select {
     max-width: 110px;
   }
   .board-toolbar {
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 10px;
+  }
+  .new-task-button {
+    justify-self: end;
   }
   .toolbar-select {
     padding-inline: 7px;
@@ -1660,8 +1680,6 @@ select option {
 }
 @media (max-width: 1000px) {
   .board-toolbar {
-    align-items: flex-start;
-    flex-direction: column;
     gap: 12px;
   }
   .toolbar-actions {
@@ -1749,7 +1767,7 @@ select option {
   .topbar-right {
     gap: 10px;
   }
-  .page-heading {
+  .page-header {
     padding: 27px 0 24px;
     align-items: center;
   }
@@ -1765,7 +1783,6 @@ select option {
     max-width: 260px;
   }
   .new-task-button {
-    margin-top: 6px;
     padding-inline: 10px;
     font-size: 12px;
   }
@@ -1774,7 +1791,6 @@ select option {
   }
   .overview {
     grid-template-columns: repeat(2, 1fr);
-    margin-bottom: 23px;
   }
   .overview-item {
     padding: 17px 18px;

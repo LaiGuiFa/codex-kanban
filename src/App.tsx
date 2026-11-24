@@ -1251,8 +1251,8 @@ export function App() {
             <span className="topbar-avatar">我</span>
           </div>
         </header>
-        <section className="page-heading">
-          <div>
+        <div className="page-header">
+          <section className="page-heading">
             <div className="heading-eyebrow">YOUR IDEAS, IN MOTION</div>
             <h1>
               {activeProject?.name ?? '任务看板'}
@@ -1263,71 +1263,67 @@ export function App() {
                 ? '把项目拆成清晰的小步，让进展看得见。'
                 : '理清思路，专注执行。让每一个想法，都走向完成。'}
             </p>
-          </div>
-          <button className="button primary new-task-button" onClick={() => setForm({ status: 'todo' })}>
-            <Plus size={17} />
-            新建任务<kbd>N</kbd>
-          </button>
-        </section>
+          </section>
 
-        <section className="overview" aria-label="任务概览">
-          <div className="overview-item">
-            <span className="overview-icon total-icon">
-              <LayersIcon />
-            </span>
-            <div>
-              <span>全部任务</span>
-              <strong>
-                {projectTasks.length}
-                <small>项任务</small>
-              </strong>
+          <section className="overview" aria-label="任务概览">
+            <div className="overview-item">
+              <span className="overview-icon total-icon">
+                <LayersIcon />
+              </span>
+              <div>
+                <span>全部任务</span>
+                <strong>
+                  {projectTasks.length}
+                  <small>项任务</small>
+                </strong>
+              </div>
             </div>
-          </div>
-          <div className="overview-item">
-            <span className="overview-icon progress-icon">
-              <Clock3 size={19} />
-            </span>
-            <div>
-              <span>正在进行</span>
-              <strong>
-                {active}
-                <small>保持专注</small>
-              </strong>
+            <div className="overview-item">
+              <span className="overview-icon progress-icon">
+                <Clock3 size={19} />
+              </span>
+              <div>
+                <span>正在进行</span>
+                <strong>
+                  {active}
+                  <small>保持专注</small>
+                </strong>
+              </div>
             </div>
-          </div>
-          <div className="overview-item">
-            <span className="overview-icon review-icon">
-              <ShieldCheck size={19} />
-            </span>
-            <div>
-              <span>等待审查与验收</span>
-              <strong>
-                {reviewing}
-                <small>即将交付</small>
-              </strong>
+            <div className="overview-item">
+              <span className="overview-icon review-icon">
+                <ShieldCheck size={19} />
+              </span>
+              <div>
+                <span>等待审查与验收</span>
+                <strong>
+                  {reviewing}
+                  <small>即将交付</small>
+                </strong>
+              </div>
             </div>
-          </div>
-          <div className="overview-item completion-overview">
-            <span className="overview-icon done-icon">
-              <CircleCheck size={19} />
-            </span>
-            <div>
-              <span>已完成</span>
-              <strong>
-                {done}
-                <small>继续向前</small>
-              </strong>
+            <div className="overview-item completion-overview">
+              <span className="overview-icon done-icon">
+                <CircleCheck size={19} />
+              </span>
+              <div>
+                <span>已完成</span>
+                <strong>
+                  {done}
+                  <small>继续向前</small>
+                </strong>
+              </div>
+              <div
+                className="completion-ring"
+                style={{
+                  background: `conic-gradient(#338b6d ${projectTasks.length ? (done / projectTasks.length) * 100 : 0}%, #eaf1ed 0)`,
+                }}
+              >
+                <span>{projectTasks.length ? Math.round((done / projectTasks.length) * 100) : 0}%</span>
+              </div>
             </div>
-            <div
-              className="completion-ring"
-              style={{
-                background: `conic-gradient(#338b6d ${projectTasks.length ? (done / projectTasks.length) * 100 : 0}%, #eaf1ed 0)`,
-              }}
-            >
-              <span>{projectTasks.length ? Math.round((done / projectTasks.length) * 100) : 0}%</span>
-            </div>
-          </div>
-        </section>
+          </section>
+        </div>
 
         <section className="board-panel" aria-label="任务管理">
           <div className="board-toolbar">
@@ -1349,6 +1345,10 @@ export function App() {
                 列表视图
               </button>
             </div>
+            <button className="button primary new-task-button" onClick={() => setForm({ status: 'todo' })}>
+              <Plus size={17} />
+              新建任务<kbd>N</kbd>
+            </button>
             <div className="toolbar-actions">
               <div className="search-box">
                 <Search size={15} />
