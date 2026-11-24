@@ -58,6 +58,17 @@ export function forgetBrowserAuthentication() {
   session = undefined
 }
 
+export async function confirmBrowserPairing(code: string): Promise<void> {
+  const response = await fetch('/api/pairing/confirm', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }), signal: AbortSignal.timeout(75_000) })
+  const value = await readServiceJson(response)
+  if (!response.ok) throw new BoardRequestError(response.status, value.message ?? '本机确认失败。')
+  if (typeof value.browserKey !== 'string' || !/^[a-f0-9]{64}$/.test(value.browserKey)) throw new Error('本机确认响应无效，请重新配对。')
+  try { localStorage.setItem('kanban-browser-key', value.browserKey) }
+  catch { throw new Error('浏览器不允许保存认证，请允许此站点使用本地存储后重新配对。') }
+  sessionStorage.removeItem('kanban-ui-key')
+  session = undefined
+}
+
 export async function requestPairingAddress(): Promise<string> {
   const response = await fetch('/api/pairing/request', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(15_000) })
   const value = await readServiceJson(response)
@@ -70,6 +81,24 @@ export async function serviceRequest(path: string, method = 'GET', body?: unknow
   const value = await readServiceJson(response)
   if (!response.ok) { if (response.status === 401) session = undefined; throw new BoardRequestError(response.status, value.message ?? '本地服务请求失败。') }
   return value
+}
+
+export async function restartService(): Promise<void> {
+  const { instanceId } = await serviceRequest('/api/restart', 'POST', {})
+  if (typeof instanceId !== 'string' || !instanceId) throw new Error('重启响应无效，请刷新页面确认服务状态。')
+  const deadline = Date.now() + 60_000
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    try {
+      const current = await serviceRequest('/api/restart')
+      // 必须等到新进程响应，避免旧进程退出前被误判为已经重启。
+      if (typeof current.instanceId === 'string' && current.instanceId && current.instanceId !== instanceId) {
+        await boardRequest()
+        return
+      }
+    } catch { /* 服务切换期间连接暂时断开，继续等待并自动恢复浏览器认证。 */ }
+  }
+  throw new Error('重启后未能在 60 秒内恢复连接，请查看服务终端，并刷新页面重试。')
 }
 
 export async function uploadAttachment(file: File): Promise<Attachment> {

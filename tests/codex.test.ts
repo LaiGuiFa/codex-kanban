@@ -74,6 +74,47 @@ async function waitFor(service: CodexService, taskId: string, check: (run: Codex
   assert.fail(JSON.stringify(service.list(taskId)))
 }
 
+test('重启门禁复用执行状态判断，活动和结果未知会话均拒绝，完成后允许', async () => {
+  const f = await fixture({ hold: true })
+  try {
+    await f.service.start(f.taskId, f.args({ approval: 'on-request' }))
+    await assert.rejects(f.service.prepareRestart(), /先停止或同步历史/)
+    const run = await waitFor(f.service, f.taskId, (run) => run.status === 'running' && !!run.turnId)
+    await assert.rejects(f.service.prepareRestart(), /先停止或同步历史/)
+    f.mock.approve(42)
+    await waitFor(f.service, f.taskId, (run) => run.status === 'waiting_approval')
+    await assert.rejects(f.service.prepareRestart(), /先停止或同步历史/)
+    f.mock.send('turn/completed', { turn: { id: run.turnId, status: 'completed' } })
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    await assert.doesNotReject(f.service.prepareRestart())
+    await assert.rejects(f.service.start(f.taskId, f.args()), /服务正在关闭/)
+  } finally { await f.close() }
+  const unknown = await fixture({ uncertain: true })
+  try {
+    const run = await unknown.service.start(unknown.taskId, unknown.args())
+    await waitFor(unknown.service, unknown.taskId, (run) => run.status === 'disconnected')
+    await assert.rejects(unknown.service.prepareRestart(), /先停止或同步历史/)
+    await unknown.service.refresh(run.id)
+    await assert.doesNotReject(unknown.service.prepareRestart())
+  } finally { await unknown.close() }
+})
+
+test('重启准备与启动请求共用串行队列，检查在途启动且通过后不再接收新执行', async () => {
+  const f = await fixture({ hold: true })
+  try {
+    const starting = f.service.start(f.taskId, f.args())
+    const restarting = assert.rejects(f.service.prepareRestart(), /先停止或同步历史/)
+    await starting; await restarting
+  } finally { await f.close() }
+  const idle = await fixture()
+  try {
+    const restarting = idle.service.prepareRestart()
+    const starting = assert.rejects(idle.service.start(idle.taskId, idle.args()), /服务正在关闭/)
+    await restarting; await starting
+    assert.equal(idle.mock.calls.filter((call) => call.method === 'turn/start').length, 0)
+  } finally { await idle.close() }
+})
+
 test('模拟 App Server：配置、需求快照、幂等和继续会话，结束不越过人工验收', async () => {
   const f = await fixture()
   try {

@@ -2269,6 +2269,8 @@ select option {
 .browser-auth-button { white-space: nowrap; }
 .browser-auth-button:hover { color: var(--green); }
 .browser-list-heading { margin-top: 22px; }
+.local-browser-pairing { margin-bottom: 12px; }
+.pairing-recovery .local-browser-pairing { margin-bottom: 0; }
 .pairing-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
 .attachment-section { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
 .attachment-section h4 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 13px; }

@@ -55,9 +55,9 @@ import {
   type TaskDecision,
   type Urgency,
 } from './data'
-import { boardRequest, BoardRequestError, requestPairingAddress } from './api'
+import { boardRequest, BoardRequestError, requestPairingAddress, restartService } from './api'
 import { AgentSettings } from './AgentSettings'
-import { BrowserSettings } from './BrowserSettings'
+import { BrowserSettings, LocalBrowserPairing } from './BrowserSettings'
 import { Attachments } from './Attachments'
 import { GitDiff } from './GitDiff'
 import { CodexPanel } from './CodexPanel'
@@ -868,6 +868,7 @@ export function App() {
   const writing = useRef(false)
   const uncertainWrite = useRef(false)
   const [saving, setSaving] = useState(false)
+  const [restarting, setRestarting] = useState(false)
   const [projectId, setProjectId] = useState('all')
   const [urgency, setUrgency] = useState<'all' | Urgency>('all')
   const [query, setQuery] = useState('')
@@ -880,6 +881,7 @@ export function App() {
   const [agentSettings, setAgentSettings] = useState(false)
   const [browserSettings, setBrowserSettings] = useState(false)
   const [pairingRequestBusy, setPairingRequestBusy] = useState(false)
+  const [localPairingBusy, setLocalPairingBusy] = useState(false)
   const [pairingMessage, setPairingMessage] = useState('')
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropStatus, setDropStatus] = useState<Status | null>(null)
@@ -962,6 +964,14 @@ export function App() {
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
   }, [form, detailId, projectForm, agentSettings, browserSettings])
+
+  const restart = async () => {
+    if (!connected || saving || writing.current) return
+    writing.current = true; setSaving(true); setRestarting(true)
+    try { await restartService(); location.reload() }
+    catch (error) { setToast({ text: error instanceof Error ? error.message : '重启失败，请查看服务终端。', error: true }) }
+    finally { writing.current = false; setSaving(false); setRestarting(false) }
+  }
 
   const commit = async (next: BoardData, message: string, importing = false): Promise<boolean> => {
     if (!connected || writing.current) {
@@ -1246,6 +1256,7 @@ export function App() {
             <span>{activeProject?.name ?? '全部任务'}</span>
           </div>
           <div className="topbar-right">
+            <button className="button secondary" disabled={!connected || saving || pairingRequestBusy} onClick={() => void restart()}>{restarting ? '正在重启…' : '重启'}</button>
             <button className="button secondary" onClick={() => setAgentSettings(true)}><Code2 size={14} />Agent 工具</button>
             <button className="local-indicator browser-auth-button" onClick={() => setBrowserSettings(true)}>
               <i />
@@ -1431,7 +1442,7 @@ export function App() {
           {serviceError && (
             <div className="storage-warning" role="alert">
               {serviceError}
-              {!connected && <div className="pairing-recovery"><button className="button secondary" disabled={pairingRequestBusy} onClick={async () => {
+              {!connected && <div className="pairing-recovery"><LocalBrowserPairing disabled={pairingRequestBusy} onBusyChange={setLocalPairingBusy} /><button className="button secondary" disabled={pairingRequestBusy || localPairingBusy} onClick={async () => {
                 setPairingRequestBusy(true); setPairingMessage('')
                 try { setPairingMessage(await requestPairingAddress()) }
                 catch (error) { setPairingMessage(error instanceof Error ? error.message : '获取配对地址失败。') }

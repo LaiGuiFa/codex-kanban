@@ -1,7 +1,25 @@
 import { useEffect, useState } from 'react'
-import { forgetBrowserAuthentication, requestPairingAddress, serviceRequest } from './api'
+import { confirmBrowserPairing, forgetBrowserAuthentication, requestPairingAddress, serviceRequest } from './api'
 
 interface RememberedBrowser { id: string; label: string; createdAt: number; current: boolean }
+
+export function LocalBrowserPairing({ disabled, onBusyChange }: { disabled?: boolean; onBusyChange: (busy: boolean) => void }) {
+  const [busy, setBusy] = useState(false)
+  const [code, setCode] = useState('')
+  const [error, setError] = useState('')
+  useEffect(() => { onBusyChange(busy); return () => onBusyChange(false) }, [busy, onBusyChange])
+  return <div className="local-browser-pairing">
+    <button className="button primary" disabled={disabled || busy} onClick={async () => {
+      const nextCode = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, '0')
+      setCode(nextCode); setBusy(true); setError('')
+      try { await confirmBrowserPairing(nextCode); location.reload() }
+      catch (error) { setError(error instanceof Error ? error.message : '本机确认失败。') }
+      finally { setBusy(false) }
+    }}>{busy ? '等待 Windows 确认…' : '在本机确认配对'}</button>
+    {busy && <p className="detail-empty" role="status">请在 Windows 确认窗口核对验证码 <strong>{code}</strong>，点击“允许并记住此浏览器”。60 秒内未确认会自动取消。</p>}
+    {error && <p className="form-error" role="alert">{error}</p>}
+  </div>
+}
 
 export function BrowserSettings({ connected, onBusyChange }: { connected: boolean; onBusyChange: (busy: boolean) => void }) {
   const [browsers, setBrowsers] = useState<RememberedBrowser[]>([])
@@ -23,8 +41,9 @@ export function BrowserSettings({ connected, onBusyChange }: { connected: boolea
   }
   return <div className="modal-body">
     <p className="modal-intro">首次配对后记住当前浏览器，关闭页面或服务重启后自动恢复认证。清除站点数据或撤销浏览器后，需要重新配对。</p>
+    {!connected && <LocalBrowserPairing disabled={busy} onBusyChange={setBusy} />}
     <button className="button secondary" disabled={busy} onClick={() => void getPairing()}>重新获取配对地址</button>
-    {!connected && <p className="detail-empty">当前浏览器尚未认证。点击后，完整配对地址会重新显示在服务启动终端，无需重启服务。</p>}
+    {!connected && <p className="detail-empty">推荐在本机弹窗中确认，无需查看终端。也可重新获取配对地址，完整地址会显示在服务启动终端。</p>}
     {pairingUrl && <div className="field agent-token"><span>完整配对地址（用于授权浏览器，请勿公开）</span><textarea readOnly rows={3} aria-label="完整配对地址" value={pairingUrl} /><button className="button secondary" disabled={busy} onClick={async () => {
       try { await navigator.clipboard.writeText(pairingUrl); setMessage('配对地址已复制。'); setError('') }
       catch { setError('无法自动复制，请选中上方完整地址手动复制。') }

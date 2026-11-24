@@ -11,7 +11,7 @@ import type { GitMode } from '../src/git-types.ts'
 import type { CodexService } from './codex.ts'
 import { BrowserRegistry } from './browsers.ts'
 
-interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; browsers?: BrowserRegistry; onPairingRequested?: (url: string) => void }
+interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; browsers?: BrowserRegistry; onPairingRequested?: (url: string) => void; confirmBrowserPairing?: (origin: string, code: string, signal: AbortSignal) => Promise<boolean>; onRestart?: () => void }
 
 export function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -37,7 +37,11 @@ export async function readJson(request: IncomingMessage, limit = 5_000_000): Pro
 export function createBoardServer(store: BoardStore, fallback?: (request: IncomingMessage, response: ServerResponse) => void, options: ServiceOptions = { uiKey: randomBytes(32).toString('hex') }) {
   const sessions = new Map<string, { csrf: string; expires: number; browserId: string }>()
   const browsers = options.browsers ?? new BrowserRegistry()
+  const instanceId = randomBytes(16).toString('hex')
+  let restarting = false
   let lastPairingRequest = 0
+  let localPairingPending = false
+  let lastLocalPairing = 0
   return createServer(async (request, response) => {
     try {
       const port = (response.socket?.address() as { port?: number }).port
@@ -61,6 +65,27 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       }
       if (request.headers.authorization) throw new BoardError(403, 'human_only', '网页接口不接受 agent 凭证。')
       const pairingUrl = `${url.origin}/#pair=${options.uiKey}`
+      if (url.pathname === '/api/pairing/confirm' && request.method === 'POST') {
+        if (origin !== url.origin) throw new BoardError(403, 'origin', '请从当前看板页面发起本机确认。')
+        const parsed = z.object({ code: z.string().regex(/^\d{6}$/) }).strict().safeParse(await readJson(request, 2000))
+        if (!parsed.success) throw new BoardError(400, 'pairing_input', '配对确认参数无效。')
+        if (!options.confirmBrowserPairing) throw new BoardError(503, 'pairing_desktop', '本机确认不可用，请改用完整配对地址。')
+        if (localPairingPending) throw new BoardError(409, 'pairing_pending', '已有配对确认窗口等待处理，请先允许或取消。')
+        if (Date.now() - lastLocalPairing < 5000) throw new BoardError(429, 'pairing_rate', '请稍候，5 秒内不能重复发起本机确认。')
+        localPairingPending = true; lastLocalPairing = Date.now()
+        const controller = new AbortController()
+        const cancel = () => { if (!response.writableEnded) controller.abort() }
+        response.once('close', cancel)
+        try {
+          const allowed = await options.confirmBrowserPairing(url.origin, parsed.data.code, controller.signal)
+          if (controller.signal.aborted || response.destroyed) return
+          if (!allowed) throw new BoardError(403, 'pairing_cancelled', '已取消本机确认或等待超时，浏览器未获授权。')
+          const issued = await browsers.issue(request.headers['user-agent'] ?? '')
+          if (controller.signal.aborted || response.destroyed) { await browsers.revoke(issued.id); return }
+          json(response, 200, { browserKey: issued.token }); return
+        } catch (error) { if (controller.signal.aborted) return; throw error }
+        finally { response.removeListener('close', cancel); localPairingPending = false }
+      }
       if (url.pathname === '/api/pairing/request' && request.method === 'POST') {
         if (origin !== url.origin) throw new BoardError(403, 'origin', '请从当前看板页面重新获取配对地址。')
         if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'pairing_input', '不接受额外参数。')
@@ -84,7 +109,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           const issued = await browsers.issue(request.headers['user-agent'] ?? '')
           browserId = issued.id; rememberedKey = issued.token
         } else {
-          if (typeof browserKey !== 'string' || !browserKey) throw new BoardError(401, 'pairing', '当前浏览器尚未配对，请使用完整配对地址；已配对的浏览器会自动恢复认证。')
+          if (typeof browserKey !== 'string' || !browserKey) throw new BoardError(401, 'pairing', '当前浏览器尚未配对，请点击“在本机确认配对”或使用完整配对地址；已配对的浏览器会自动恢复认证。')
           browserId = browsers.authenticate(browserKey)
           if (session && session.expires > Date.now() && session.browserId === browserId) { json(response, 200, { csrf: session.csrf }); return }
         }
@@ -100,6 +125,23 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         const csrf = request.headers['x-kanban-csrf']
         if (typeof csrf !== 'string' || Buffer.byteLength(csrf) !== Buffer.byteLength(session.csrf) || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
+      if (url.pathname === '/api/restart') {
+        if (request.method === 'GET') { json(response, 200, { instanceId }); return }
+        if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
+        if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'restart_input', '不接受额外参数。')
+        if (restarting) throw new BoardError(409, 'restarting', '服务正在重启，请稍候。')
+        if (!options.onRestart) throw new BoardError(503, 'restart_disabled', '当前启动方式不支持重启，请在终端重新运行 npm run dev。')
+        restarting = true
+        try { await options.codex?.prepareRestart() }
+        catch (error) { restarting = false; throw error }
+        let scheduled = false
+        const restart = () => { if (!scheduled) { scheduled = true; setImmediate(options.onRestart!) } }
+        response.once('finish', restart)
+        response.once('close', restart)
+        if (response.destroyed) { restart(); return }
+        json(response, 202, { instanceId }); return
+      }
+      if (restarting && request.method !== 'GET') throw new BoardError(503, 'restarting', '服务正在重启，请稍候再操作。')
       if (url.pathname === '/api/pairing' && request.method === 'POST') {
         if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'pairing_input', '不接受额外参数。')
         json(response, 200, { url: pairingUrl }); return

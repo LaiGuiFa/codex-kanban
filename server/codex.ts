@@ -80,6 +80,12 @@ export class CodexService {
       return publicRun
     })
   }
+  prepareRestart() {
+    return this.serial(async () => {
+      if ([...this.runs.values()].some(active)) throw new BoardError(409, 'codex_active', '存在正在执行、等待审批或结果未知的 Codex 会话，请先停止或同步历史后再重启。')
+      this.closing = true
+    })
+  }
   assertBoardMutation(current: import('../src/data.ts').BoardData, next: import('../src/data.ts').BoardData) {
     const removed = current.tasks.filter((task) => !next.tasks.some((candidate) => candidate.id === task.id))
     if (removed.some((task) => [...this.runs.values()].some((run) => run.taskId === task.id && active(run)))) {
