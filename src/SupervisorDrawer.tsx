@@ -450,7 +450,7 @@ export function SupervisorDrawer({
 
         <form className="supervisor-composer" onSubmit={handleSubmit}>
           <div className="supervisor-composer-context">
-            <label>
+            <label className="field">
               <span>聚焦项目</span>
               <div className="select-wrap">
                 <select value={selectedProjectId} onChange={(e) => {
@@ -465,7 +465,7 @@ export function SupervisorDrawer({
                 <ChevronDown size={13} />
               </div>
             </label>
-            <label>
+            <label className="field">
               <span>聚焦任务</span>
               <div className="select-wrap">
                 <select value={selectedTaskId} onChange={(e) => setSelectedTaskId(e.target.value)}>
@@ -484,6 +484,7 @@ export function SupervisorDrawer({
             <textarea
               rows={2}
               maxLength={10_000}
+              aria-label="给主管的消息"
               placeholder="告诉主管你的需求：例如「优化 KB-003 提示词」「把 KB-002 移回待办」「帮我梳理今天先做什么」…"
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -494,9 +495,12 @@ export function SupervisorDrawer({
                 }
               }}
             />
-            <button type="submit" className="button primary" disabled={submitting || !input.trim()}>
-              <Send size={14} />发送
-            </button>
+            <div className="supervisor-composer-actions">
+              <span>Enter 发送 · Shift + Enter 换行</span>
+              <button type="submit" className="button primary" disabled={submitting || !input.trim()}>
+                <Send size={14} />发送
+              </button>
+            </div>
           </div>
         </form>
       </aside>
