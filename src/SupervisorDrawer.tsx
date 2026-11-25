@@ -56,16 +56,32 @@ export function SupervisorDrawer({
   onNotify: (text: string, error?: boolean) => void
 }) {
   const [showSettings, setShowSettings] = useState(false)
+  const [selectedProjectId, setSelectedProjectId] = useState('')
   const [selectedTaskId, setSelectedTaskId] = useState(focusTaskId ?? '')
   const [input, setInput] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null)
   const [error, setError] = useState('')
   const listRef = useRef<HTMLDivElement>(null)
+  const focusedTaskProjectId = tasks.find((task) => task.id === focusTaskId)?.projectId
 
   useEffect(() => {
-    if (focusTaskId) setSelectedTaskId(focusTaskId)
-  }, [focusTaskId])
+    if (open && focusTaskId) {
+      setSelectedProjectId(focusedTaskProjectId ?? '')
+      setSelectedTaskId(focusTaskId)
+    }
+  }, [open, focusTaskId, focusedTaskProjectId])
+
+  useEffect(() => {
+    if (selectedProjectId && !projects.some((project) => project.id === selectedProjectId)) {
+      setSelectedProjectId('')
+      setSelectedTaskId('')
+      return
+    }
+    if (selectedTaskId && !tasks.some((task) => task.id === selectedTaskId && task.status !== 'done' && (!selectedProjectId || task.projectId === selectedProjectId))) {
+      setSelectedTaskId('')
+    }
+  }, [projects, tasks, selectedProjectId, selectedTaskId])
 
   useEffect(() => {
     if (open && state && state.unreadCount > 0) {
@@ -83,7 +99,7 @@ export function SupervisorDrawer({
 
   if (!open) return null
 
-  const activeTasks = tasks.filter((task) => task.status !== 'done')
+  const activeTasks = tasks.filter((task) => task.status !== 'done' && (!selectedProjectId || task.projectId === selectedProjectId))
   const selectedTask = tasks.find((task) => task.id === selectedTaskId)
   const config = state?.config
 
@@ -435,10 +451,25 @@ export function SupervisorDrawer({
         <form className="supervisor-composer" onSubmit={handleSubmit}>
           <div className="supervisor-composer-context">
             <label>
+              <span>聚焦项目</span>
+              <div className="select-wrap">
+                <select value={selectedProjectId} onChange={(e) => {
+                  setSelectedProjectId(e.target.value)
+                  setSelectedTaskId('')
+                }}>
+                  <option value="">全局（全部项目）</option>
+                  {projects.map((project) => (
+                    <option key={project.id} value={project.id}>{project.name}</option>
+                  ))}
+                </select>
+                <ChevronDown size={13} />
+              </div>
+            </label>
+            <label>
               <span>聚焦任务</span>
               <div className="select-wrap">
                 <select value={selectedTaskId} onChange={(e) => setSelectedTaskId(e.target.value)}>
-                  <option value="">全局（全部项目）</option>
+                  <option value="">不聚焦具体任务</option>
                   {activeTasks.map((task) => (
                     <option key={task.id} value={task.id}>
                       {task.id} · {task.title}
