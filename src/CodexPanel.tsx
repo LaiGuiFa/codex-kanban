@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
-import { Play, RefreshCw, Square } from 'lucide-react'
+import { ChevronDown, Play, RefreshCw, Square } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
-import type { Project, Task } from './data'
+import { isLegacyPlaceholderModel, type Project, type Task } from './data'
 import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, type CodexApproval, type CodexModel, type CodexPermission, type CodexRun, type CodexStart } from './codex-types'
 
 const live = (run: CodexRun) => ['starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
+const initialTaskModel = (modelId: string) => modelId && !isLegacyPlaceholderModel(modelId) ? modelId : 'default'
 
-export function CodexPanel({ task, project }: { task: Task; project?: Project }) {
+export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }: { task: Task; project?: Project; initialModels?: CodexModel[]; onModelsLoaded?: (models: CodexModel[]) => void }) {
   const [runs, setRuns] = useState<CodexRun[]>([])
   const [selected, setSelected] = useState('')
-  const [models, setModels] = useState<CodexModel[]>([])
-  const [model, setModel] = useState('default')
+  const [models, setModels] = useState<CodexModel[]>(initialModels)
+  const [model, setModel] = useState(() => initialTaskModel(task.modelId))
   const [permission, setPermission] = useState<CodexPermission>('read-only')
   const [approval, setApproval] = useState<CodexApproval>('never')
   const [fullAccess, setFullAccess] = useState(false)
@@ -34,6 +35,25 @@ export function CodexPanel({ task, project }: { task: Task; project?: Project })
     if (mounted.current && request === generation.current) { setRuns(value.runs); setLoaded(true) }
     return value.runs
   }
+  useEffect(() => {
+    if (initialModels.length > 0 && models.length === 0) setModels(initialModels)
+  }, [initialModels, models.length])
+  useEffect(() => {
+    setModel(initialTaskModel(task.modelId))
+  }, [task.id, task.modelId])
+  useEffect(() => {
+    if (!project?.path || models.length > 0) return
+    let active = true
+    void serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}`)
+      .then((value) => {
+        if (!active) return
+        const next = (value as { models: CodexModel[] }).models
+        setModels(next)
+        onModelsLoaded?.(next)
+      })
+      .catch(() => { /* 详情页静默跳过，用户仍可点刷新模型查看原因。 */ })
+    return () => { active = false }
+  }, [project?.path, task.projectId, task.id])
   useEffect(() => {
     mounted.current = true
     const sync = () => { if (!writing.current) void reload().catch((error) => { if (mounted.current) setError(error.message) }) }
@@ -76,19 +96,46 @@ export function CodexPanel({ task, project }: { task: Task; project?: Project })
 
   return <section className="detail-section codex-panel" aria-label="Codex 执行">
     <div className="detail-section-heading"><h4><Play size={15} />Codex 执行</h4><button className="text-button" disabled={busy} onClick={() => void perform(async () => {})}><RefreshCw size={13} />刷新</button></div>
-    <p className="detail-empty">后台 App Server 创建持久会话，可在已添加对应项目的 Codex 桌面版查看。此处选择真实执行模型；任务中的原模型分类不代表实际模型。附件正文暂不自动发送。</p>
+    <p className="detail-empty">后台 App Server 创建持久会话，可在已添加对应项目的 Codex 桌面版查看。默认带出任务选定的执行模型，也可在启动前调整。附件正文暂不自动发送。</p>
     {error && <p className="form-error" role="alert">{error}</p>}
     <form onSubmit={(event) => { event.preventDefault(); void start() }}>
       <fieldset disabled={busy || !!attempt || !canStart} className="codex-controls">
         {current?.threadId && !live(current) && <label className="codex-check"><input type="checkbox" checked={continuing} onChange={(event) => { setContinuing(event.target.checked); setFullAccess(false) }} />继续所选会话（沿用模型和权限）</label>}
         {!continuing && <div className="form-grid">
-          <label className="field"><span>实际模型</span><select value={model} onChange={(event) => setModel(event.target.value)}><option value="default">跟随 Codex 默认模型</option>{models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}</select></label>
-          <button type="button" className="button secondary" onClick={() => void perform(async () => {
-            const value = await serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}`) as { models: CodexModel[] }
-            if (mounted.current) setModels(value.models)
-          })}>读取可用模型</button>
-          <label className="field"><span>执行权限</span><select value={permission} onChange={(event) => { setPermission(event.target.value as CodexPermission); setFullAccess(false) }}>{Object.entries(CODEX_PERMISSIONS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
-          <label className="field"><span>审批策略</span><select value={approval} onChange={(event) => setApproval(event.target.value as CodexApproval)}><option value="never">禁止提权，越界操作拒绝</option><option value="on-request">按需向人工申请</option></select></label>
+          <label className="field">
+            <span>实际模型</span>
+            <div className="select-wrap">
+              <select value={model} onChange={(event) => setModel(event.target.value)}>
+                <option value="default">跟随 Codex 默认模型{models.find((entry) => entry.isDefault) ? `（${models.find((entry) => entry.isDefault)!.name}）` : ''}</option>
+                {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}
+                {model !== 'default' && !models.some((entry) => entry.id === model) && <option value={model}>{model}</option>}
+              </select>
+              <ChevronDown size={14} />
+            </div>
+          </label>
+          <button type="button" className="button secondary codex-refresh-models" onClick={() => void perform(async () => {
+            const value = await serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}&refresh=1`) as { models: CodexModel[] }
+            if (mounted.current) { setModels(value.models); onModelsLoaded?.(value.models) }
+          })}>刷新模型</button>
+          <label className="field">
+            <span>执行权限</span>
+            <div className="select-wrap">
+              <select value={permission} onChange={(event) => { setPermission(event.target.value as CodexPermission); setFullAccess(false) }}>
+                {Object.entries(CODEX_PERMISSIONS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+              <ChevronDown size={14} />
+            </div>
+          </label>
+          <label className="field">
+            <span>审批策略</span>
+            <div className="select-wrap">
+              <select value={approval} onChange={(event) => setApproval(event.target.value as CodexApproval)}>
+                <option value="never">禁止提权，越界操作拒绝</option>
+                <option value="on-request">按需向人工申请</option>
+              </select>
+              <ChevronDown size={14} />
+            </div>
+          </label>
         </div>}
         <p className="detail-empty">只读与工作区写入均请求禁用网络；工作区写入只授权当前项目。按需审批可能请求扩大访问，请逐项核对。全权限可访问项目外文件和网络。</p>
         {effectivePermission === 'danger-full-access' && <label className="codex-check codex-warning"><input required type="checkbox" checked={fullAccess} onChange={(event) => setFullAccess(event.target.checked)} />我明确允许本次全权限执行，理解其可修改项目外文件并访问网络。</label>}

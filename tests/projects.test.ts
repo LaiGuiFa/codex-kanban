@@ -146,7 +146,7 @@ test('HTTP 项目编辑保留已开始任务，Git 概览及补丁按任务快�
     await store.replace(0, board)
     server.listen(0, '127.0.0.1'); await once(server, 'listening')
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-    const session = await fetch(`${origin}/api/session`, { headers: { 'X-Kanban-UI-Key': 'projects-test' } })
+    const session = await fetch(`${origin}/api/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: 'projects-test' }) })
     const headers = { Cookie: session.headers.get('set-cookie')!.split(';')[0], 'X-Kanban-CSRF': (await session.json() as { csrf: string }).csrf, 'Content-Type': 'application/json' }
     const put = (value: ReturnType<BoardStore['snapshot']>) => fetch(`${origin}/api/board`, { method: 'PUT', headers, body: JSON.stringify({ operationId: randomUUID(), expectedRevision: value.revision, board: value }) })
     const next = store.snapshot()

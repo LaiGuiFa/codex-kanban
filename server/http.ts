@@ -10,8 +10,9 @@ import { projectGitOverview, projectGitPatch } from './git.ts'
 import type { GitMode } from '../src/git-types.ts'
 import type { CodexService } from './codex.ts'
 import { BrowserRegistry } from './browsers.ts'
+import { OneTimeKeyStore } from './one-time-key.ts'
 
-interface ServiceOptions { uiKey: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; browsers?: BrowserRegistry; onPairingRequested?: (url: string) => void; confirmBrowserPairing?: (origin: string, code: string, signal: AbortSignal) => Promise<boolean>; onRestart?: () => void }
+interface ServiceOptions { oneTimeKey?: OneTimeKeyStore; uiKey?: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; browsers?: BrowserRegistry; onRestart?: () => void }
 
 export function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -34,14 +35,12 @@ export async function readJson(request: IncomingMessage, limit = 5_000_000): Pro
   } catch { throw new BoardError(400, 'invalid_json', '请求 JSON 无效。') }
 }
 
-export function createBoardServer(store: BoardStore, fallback?: (request: IncomingMessage, response: ServerResponse) => void, options: ServiceOptions = { uiKey: randomBytes(32).toString('hex') }) {
+export function createBoardServer(store: BoardStore, fallback?: (request: IncomingMessage, response: ServerResponse) => void, options: ServiceOptions = {}) {
   const sessions = new Map<string, { csrf: string; expires: number; browserId: string }>()
   const browsers = options.browsers ?? new BrowserRegistry()
+  const oneTimeKey = options.oneTimeKey ?? new OneTimeKeyStore(options.uiKey)
   const instanceId = randomBytes(16).toString('hex')
   let restarting = false
-  let lastPairingRequest = 0
-  let localPairingPending = false
-  let lastLocalPairing = 0
   return createServer(async (request, response) => {
     try {
       const port = (response.socket?.address() as { port?: number }).port
@@ -64,61 +63,65 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         json(response, 404, { error: 'not_found' }); return
       }
       if (request.headers.authorization) throw new BoardError(403, 'human_only', '网页接口不接受 agent 凭证。')
-      const pairingUrl = `${url.origin}/#pair=${options.uiKey}`
-      if (url.pathname === '/api/pairing/confirm' && request.method === 'POST') {
-        if (origin !== url.origin) throw new BoardError(403, 'origin', '请从当前看板页面发起本机确认。')
-        const parsed = z.object({ code: z.string().regex(/^\d{6}$/) }).strict().safeParse(await readJson(request, 2000))
-        if (!parsed.success) throw new BoardError(400, 'pairing_input', '配对确认参数无效。')
-        if (!options.confirmBrowserPairing) throw new BoardError(503, 'pairing_desktop', '本机确认不可用，请改用完整配对地址。')
-        if (localPairingPending) throw new BoardError(409, 'pairing_pending', '已有配对确认窗口等待处理，请先允许或取消。')
-        if (Date.now() - lastLocalPairing < 5000) throw new BoardError(429, 'pairing_rate', '请稍候，5 秒内不能重复发起本机确认。')
-        localPairingPending = true; lastLocalPairing = Date.now()
-        const controller = new AbortController()
-        const cancel = () => { if (!response.writableEnded) controller.abort() }
-        response.once('close', cancel)
+      if (url.pathname === '/api/pairing' && request.method === 'POST') {
+        if (origin !== url.origin) throw new BoardError(403, 'origin', '请从当前看板页面输入一次性配对码。')
+        const parsed = z.object({ key: z.string().trim().min(1).max(128) }).strict().safeParse(await readJson(request, 2000))
+        if (!parsed.success) throw new BoardError(400, 'pairing_input', '请输入有效的一次性配对码。')
+        for (const [id, entry] of sessions) if (entry.expires < Date.now()) sessions.delete(id)
+        if (sessions.size >= 100) throw new BoardError(429, 'sessions', '本地会话过多，请稍后重试。')
+        let aborted = false
+        const onClose = () => { if (!response.writableEnded) aborted = true }
+        response.once('close', onClose)
+        let issued: { id: string; token: string }
         try {
-          const allowed = await options.confirmBrowserPairing(url.origin, parsed.data.code, controller.signal)
-          if (controller.signal.aborted || response.destroyed) return
-          if (!allowed) throw new BoardError(403, 'pairing_cancelled', '已取消本机确认或等待超时，浏览器未获授权。')
-          const issued = await browsers.issue(request.headers['user-agent'] ?? '')
-          if (controller.signal.aborted || response.destroyed) { await browsers.revoke(issued.id); return }
-          json(response, 200, { browserKey: issued.token }); return
-        } catch (error) { if (controller.signal.aborted) return; throw error }
-        finally { response.removeListener('close', cancel); localPairingPending = false }
-      }
-      if (url.pathname === '/api/pairing/request' && request.method === 'POST') {
-        if (origin !== url.origin) throw new BoardError(403, 'origin', '请从当前看板页面重新获取配对地址。')
-        if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'pairing_input', '不接受额外参数。')
-        if (Date.now() - lastPairingRequest < 30_000) throw new BoardError(429, 'pairing_rate', '配对地址刚刚已输出，请查看服务启动终端，或 30 秒后重试。')
-        if (!options.onPairingRequested) throw new BoardError(503, 'pairing_unavailable', '请到服务启动终端查看完整配对地址。')
-        options.onPairingRequested(pairingUrl)
-        lastPairingRequest = Date.now()
-        json(response, 200, { message: '配对地址已重新显示在服务启动终端，请复制完整地址到浏览器打开。' }); return
+          issued = await oneTimeKey.redeem(parsed.data.key, async () => {
+            const created = await browsers.issue(request.headers['user-agent'] ?? '')
+            if (aborted || response.destroyed) {
+              await browsers.revoke(created.id)
+              throw new BoardError(499, 'pairing_aborted', '连接已断开，未完成配对。')
+            }
+            return created
+          })
+        } finally {
+          response.removeListener('close', onClose)
+        }
+        if (aborted || response.destroyed) return
+        const id = randomBytes(32).toString('hex')
+        const csrf = randomBytes(32).toString('hex')
+        sessions.set(id, { csrf, expires: Date.now() + 12 * 3_600_000, browserId: issued.id })
+        response.setHeader('Set-Cookie', `kanban_ui=${id}; HttpOnly; SameSite=Strict; Path=/`)
+        json(response, 200, { csrf, browserKey: issued.token }); return
       }
       const cookie = request.headers.cookie?.split(';').map((part) => part.trim()).find((part) => part.startsWith('kanban_ui='))?.slice(10)
       const session = cookie ? sessions.get(cookie) : undefined
       if (url.pathname === '/api/session' && request.method === 'GET') {
         for (const [id, entry] of sessions) if (entry.expires < Date.now()) sessions.delete(id)
-        const key = request.headers['x-kanban-ui-key']
         const browserKey = request.headers['x-kanban-browser-key']
-        let browserId: string
-        let rememberedKey: string | undefined
-        if (typeof key === 'string' && key) {
-          if (Buffer.byteLength(key) !== Buffer.byteLength(options.uiKey) || !timingSafeEqual(Buffer.from(key), Buffer.from(options.uiKey))) throw new BoardError(401, 'pairing', '配对地址已失效，请重新获取配对地址。')
-          if (sessions.size >= 100) throw new BoardError(429, 'sessions', '本地会话过多，请稍后重试。')
-          const issued = await browsers.issue(request.headers['user-agent'] ?? '')
-          browserId = issued.id; rememberedKey = issued.token
-        } else {
-          if (typeof browserKey !== 'string' || !browserKey) throw new BoardError(401, 'pairing', '当前浏览器尚未配对，请点击“在本机确认配对”或使用完整配对地址；已配对的浏览器会自动恢复认证。')
-          browserId = browsers.authenticate(browserKey)
-          if (session && session.expires > Date.now() && session.browserId === browserId) { json(response, 200, { csrf: session.csrf }); return }
+        const keyStatus = oneTimeKey.status()
+        if (typeof browserKey !== 'string' || !browserKey) {
+          const message = keyStatus === 'used'
+            ? '当前浏览器尚未配对；本次启动的一次性配对码已使用，请重启服务生成新的配对码。'
+            : keyStatus === 'invalidated'
+              ? '当前浏览器尚未配对；本次启动的一次性配对码已作废，请重启服务生成新的配对码。'
+              : '当前浏览器尚未配对，请输入 one_time_key.json 中的一次性配对码。'
+          const code = keyStatus === 'used' ? 'pairing_used' : keyStatus === 'invalidated' ? 'pairing_invalidated' : 'pairing'
+          json(response, 401, { error: code, keyStatus, message }); return
         }
+        let browserId: string
+        try { browserId = browsers.authenticate(browserKey) }
+        catch (error) {
+          if (error instanceof BoardError && error.status === 401) {
+            json(response, 401, { error: error.code, keyStatus, message: error.message }); return
+          }
+          throw error
+        }
+        if (session && session.expires > Date.now() && session.browserId === browserId) { json(response, 200, { csrf: session.csrf }); return }
         if (sessions.size >= 100) throw new BoardError(429, 'sessions', '本地会话过多，请稍后重试。')
         const id = randomBytes(32).toString('hex')
         const csrf = randomBytes(32).toString('hex')
         sessions.set(id, { csrf, expires: Date.now() + 12 * 3_600_000, browserId })
         response.setHeader('Set-Cookie', `kanban_ui=${id}; HttpOnly; SameSite=Strict; Path=/`)
-        json(response, 200, { csrf, ...(rememberedKey ? { browserKey: rememberedKey } : {}) }); return
+        json(response, 200, { csrf }); return
       }
       if (!session || session.expires < Date.now() || !browsers.has(session.browserId)) throw new BoardError(401, 'session', '网页会话已失效，正在尝试恢复浏览器认证；若已撤销，请重新配对。')
       if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers') {
@@ -142,10 +145,6 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         json(response, 202, { instanceId }); return
       }
       if (restarting && request.method !== 'GET') throw new BoardError(503, 'restarting', '服务正在重启，请稍候再操作。')
-      if (url.pathname === '/api/pairing' && request.method === 'POST') {
-        if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'pairing_input', '不接受额外参数。')
-        json(response, 200, { url: pairingUrl }); return
-      }
       if (url.pathname === '/api/browsers' && request.method === 'GET') {
         json(response, 200, { browsers: browsers.list().map((entry) => ({ ...entry, current: entry.id === session.browserId })) }); return
       }
@@ -157,12 +156,25 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         json(response, 200, { ok: true }); return
       }
       if (url.pathname === '/api/board' && request.method === 'GET') { json(response, 200, store.snapshot()); return }
+      const codexGlobalModels = url.pathname === '/api/codex/models'
       const codexModels = /^\/api\/projects\/([^/]+)\/codex\/models$/.exec(url.pathname)
       const codexTask = /^\/api\/tasks\/([^/]+)\/codex\/runs$/.exec(url.pathname)
       const codexAction = /^\/api\/codex\/runs\/([a-f0-9-]{36})\/(stop|refresh|approval)$/.exec(url.pathname)
-      if (codexModels || codexTask || codexAction) {
+      if (codexGlobalModels || codexModels || codexTask || codexAction) {
         if (!options.codex) throw new BoardError(503, 'codex_disabled', 'Codex 会话服务未启用。')
-        if (codexModels && request.method === 'GET') { json(response, 200, { models: await options.codex.models(decodeURIComponent(codexModels[1]), url.searchParams.get('taskId') ?? undefined) }); return }
+        if (codexGlobalModels && request.method === 'GET') {
+          if ([...url.searchParams.keys()].some((key) => !['projectId', 'taskId', 'refresh'].includes(key))) throw new BoardError(400, 'codex_query', '模型查询参数无效。')
+          json(response, 200, {
+            models: await options.codex.availableModels({
+              projectId: url.searchParams.get('projectId') ?? undefined,
+              taskId: url.searchParams.get('taskId') ?? undefined,
+              refresh: url.searchParams.get('refresh') === '1',
+            }),
+          }); return
+        }
+        if (codexModels && request.method === 'GET') {
+          json(response, 200, { models: await options.codex.models(decodeURIComponent(codexModels[1]), url.searchParams.get('taskId') ?? undefined, url.searchParams.get('refresh') === '1') }); return
+        }
         if (codexTask) {
           const taskId = decodeURIComponent(codexTask[1])
           if (!store.snapshot().tasks.some((task) => task.id === taskId)) throw new BoardError(404, 'task', '任务不存在。')

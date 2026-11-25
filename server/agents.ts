@@ -3,7 +3,7 @@ import { readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
-import { MODELS, taskProject, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
+import { isValidModelId, taskProject, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
 import type { AttachmentStore } from './attachments.ts'
 
 export interface AgentIdentity { id: string; label: string; projectIds: string[] }
@@ -56,7 +56,7 @@ const operationId = z.uuid().describe('每次新操作生成 UUID；重试同一
 export const AGENT_SCHEMAS = {
   taskboard_list: z.object({ projectId: text(100).optional(), status: z.enum(['saved', 'todo', 'in_progress', 'in_review', 'in_acceptance', 'done']).optional(), offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(100).default(50) }).strict(),
   taskboard_get: z.object({ taskId }).strict(),
-  taskboard_create: z.object({ projectId: text(100), title: text(100), description: z.string().max(10_000).default(''), status: z.enum(['saved', 'todo']).default('todo'), urgency: z.enum(['relaxed', 'normal', 'urgent']).default('normal'), modelId: z.enum(MODELS.map((model) => model.id) as [string, ...string[]]).default('default'), operationId }).strict(),
+  taskboard_create: z.object({ projectId: text(100), title: text(100), description: z.string().max(10_000).default(''), status: z.enum(['saved', 'todo']).default('todo'), urgency: z.enum(['relaxed', 'normal', 'urgent']).default('normal'), modelId: z.string().trim().refine(isValidModelId, '模型标识无效').default('default'), operationId }).strict(),
   taskboard_update_title: z.object({ taskId, expectedVersion, title: text(100), operationId }).strict(),
   taskboard_move: z.object({ taskId, expectedVersion, status: z.enum(['saved', 'todo', 'in_progress', 'in_review']), operationId }).strict(),
   taskboard_comment_add: z.object({ taskId, expectedVersion, text: text(4_000), operationId }).strict(),

@@ -59,7 +59,7 @@ test('人工上传/保存/下载与标准 MCP 只读附件，元数据和项目�
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
   const client = new Client({ name: 'attachment-test', version: '1' })
   try {
-    const session = await fetch(`${origin}/api/session`, { headers: { 'X-Kanban-UI-Key': 'human-files' } })
+    const session = await fetch(`${origin}/api/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: 'human-files' }) })
     const cookie = session.headers.get('set-cookie')!.split(';')[0]
     const { csrf } = await session.json() as { csrf: string }
     const headers = { Cookie: cookie, 'X-Kanban-CSRF': csrf }

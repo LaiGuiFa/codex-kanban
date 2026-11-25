@@ -29,6 +29,7 @@ import {
   PanelLeftOpen,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   Send,
@@ -39,7 +40,7 @@ import {
 import {
   loadBoard,
   STATUSES,
-  MODELS,
+  modelLabel,
   URGENCIES,
   ACTIVITY_LABELS,
   MAX_CHECKLIST_ITEMS,
@@ -57,12 +58,13 @@ import {
   type TaskDecision,
   type Urgency,
 } from './data'
-import { boardRequest, BoardRequestError, requestPairingAddress, restartService } from './api'
+import { boardRequest, BoardRequestError, restartService, serviceRequest, type PairingKeyStatus } from './api'
 import { AgentSettings } from './AgentSettings'
-import { BrowserSettings, LocalBrowserPairing } from './BrowserSettings'
+import { BrowserSettings, OneTimeKeyPairing } from './BrowserSettings'
 import { Attachments } from './Attachments'
 import { GitDiff } from './GitDiff'
 import { CodexPanel } from './CodexPanel'
+import type { CodexModel } from './codex-types'
 
 const STATUS_ICONS = {
   saved: Inbox,
@@ -176,6 +178,10 @@ function Modal({
 
 function TaskForm({
   projects,
+  codexModels,
+  modelsLoading,
+  modelsError,
+  onRefreshModels,
   task,
   initialProject,
   initialStatus,
@@ -185,6 +191,10 @@ function TaskForm({
   onAttachmentBusy,
 }: {
   projects: Project[]
+  codexModels: CodexModel[]
+  modelsLoading: boolean
+  modelsError: string
+  onRefreshModels: (projectId: string, refresh?: boolean) => void
   task?: Task
   initialProject?: string
   initialStatus: Status
@@ -267,20 +277,43 @@ function TaskForm({
               {lockedProject && <span className="field-caption">已开始任务的项目信息已锁定。目录：{lockedProject.path || '未设置项目目录'}</span>}
             </label>
             <label className="field">
-              <span>
-                <Sparkles size={14} />
-                执行模型
+              <span className="field-label-row">
+                <span className="field-label-main">
+                  <Sparkles size={14} />
+                  执行模型
+                </span>
+                <button
+                  type="button"
+                  className="text-button model-refresh-button"
+                  disabled={modelsLoading}
+                  onClick={() => onRefreshModels(draft.projectId, true)}
+                >
+                  <RefreshCw size={12} />
+                  {modelsLoading ? '读取中…' : '刷新模型'}
+                </button>
               </span>
               <div className="select-wrap">
                 <select value={draft.modelId} onChange={(e) => set('modelId', e.target.value)}>
-                  {MODELS.map((m) => (
+                  <option value="default">
+                    跟随 Codex 默认模型{codexModels.find((m) => m.isDefault) ? `（${codexModels.find((m) => m.isDefault)!.name}）` : ''}
+                  </option>
+                  {codexModels.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.name}
+                      {m.name}{m.isDefault ? '（默认）' : ''}
                     </option>
                   ))}
+                  {draft.modelId !== 'default' && !codexModels.some((m) => m.id === draft.modelId) && (
+                    <option value={draft.modelId}>{modelLabel(draft.modelId, codexModels)}</option>
+                  )}
                 </select>
                 <ChevronDown size={14} />
               </div>
+              {modelsLoading && codexModels.length === 0 && (
+                <span className="field-caption">正在从本机 Codex 读取可用模型…</span>
+              )}
+              {!modelsLoading && modelsError && (
+                <span className="field-caption">未读取到 Codex 模型：{modelsError}（可先选择跟随默认模型）</span>
+              )}
             </label>
           </div>
           <label className="field">
@@ -549,6 +582,8 @@ function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: str
 function TaskDetail({
   task,
   project,
+  codexModels,
+  onModelsLoaded,
   onClose,
   onEdit,
   onMove,
@@ -564,6 +599,8 @@ function TaskDetail({
 }: {
   task: Task
   project?: Project
+  codexModels: CodexModel[]
+  onModelsLoaded: (models: CodexModel[]) => void
   onClose: () => void
   onEdit: () => void
   onMove: (status: Status) => void
@@ -627,7 +664,7 @@ function TaskDetail({
           <span>执行模型</span>
           <span className="model-detail">
             <Sparkles size={14} />
-            {MODELS.find((m) => m.id === task.modelId)?.name}
+            {modelLabel(task.modelId, codexModels)}
           </span>
           <span>紧急程度</span>
           <UrgencyMark value={task.urgency} />
@@ -654,7 +691,7 @@ function TaskDetail({
           </div>
         )}
         {project && <section className="detail-section"><button className="button secondary" disabled={!project.path} onClick={() => setShowDiff(true)}><Code2 size={14} />查看项目 Git diff</button></section>}
-        <CodexPanel key={task.id} task={task} project={project} />
+        <CodexPanel key={task.id} task={task} project={project} initialModels={codexModels} onModelsLoaded={onModelsLoaded} />
         <div className="description-heading">
           <FileText size={15} />
           <h4>任务描述</h4>
@@ -806,11 +843,13 @@ function ProjectForm({
 function TaskCard({
   task,
   project,
+  codexModels,
   onOpen,
   onDrag,
 }: {
   task: Task
   project?: Project
+  codexModels: CodexModel[]
   onOpen: () => void
   onDrag: (id: string | null) => void
 }) {
@@ -852,7 +891,7 @@ function TaskCard({
       <div className="card-footer">
         <span className="card-model">
           <Sparkles size={12} />
-          {MODELS.find((m) => m.id === task.modelId)?.name}
+          {modelLabel(task.modelId, codexModels)}
         </span>
         <span className="card-age">
           {task.status === 'done' ? <CheckCheck size={13} /> : <Clock3 size={11} />}
@@ -886,9 +925,14 @@ export function App() {
   const [projectForm, setProjectForm] = useState<{ project?: Project } | null>(null)
   const [agentSettings, setAgentSettings] = useState(false)
   const [browserSettings, setBrowserSettings] = useState(false)
-  const [pairingRequestBusy, setPairingRequestBusy] = useState(false)
-  const [localPairingBusy, setLocalPairingBusy] = useState(false)
-  const [pairingMessage, setPairingMessage] = useState('')
+  const [codexModels, setCodexModels] = useState<CodexModel[]>([])
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState('')
+  const [pairingPrompt, setPairingPrompt] = useState<{ status: PairingKeyStatus; dismissed: boolean } | null>(null)
+  const pairingModalOpen = Boolean(pairingPrompt && !pairingPrompt.dismissed && !browserSettings)
+  const pairingOpenRef = useRef(false)
+  pairingOpenRef.current = pairingModalOpen
+  const syncNowRef = useRef<() => Promise<void>>(async () => {})
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropStatus, setDropStatus] = useState<Status | null>(null)
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null)
@@ -924,23 +968,62 @@ export function App() {
 
   useEffect(() => {
     let active = true
-    const sync = async () => {
+    const sync = async (force = false) => {
       if (writing.current) return
+      if (!force && pairingOpenRef.current) return
       try {
         const next = await boardRequest()
         if (active && !writing.current) {
           setData((current) => (next.revision ?? 0) >= (current.revision ?? -1) ? next : current)
           setConnected(!uncertainWrite.current)
+          setPairingPrompt(null)
           if (!uncertainWrite.current) setServiceError('')
         }
       } catch (error) {
-        if (active) { setConnected(false); setServiceError(error instanceof Error ? error.message : '无法连接本地服务，修改暂停。') }
+        if (!active) return
+        setConnected(false)
+        if (error instanceof BoardRequestError && error.status === 401) {
+          const nextStatus: PairingKeyStatus = error.keyStatus ?? (error.code === 'pairing_used' ? 'used' : error.code === 'pairing_invalidated' ? 'invalidated' : 'available')
+          setPairingPrompt((current) => ({ status: nextStatus, dismissed: current?.dismissed ?? false }))
+          setServiceError(error.message)
+        } else {
+          setServiceError(error instanceof Error ? error.message : '无法连接本地服务，修改暂停。')
+        }
       }
     }
-    void sync()
-    const timer = setInterval(() => { void sync() }, 2000)
+    syncNowRef.current = () => sync(true)
+    void sync(true)
+    const timer = setInterval(() => { void sync(false) }, 2000)
     return () => { active = false; clearInterval(timer) }
   }, [])
+  const handlePaired = () => {
+    setPairingPrompt(null)
+    setBrowserSettings(false)
+    setServiceError('')
+    setToast({ text: '浏览器配对成功，已记住当前浏览器' })
+    void syncNowRef.current()
+  }
+  const loadCodexModels = async (options: { projectId?: string; refresh?: boolean } = {}) => {
+    setModelsLoading(true)
+    if (options.refresh) setModelsError('')
+    try {
+      const params = new URLSearchParams()
+      if (options.projectId) params.set('projectId', options.projectId)
+      if (options.refresh) params.set('refresh', '1')
+      const suffix = params.toString()
+      const value = await serviceRequest(`/api/codex/models${suffix ? `?${suffix}` : ''}`) as { models: CodexModel[] }
+      setCodexModels(value.models)
+      setModelsError('')
+    } catch (error) {
+      setModelsError(error instanceof Error ? error.message : '无法读取本机 Codex 模型列表。')
+    } finally {
+      setModelsLoading(false)
+    }
+  }
+  useEffect(() => {
+    if (!connected) return
+    void loadCodexModels()
+  }, [connected])
   useEffect(() => {
     if (!toast || toast.error) return
     const timer = setTimeout(() => setToast(null), 3_500)
@@ -955,7 +1038,7 @@ export function App() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (form || detailId || projectForm || agentSettings || browserSettings) return
+      if (form || detailId || projectForm || agentSettings || browserSettings || pairingModalOpen) return
       const target = e.target as HTMLElement
       if (target.closest('input, textarea, select, [contenteditable="true"]')) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -969,7 +1052,7 @@ export function App() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [form, detailId, projectForm, agentSettings, browserSettings])
+  }, [form, detailId, projectForm, agentSettings, browserSettings, pairingModalOpen])
 
   const restart = async () => {
     if (!connected || saving || writing.current) return
@@ -1262,7 +1345,7 @@ export function App() {
             <span>{activeProject?.name ?? '全部任务'}</span>
           </div>
           <div className="topbar-right">
-            <button className="button secondary" disabled={!connected || saving || pairingRequestBusy} onClick={() => void restart()}>{restarting ? '正在重启…' : '重启'}</button>
+            <button className="button secondary" disabled={!connected || saving} onClick={() => void restart()}>{restarting ? '正在重启…' : '重启'}</button>
             <button className="button secondary" onClick={() => setAgentSettings(true)}><Code2 size={14} />Agent 工具</button>
             <button className="local-indicator browser-auth-button" onClick={() => setBrowserSettings(true)}>
               <i />
@@ -1449,15 +1532,19 @@ export function App() {
               拖动卡片可调整状态
             </span>
           </div>
-          {serviceError && (
+          {serviceError && !pairingModalOpen && (
             <div className="storage-warning" role="alert">
               {serviceError}
-              {!connected && <div className="pairing-recovery"><LocalBrowserPairing disabled={pairingRequestBusy} onBusyChange={setLocalPairingBusy} /><button className="button secondary" disabled={pairingRequestBusy || localPairingBusy} onClick={async () => {
-                setPairingRequestBusy(true); setPairingMessage('')
-                try { setPairingMessage(await requestPairingAddress()) }
-                catch (error) { setPairingMessage(error instanceof Error ? error.message : '获取配对地址失败。') }
-                finally { setPairingRequestBusy(false) }
-              }}>{pairingRequestBusy ? '正在重新获取…' : '重新获取配对地址'}</button>{pairingMessage && <span role="status">{pairingMessage}</span>}</div>}
+              {!connected && pairingPrompt && (
+                <div className="pairing-recovery">
+                  <button
+                    className="button primary"
+                    onClick={() => setPairingPrompt((current) => current ? { ...current, dismissed: false } : { status: 'available', dismissed: false })}
+                  >
+                    输入配对码
+                  </button>
+                </div>
+              )}
             </div>
           )}
           {connected && data.revision === 0 && hasLegacyData && (
@@ -1519,6 +1606,7 @@ export function App() {
                             key={task.id}
                             task={task}
                             project={taskProject(task, data.projects)}
+                            codexModels={codexModels}
                             onOpen={() => setDetailId(task.id)}
                             onDrag={(id) => {
                               setDragId(id)
@@ -1586,7 +1674,7 @@ export function App() {
                         <td>
                           <UrgencyMark value={task.urgency} />
                         </td>
-                        <td className="muted">{MODELS.find((m) => m.id === task.modelId)?.name}</td>
+                        <td className="muted">{modelLabel(task.modelId, codexModels)}</td>
                         <td className="muted">{relativeTime(task.updatedAt)}</td>
                       </tr>
                     )
@@ -1626,6 +1714,10 @@ export function App() {
         <TaskForm
           key={form.task?.id ?? `new-${form.status}`}
           projects={data.projects}
+          codexModels={codexModels}
+          modelsLoading={modelsLoading}
+          modelsError={modelsError}
+          onRefreshModels={(targetProjectId, refresh) => void loadCodexModels({ projectId: targetProjectId, refresh })}
           task={form.task}
           initialProject={activeProject?.id}
           initialStatus={form.status}
@@ -1639,6 +1731,8 @@ export function App() {
         <TaskDetail
           key={detail.id}
           task={detail}
+          codexModels={codexModels}
+          onModelsLoaded={(models) => { setCodexModels(models); setModelsError('') }}
           unavailable={!liveDetail}
           project={taskProject(detail, data.projects)}
           onClose={() => { setDetailId(null); setDecision(null) }}
@@ -1694,7 +1788,29 @@ export function App() {
         />
       )}
       {agentSettings && <Modal title="Agent 工具" onClose={() => setAgentSettings(false)} className="agent-modal"><AgentSettings projects={data.projects} onBusyChange={setSaving} /></Modal>}
-      {browserSettings && <Modal title="浏览器认证" onClose={() => setBrowserSettings(false)} className="project-modal"><BrowserSettings connected={connected} onBusyChange={setSaving} /></Modal>}
+      {browserSettings && (
+        <Modal title="浏览器认证" onClose={() => setBrowserSettings(false)} className="project-modal">
+          <BrowserSettings
+            connected={connected}
+            keyStatus={pairingPrompt?.status}
+            onPaired={handlePaired}
+            onRecheck={() => syncNowRef.current()}
+            onBusyChange={setSaving}
+          />
+        </Modal>
+      )}
+      {pairingModalOpen && (
+        <Modal title="浏览器配对" onClose={() => setPairingPrompt((current) => current ? { ...current, dismissed: true } : null)} className="project-modal">
+          <div className="modal-body">
+            <OneTimeKeyPairing
+              keyStatus={pairingPrompt?.status}
+              onPaired={handlePaired}
+              onRecheck={() => syncNowRef.current()}
+              onBusyChange={setSaving}
+            />
+          </div>
+        </Modal>
+      )}
       {toast && (!toast.error || (!form && !detail && !projectForm)) && (
         <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
           {toast.error ? <Circle size={16} /> : <CircleCheck size={16} />}

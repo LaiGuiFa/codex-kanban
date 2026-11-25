@@ -4,11 +4,10 @@ import { createWebUi } from './web.ts'
 import { BoardStore } from './store.ts'
 import { createBoardServer } from './http.ts'
 import { AgentRegistry } from './agents.ts'
-import { randomBytes } from 'node:crypto'
 import { AttachmentStore } from './attachments.ts'
 import { CodexService } from './codex.ts'
 import { BrowserRegistry } from './browsers.ts'
-import { confirmBrowserPairing } from './browser-pairing.ts'
+import { OneTimeKeyStore } from './one-time-key.ts'
 import { fork } from 'node:child_process'
 
 const restartExitCode = 75
@@ -39,15 +38,15 @@ async function start() {
   const port = Number(process.env.KANBAN_PORT ?? 5173)
   if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('KANBAN_PORT 无效（范围 1–65534）。')
   const directory = resolve(process.env.KANBAN_DATA_DIR ?? resolve(root, '.kanban'))
+  const keyFile = resolve(process.env.KANBAN_ONE_TIME_KEY_FILE ?? (process.env.KANBAN_DATA_DIR ? resolve(directory, 'one_time_key.json') : resolve(root, 'one_time_key.json')))
   const store = await BoardStore.open(directory)
   const agents = await AgentRegistry.open(directory)
   const attachments = await AttachmentStore.open(directory)
   const codex = await CodexService.open(directory, store)
   const browsers = await BrowserRegistry.open(directory)
-  const uiKey = randomBytes(32).toString('hex')
-  const web = await createWebUi(root, directory, port)
-  const printPairing = (url: string) => console.log(`Kanban: ${url}`)
-  const server = createBoardServer(store, web.middleware, { uiKey, agents, attachments, codex, browsers, onPairingRequested: printPairing, confirmBrowserPairing, onRestart: () => { void stop(restartExitCode) } })
+  const oneTimeKey = await OneTimeKeyStore.create(keyFile)
+  const web = await createWebUi(root, directory, port, [keyFile])
+  const server = createBoardServer(store, web.middleware, { oneTimeKey, agents, attachments, codex, browsers, onRestart: () => { void stop(restartExitCode) } })
   let stopping: Promise<void> | undefined
   function stop(code = 0) {
     return stopping ??= (async () => {
@@ -64,5 +63,8 @@ async function start() {
   process.once('SIGTERM', async () => { await stop() })
   process.once('message', (message) => { if (message === 'shutdown') void stop() })
   process.once('disconnect', () => { void stop() })
-  server.listen(port, '127.0.0.1', () => printPairing(`http://127.0.0.1:${port}/#pair=${uiKey}`))
+  server.listen(port, '127.0.0.1', () => {
+    console.log(`Kanban: http://127.0.0.1:${port}`)
+    console.log(`一次性配对码已写入: ${keyFile}`)
+  })
 }

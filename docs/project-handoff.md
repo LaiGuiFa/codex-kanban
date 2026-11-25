@@ -21,8 +21,8 @@ npm run dev
 ```
 
 - 依赖已安装且未变更时直接运行 `npm run dev`；入口是 `server/main.ts`，由同一服务提供网页、人工 API 和 MCP。
-- 默认监听 `127.0.0.1:5173`；首次打开终端输出的完整配对地址后记住当前浏览器，关闭页面或服务重启后自动恢复认证。未认证时可点击“在本机确认配对”，在当前交互式 Windows 桌面弹窗中核对六位验证码并允许；非 Windows、非交互式桌面、取消、超时或浏览器断开时改用完整配对地址。撤销、清除站点数据或更换浏览器/来源后需重新配对；配对地址是人工管理凭证，不写入任务、文档或 Git，也不交给 agent。
-- 顶栏“浏览器认证”提供浏览器列表、手动撤销和重新获取配对地址。已认证可直接显示/复制地址；未认证只触发地址重新输出到服务终端，30 秒限流，不向未认证响应返回配对码。撤销会同时失效该凭证的所有会话；当前浏览器撤销后退出。顶栏“重启”会在没有活动 Codex 会话时重启本地服务，保留台账和浏览器凭证；活动、等待审批或结果未知的会话会阻止重启。
+- 默认监听 `127.0.0.1:5173`；服务启动或重启时会在项目根目录生成并覆盖 `one_time_key.json`（含 `key`、`createdAt`、`used` 等字段，已加入 `.gitignore` 并禁止静态访问）。未认证浏览器打开网页后自动弹出配对窗口，输入该一次性配对码确认即可记住当前浏览器，关闭页面或服务重启后自动恢复认证。一次性配对码仅允许使用一次（成功后落盘 `used: true`，连续错误 5 次自动作废），如需配对新浏览器请重启服务生成新文件；请勿将该配对码写入任务、文档或 Git，也不交给 agent。
+- 顶栏“浏览器认证”提供已记住浏览器列表、手动撤销以及未认证时的配对码输入。撤销会同时失效该凭证的所有会话；当前浏览器撤销后退出。顶栏“重启”会在没有活动 Codex 会话时重启本地服务，保留台账和已记住浏览器凭证，并重新生成覆盖 `one_time_key.json`；活动、等待审批或结果未知的会话会阻止重启。
 - 可通过 `KANBAN_PORT`（1–65534）、`KANBAN_DATA_DIR` 指定端口与数据目录；Vite HMR 使用相邻的 `端口 + 1`。同一数据目录只允许一个服务实例。
 - `npx vite`、`npm run preview` 只提供前端，不包含台账 API，不能用于操作任务。目前交付的是本地开发运行方式，未交付独立生产部署方案。
 - 使用流程：建立项目 → 新建任务并填写描述/清单、添加附件 → 执行与讨论 → 提交审查 → 人工审查 → 人工验收。
@@ -94,9 +94,9 @@ npm run dev
 - 网页每两秒同步。保存失败不更新成功状态；未知结果先核对落盘回执，仍不能确认则暂停本页写入；其他页面删除任务时保留详情草稿供复制。
 - 新服务以空任务列表开始，保留预设项目；`createDemoBoard()` 中的演示任务不代表已经写入真实台账。`loadBoard()`/旧存储兼容代码也不代表当前网页仍以 localStorage 为主存储。
 - 旧 localStorage 键为 `kanban-web-board-v1`；在原浏览器、原来源可显式导入空台账，不自动导入，不删除原数据，禁止覆盖已有服务台账。
-- 服务仅监听本机；校验 Host/Origin，人工写接口及 GET `/api/board`、`/api/browsers` 要求会话及 CSRF，MCP 要求专属 Bearer。`/api/session` 必须提供配对码或有效浏览器凭证，不能只凭 Cookie 恢复；其他人工 GET 沿用会话校验（附件图片/下载依赖 Cookie）。临时会话 12 小时，浏览器凭证持续有效至撤销。静态文件仍存在 `/@id/` 路径旁路，详见第 8 节。
+- 服务仅监听本机；校验 Host/Origin，人工写接口及 GET `/api/board`、`/api/browsers` 要求会话及 CSRF，MCP 要求专属 Bearer。首次配对通过 `POST /api/pairing` 校验一次性配对码（单次有效，连续 5 次错误作废）；`/api/session` 必须提供有效浏览器凭证，不能只凭 Cookie 恢复；其他人工 GET 沿用会话校验（附件图片/下载依赖 Cookie）。临时会话 12 小时，浏览器凭证持续有效至撤销。`one_time_key.json` 及 `.kanban/` 均受静态路径保护。
 - 台账损坏时停止启动以避免覆盖。异常死进程锁可恢复；损坏 `service.lock` 或残留 `recovery.lock` 须先确认服务已停止再备份处理，不在运行中删锁。
-- 人工 API：`/api/session`、`/api/browsers` 及撤销路径、`/api/pairing`、`/api/pairing/request`、`/api/board`、`/api/import`、`/api/agents`、`/api/uploads`、任务附件下载路径、`/api/projects/:id/git`、`/api/projects/:id/codex/models`、`/api/tasks/:id/codex/runs` 及执行记录的停止/同步/审批路径；精确方法、字段与检查见 `server/http.ts`。
+- 人工 API：`/api/pairing`、`/api/session`、`/api/browsers` 及撤销路径、`/api/restart`、`/api/board`、`/api/import`、`/api/agents`、`/api/uploads`、任务附件下载路径、`/api/projects/:id/git`、`/api/projects/:id/codex/models`、`/api/tasks/:id/codex/runs` 及执行记录的停止/同步/审批路径；精确方法、字段与检查见 `server/http.ts`。
 
 ## 7. 修改时先看哪些代码
 
@@ -106,7 +106,7 @@ npm run dev
 | `src/App.tsx` | 主页面；TaskForm/TaskDetail/TaskDecisionForm/TaskDiscussion/ProjectForm；`commit`、`moveTask`、`requestDecision`、`decideTask`、`saveTask` 和侧栏状态 |
 | `src/styles.css` | 页面、弹窗、看板、桌面折叠及小屏样式 |
 | `src/api.ts`、`src/api-response.ts` | 配对、会话、网页请求、响应类型/JSON 异常提示 |
-| `src/BrowserSettings.tsx`、`server/browsers.ts` | 已记住浏览器、手动撤销、配对地址恢复、凭证摘要持久化 |
+| `src/BrowserSettings.tsx`、`server/browsers.ts`、`server/one-time-key.ts` | 自动弹窗一次性配对、已记住浏览器撤销、凭证摘要与 `one_time_key.json` 持久化 |
 | `src/AgentSettings.tsx`、`src/Attachments.tsx` | 凭证授权面板、附件上传/预览/下载 |
 | `src/GitDiff.tsx`、`src/git-types.ts` | Git diff 弹窗与前后端共享类型 |
 | `server/main.ts`、`server/web.ts` | 本地服务入口、Vite 中间件、敏感目录静态访问保护 |
@@ -130,7 +130,7 @@ npm run dev
 | --- | --- | --- |
 | agent 累积写入容量 | 接近人工全板请求上限后，新增任务未被 `board_capacity` 拒绝；台账可能超过人工保存的 5,000,000 字节请求上限 | `tests/agent.test.ts`；`server/store.ts` 的 `mutate`；`server/http.ts` 的 `readJson` |
 | 网页读取凭证校验 | 已通过：只有 Cookie 请求 `/api/session` 返回 401，GET `/api/board` 缺少 CSRF 返回 403；有效浏览器凭证可恢复会话 | `tests/board.test.ts`、`tests/browsers.test.ts`；`server/http.ts` |
-| 私有文件静态访问 | `/@id/` raw/import 路径在临时 junction 测试目录返回了私有文件内容，现有静态限制仍可被旁路 | `tests/web.test.ts`；`server/web.ts` 的路径解析与 Vite 转发 |
+| 私有文件静态访问 | 已通过：`server/web.ts` 现同时校验 `/@fs/`、/@id/ 与 `one_time_key.json` 私有文件，临时 junction 目录与 `one_time_key.json` 均返回 403 | `tests/web.test.ts`；`server/web.ts` |
 
 - 已做浏览器检查：独立测试数据的建卡、刷新恢复、清单/评论/审查验收、附件上传预览下载、Git diff；近期在原页面检查配对恢复、桌面折叠/键盘展开与小屏抽屉。具体证据及未覆盖项见 [implementation-queue.md](implementation-queue.md)。
 - 最近修复：旧纯 Vite 服务把 `/api/session` 回退为 HTML，导致 `Unexpected token '<'`；正确入口为 `npm run dev`，现在对非 JSON/损坏 JSON 提供明确提示。浏览器认证新增自动恢复，401 或明确的 CSRF 403 最多恢复重试一次，避免跨标签共享 Cookie 更新后持续失败。
@@ -145,7 +145,7 @@ npm run dev
 
 - K-001、K-002、K-003、K-004、K-005 已有代码实现；K-004 的真实桌面权限回读和读写边界仍需目标机器验收。历史核验见 [codex-session-integration.md](codex-session-integration.md)。
 - 未实现：任务专属 Git 执行基线、附件孤立文件回收、Git 写操作、执行上下文自动纳入追加评论及附件正文；Codex 真实权限验证未完成前，不要把受控连接器测试当作生产权限证明。
-- 当前累计容量、静态文件旁路两项回归失败尚待处理；修复前先确认范围，不应为了通过测试直接放宽断言。
+- 当前累计容量回归失败尚待处理；修复前先确认范围，不应为了通过测试直接放宽断言。
 - 仅在 `kanban` 仓库按本次需求修改，先读相关代码；保留用户数据和未提交改动，不顺手重构。业务变化后同步更新本文与相关专题文档。
 - 仅在用户明确要求时执行 Git 提交，不自动 push；依赖、`.kanban/`、`.preview/`、缓存、密钥和构建产物不提交。详细忽略规则见 `.gitignore`；没有明确指令不执行编译/构建。
 

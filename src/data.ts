@@ -36,12 +36,30 @@ export const TASK_DECISIONS = {
 } as const
 export type TaskDecision = keyof typeof TASK_DECISIONS
 
-// 模型仅用于前端选择与展示，尚未关联任何执行服务。
-export const MODELS = [
-  { id: 'default', name: '默认模型', detail: '跟随未来接入的执行工具' },
-  { id: 'coding', name: '代码模型', detail: '用于开发类任务的演示选项' },
-  { id: 'reasoning', name: '推理模型', detail: '用于分析类任务的演示选项' },
-]
+export const MAX_MODEL_ID_LENGTH = 200
+export const LEGACY_MODEL_LABELS: Record<string, string> = {
+  coding: '代码模型（旧）',
+  reasoning: '推理模型（旧）',
+}
+
+export function isValidModelId(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= MAX_MODEL_ID_LENGTH && value.trim() === value && !/[\x00-\x1f]/.test(value)
+}
+
+export function isLegacyPlaceholderModel(modelId: string): boolean {
+  return Object.hasOwn(LEGACY_MODEL_LABELS, modelId)
+}
+
+export function modelLabel(modelId: string, codexModels: readonly { id: string; name: string; isDefault?: boolean }[] = []): string {
+  if (modelId === 'default') {
+    const defaultModel = codexModels.find((entry) => entry.isDefault)
+    return defaultModel ? `默认（${defaultModel.name}）` : '跟随 Codex 默认模型'
+  }
+  const matched = codexModels.find((entry) => entry.id === modelId)
+  if (matched) return matched.name
+  if (Object.hasOwn(LEGACY_MODEL_LABELS, modelId)) return LEGACY_MODEL_LABELS[modelId]
+  return modelId
+}
 
 export interface Project {
   id: string
@@ -283,7 +301,7 @@ export function validateBoard(value: unknown): BoardData {
     if (!t || typeof t.id !== 'string' || !t.id || ids.has(t.id) ||
       typeof t.title !== 'string' || !t.title.trim() || t.title.length > 100 ||
       typeof t.description !== 'string' || t.description.length > 10_000 || !projects.has(t.projectId) ||
-      !MODELS.some((m) => m.id === t.modelId) || !Object.hasOwn(URGENCIES, t.urgency) ||
+      !isValidModelId(t.modelId) || !Object.hasOwn(URGENCIES, t.urgency) ||
       !STATUSES.some((s) => s.id === t.status) || !Number.isFinite(t.createdAt) || !Number.isFinite(t.updatedAt) ||
       !Number.isFinite(new Date(t.createdAt).getTime()) || !Number.isFinite(new Date(t.updatedAt).getTime()) ||
       (t.version !== undefined && (!Number.isSafeInteger(t.version) || t.version < 1))) throw new Error('invalid task')

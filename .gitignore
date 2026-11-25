@@ -12,4 +12,6 @@ dist/
 !.env.example
 *.tsbuildinfo
 .kanban/
+one_time_key.json
+one_time_key.json.*.tmp
 coverage/

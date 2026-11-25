@@ -101,13 +101,15 @@ test('网页 API 的会话、来源、CSRF、导入与版本检查', async () =>
   try {
     assert.equal((await fetch(`${origin}/api/board`)).status, 401)
     assert.equal((await fetch(`${origin}/api/session`, { headers: { Origin: 'https://untrusted.example' } })).status, 403)
-    const session = await fetch(`${origin}/api/session`, { headers: { 'X-Kanban-UI-Key': 'test-key' } })
+    const session = await fetch(`${origin}/api/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: 'test-key' }) })
+    assert.equal(session.status, 200)
     const cookie = session.headers.get('set-cookie')!.split(';')[0]
-    const { csrf } = await session.json() as { csrf: string }
+    const { csrf, browserKey } = await session.json() as { csrf: string; browserKey: string }
     const headers = { Cookie: cookie, 'Content-Type': 'application/json', 'X-Kanban-CSRF': csrf, Origin: origin }
     assert.equal((await fetch(`${origin}/api/session`, { headers: { Cookie: cookie } })).status, 401)
-    assert.equal((await fetch(`${origin}/api/session`, { headers: { Cookie: cookie, 'X-Kanban-UI-Key': 'wrong-key' } })).status, 401)
-    assert.equal((await fetch(`${origin}/api/session`, { headers: { Cookie: cookie, 'X-Kanban-UI-Key': 'test-key' } })).status, 200)
+    assert.equal((await fetch(`${origin}/api/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: 'test-key' }) })).status, 401)
+    assert.equal((await fetch(`${origin}/api/session`, { headers: { Cookie: cookie, 'X-Kanban-Browser-Key': 'wrong-key' } })).status, 401)
+    assert.equal((await fetch(`${origin}/api/session`, { headers: { Cookie: cookie, 'X-Kanban-Browser-Key': browserKey } })).status, 200)
     assert.equal((await fetch(`${origin}/api/board`, { headers: { Cookie: cookie } })).status, 403)
     assert.equal((await fetch(`${origin}/api/board`, { headers: { Cookie: cookie, 'X-Kanban-CSRF': 'wrong-token' } })).status, 403)
     assert.equal((await fetch(`${origin}/api/board`, { headers })).status, 200)

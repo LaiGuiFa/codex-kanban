@@ -17,12 +17,15 @@ const active = (run: CodexRun) => ['starting', 'running', 'waiting_approval', 'd
 const samePath = (a: string, b: string) => process.platform === 'win32' ? normalize(a).toLowerCase() === normalize(b).toLowerCase() : normalize(a) === normalize(b)
 const messageText = (error: unknown) => error instanceof Error ? error.message.slice(0, 2000) : 'Codex 操作失败。'
 const MAX_OUTPUT = 64_000
+const MODEL_CACHE_TTL = 5 * 60_000
 type StoredRun = CodexRun & { fingerprint: string; priorTurnIds?: string[] }
 
 export class CodexService {
   private runs = new Map<string, StoredRun>()
   private connections = new Map<string, CodexConnection>()
   private approvals = new Map<string, { runId: string; rpcId: number | string; method: string }>()
+  private modelCache = new Map<string, { models: CodexModel[]; expiresAt: number }>()
+  private modelInFlight = new Map<string, Promise<CodexModel[]>>()
   private queue: Promise<unknown> = Promise.resolve()
   private jobs = new Set<Promise<void>>()
   private closing = false
@@ -102,20 +105,56 @@ export class CodexService {
   }
   private event(run: CodexRun, text: string) { run.events = [...run.events, { time: Date.now(), text: text.slice(0, 4000) }].slice(-100) }
 
-  async models(projectId: string, taskId?: string): Promise<CodexModel[]> {
+  private async fetchModels(cwd: string, refresh = false): Promise<CodexModel[]> {
+    const cacheKey = process.platform === 'win32' ? normalize(cwd).toLowerCase() : normalize(cwd)
+    if (!refresh) {
+      const cached = this.modelCache.get(cacheKey)
+      if (cached && cached.expiresAt > Date.now()) return structuredClone(cached.models)
+      const pending = this.modelInFlight.get(cacheKey)
+      if (pending) return pending.then((list) => structuredClone(list))
+    }
+    const request = (async () => {
+      let rpc: CodexConnection | undefined
+      rpc = await this.connect(cwd, (message) => { if (message.id !== undefined) rpc?.reject(message.id) }, () => {})
+      try {
+        const result = await rpc.request('model/list', { limit: 100, includeHidden: false })
+        if (!Array.isArray(result.data)) throw new Error('Codex 模型列表无效。')
+        const list: CodexModel[] = result.data
+          .filter((entry: any) => typeof entry.model === 'string' && entry.model && typeof entry.displayName === 'string')
+          .map((entry: any) => ({ id: entry.model, name: entry.displayName, isDefault: entry.isDefault === true }))
+        this.modelCache.set(cacheKey, { models: list, expiresAt: Date.now() + MODEL_CACHE_TTL })
+        return list
+      } finally { await rpc.close() }
+    })()
+    if (!refresh) this.modelInFlight.set(cacheKey, request)
+    try { return structuredClone(await request) }
+    finally { if (this.modelInFlight.get(cacheKey) === request) this.modelInFlight.delete(cacheKey) }
+  }
+
+  async models(projectId: string, taskId?: string, refresh = false): Promise<CodexModel[]> {
     const board = this.board.snapshot()
     const task = taskId === undefined ? undefined : board.tasks.find((entry) => entry.id === taskId && entry.projectId === projectId)
     if (taskId !== undefined && !task) throw new BoardError(404, 'task', '任务不存在或不属于此项目。')
     const project = task ? taskProject(task, board.projects) : board.projects.find((entry) => entry.id === projectId)
     if (!project) throw new BoardError(404, 'project', '项目不存在。')
     const cwd = await this.projectPath(project.path)
-    let rpc: CodexConnection | undefined
-    rpc = await this.connect(cwd, (message) => { if (message.id !== undefined) rpc?.reject(message.id) }, () => {})
-    try {
-      const result = await rpc.request('model/list', { limit: 100, includeHidden: false })
-      if (!Array.isArray(result.data)) throw new Error('Codex 模型列表无效。')
-      return result.data.filter((entry: any) => typeof entry.model === 'string' && entry.model && typeof entry.displayName === 'string').map((entry: any) => ({ id: entry.model, name: entry.displayName, isDefault: entry.isDefault === true }))
-    } finally { await rpc.close() }
+    return this.fetchModels(cwd, refresh)
+  }
+
+  async availableModels(options: { projectId?: string; taskId?: string; refresh?: boolean } = {}): Promise<CodexModel[]> {
+    const { projectId, taskId, refresh = false } = options
+    let cwd: string
+    if (projectId !== undefined) {
+      const board = this.board.snapshot()
+      const task = taskId === undefined ? undefined : board.tasks.find((entry) => entry.id === taskId && entry.projectId === projectId)
+      if (taskId !== undefined && !task) throw new BoardError(404, 'task', '任务不存在或不属于此项目。')
+      const project = task ? taskProject(task, board.projects) : board.projects.find((entry) => entry.id === projectId)
+      if (!project) throw new BoardError(404, 'project', '项目不存在。')
+      cwd = project.path ? await this.projectPath(project.path) : await realpath(this.directory)
+    } else {
+      cwd = await realpath(this.directory)
+    }
+    return this.fetchModels(cwd, refresh)
   }
   private async projectPath(path: string) {
     if (!isAbsolute(path) || dirname(resolve(path)) === resolve(path)) throw new BoardError(400, 'codex_path', '请选择已有项目的绝对目录，不允许使用磁盘根目录。')

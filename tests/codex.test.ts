@@ -364,7 +364,7 @@ test('Codex HTTP 接口要求人工配对、CSRF，拒绝 agent、任意路径�
   try {
     const path = `/api/tasks/${f.taskId}/codex/runs`
     assert.equal((await fetch(origin + path)).status, 401)
-    const pair = await fetch(origin + '/api/session', { headers: { 'X-Kanban-UI-Key': 'codex-test-key' } })
+    const pair = await fetch(origin + '/api/pairing', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: 'codex-test-key' }) })
     const { csrf } = await pair.json() as { csrf: string }
     const headers = { Cookie: pair.headers.get('set-cookie')!.split(';')[0], 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json' }
     assert.equal((await fetch(origin + path, { headers: { ...headers, Authorization: 'Bearer agent' } })).status, 403)
@@ -409,4 +409,45 @@ createInterface({input:process.stdin}).on('line', line => {
     await assert.rejects(rpc.request('exit-now', {}), /不可用/)
     assert.equal(failed, true)
   } finally { await rpc.close(); await rm(directory, { recursive: true }) }
+})
+
+test('全局 /api/codex/models 支持无目录项目回退、缓存与强制刷新，任务支持保存真实模型 ID', async () => {
+  const f = await fixture()
+  const server = createBoardServer(f.board, undefined, { uiKey: 'codex-models-key', codex: f.service })
+  server.listen(0, '127.0.0.1'); await once(server, 'listening')
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  try {
+    assert.equal((await fetch(`${origin}/api/codex/models`)).status, 401)
+    const pair = await fetch(`${origin}/api/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: 'codex-models-key' }) })
+    assert.equal(pair.status, 200)
+    const { csrf } = await pair.json() as { csrf: string }
+    const headers = { Cookie: pair.headers.get('set-cookie')!.split(';')[0], 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json' }
+    assert.equal((await fetch(`${origin}/api/codex/models?extra=1`, { headers })).status, 400)
+
+    const first = await fetch(`${origin}/api/codex/models`, { headers })
+    assert.equal(first.status, 200)
+    assert.deepEqual(await first.json(), { models: [{ id: 'test-model', name: '测试模型', isDefault: true }] })
+    assert.equal(f.mock.calls.filter((call) => call.method === 'model/list').length, 1)
+
+    await f.board.mutate(undefined, (board) => {
+      board.projects.push({ id: 'empty-project', name: '无目录项目', path: '', color: '#9981c3' })
+    })
+    const cached = await fetch(`${origin}/api/codex/models?projectId=empty-project`, { headers })
+    assert.equal(cached.status, 200)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'model/list').length, 1)
+
+    const refreshed = await fetch(`${origin}/api/codex/models?refresh=1`, { headers })
+    assert.equal(refreshed.status, 200)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'model/list').length, 2)
+
+    const board = f.board.snapshot()
+    board.tasks[0].modelId = 'gpt-6.2-sol'
+    const saved = await fetch(`${origin}/api/board`, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: board.revision, operationId: randomUUID(), board }) })
+    assert.equal(saved.status, 200)
+    assert.equal(f.board.snapshot().tasks[0].modelId, 'gpt-6.2-sol')
+
+    const invalid = f.board.snapshot()
+    invalid.tasks[0].modelId = '   '
+    assert.equal((await fetch(`${origin}/api/board`, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: invalid.revision, operationId: randomUUID(), board: invalid }) })).status, 400)
+  } finally { server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done())); await f.close() }
 })

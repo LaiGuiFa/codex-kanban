@@ -26,7 +26,7 @@ export class BrowserRegistry {
   authenticate(token: string) {
     const hash = /^[a-f0-9]{64}$/.test(token) ? digest(token) : undefined
     const entry = hash ? this.entries.find((item) => item.hash === hash) : undefined
-    if (!entry) throw new BoardError(401, 'browser_auth', '当前浏览器尚未配对或认证已撤销，请重新获取配对地址。')
+    if (!entry) throw new BoardError(401, 'browser_auth', '当前浏览器尚未配对或认证已撤销，请输入一次性配对码重新配对。')
     return entry.id
   }
 

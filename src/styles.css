@@ -2334,8 +2334,15 @@ select option {
 .browser-auth-button { white-space: nowrap; }
 .browser-auth-button:hover { color: var(--green); }
 .browser-list-heading { margin-top: 22px; }
-.local-browser-pairing { margin-bottom: 12px; }
-.pairing-recovery .local-browser-pairing { margin-bottom: 0; }
+.pairing-form { display: grid; gap: 16px; }
+.pairing-form .modal-intro { margin: 0; line-height: 1.7; color: #748667; }
+.pairing-form code { padding: 1px 6px; border-radius: 4px; background: #eef4ec; color: #386b55; font: 12px/1.6 Consolas, monospace; }
+.pairing-status-note { padding: 11px 13px; border-radius: 6px; border: 1px solid #f2d4a5; background: #fff3e2; color: #9e6c27; font-size: 13px; line-height: 1.6; }
+.pairing-key-input { font-family: Consolas, ui-monospace, monospace; letter-spacing: 0.08em; text-transform: uppercase; }
+.pairing-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.field-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
+.field-label-main { display: inline-flex; align-items: center; gap: 6px; }
+.model-refresh-button { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 0; }
 .pairing-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
 .attachment-section { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
 .attachment-section h4 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 13px; }
@@ -2382,7 +2389,9 @@ select option {
 .codex-panel { padding: 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 .codex-panel .detail-empty { margin: 10px 0; }
 .codex-controls { border: 0; margin: 0 0 12px; padding: 0; min-width: 0; }
-.codex-controls .form-grid { align-items: end; }
+.codex-controls .form-grid { align-items: end; margin-bottom: 14px; }
+.codex-controls .field { margin-bottom: 0; }
+.codex-controls .field select, .codex-refresh-models { height: 42px; padding-top: 0; padding-bottom: 0; box-sizing: border-box; }
 .codex-check { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; font-size: 13px; line-height: 1.6; }
 .codex-check input { flex: 0 0 auto; margin-top: 4px; }
 .codex-record { margin-top: 20px; border-top: 1px solid var(--border); padding-top: 16px; font-size: 12px; }

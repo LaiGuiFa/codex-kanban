@@ -111,7 +111,7 @@ test('Git 初始仓库、无 Git 目录、文件数限制与 HTTP 人工范围',
     await assert.rejects(projectGitOverview('relative'), /绝对路径/)
     assert.equal((await fetch(endpoint)).status, 401)
     assert.equal((await fetch(endpoint, { headers: { Authorization: 'Bearer agent' } })).status, 403)
-    const session = await fetch(`${origin}/api/session`, { headers: { 'X-Kanban-UI-Key': 'git-test' } })
+    const session = await fetch(`${origin}/api/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: 'git-test' }) })
     const cookie = session.headers.get('set-cookie')!.split(';')[0]
     const { csrf } = await session.json() as { csrf: string }
     const headers = { Cookie: cookie, 'X-Kanban-CSRF': csrf }
