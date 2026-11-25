@@ -12,7 +12,7 @@ import { createBoardServer } from '../server/http.ts'
 import { createDemoBoard } from '../src/data.ts'
 import type { CodexRun, CodexStart } from '../src/codex-types.ts'
 
-function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean; blockConnect?: boolean; wrongResumeThread?: boolean; emptyWritableRoots?: boolean; extraWritableRoot?: boolean } = {}) {
+function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean; blockConnect?: boolean; wrongResumeThread?: boolean; emptyWritableRoots?: boolean; extraWritableRoot?: boolean; modelData?: Record<string, unknown>[] } = {}) {
   const calls: { method: string; params: any }[] = []
   const paths: string[] = []
   const answers: { id: string | number; value: any }[] = []
@@ -34,7 +34,7 @@ function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean
     return {
       request: async (method, params) => {
         calls.push({ method, params })
-        if (method === 'model/list') return { data: [{ model: 'test-model', displayName: '测试模型', isDefault: true }] }
+        if (method === 'model/list') return { data: options.modelData ?? [{ model: 'test-model', displayName: '测试模型', isDefault: true }] }
         if (method === 'thread/start' || method === 'thread/resume') return { thread: { id: method === 'thread/resume' && options.wrongResumeThread ? 'wrong-thread' : 'thread-test' }, cwd, model: params.model ?? 'test-model', approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
           sandbox: options.mismatch ? { type: 'dangerFullAccess' } : params.sandbox === 'workspace-write' ? { type: 'workspaceWrite', networkAccess: false, writableRoots: options.extraWritableRoot ? [cwd, join(cwd, '..')] : options.emptyWritableRoots ? [] : [cwd], excludeTmpdirEnvVar: true, excludeSlashTmp: true } : params.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : { type: 'readOnly', networkAccess: false } }
         if (method === 'turn/start') {
@@ -54,7 +54,7 @@ function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean
   return { connect, connectStarted, calls, paths, answers, send, releaseConnect: () => releaseConnect(), disconnect: () => disconnect(new Error('模拟连接中断')), approve: (id: number, method = 'item/commandExecution/requestApproval') => notify({ id, method, params: { threadId: 'thread-test', turnId: `turn-${turn}`, command: 'echo test', cwd } }) }
 }
 
-async function fixture(options: Parameters<typeof fake>[0] = {}) {
+async function fixture(options: Parameters<typeof fake>[0] = {}, serviceOptions: { maxConcurrent?: number; cooldownMs?: number } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'kanban-codex-'))
   const board = await BoardStore.open(directory)
   const data = createDemoBoard()
@@ -62,7 +62,7 @@ async function fixture(options: Parameters<typeof fake>[0] = {}) {
   data.tasks = [{ ...data.tasks[0], projectId: 'kanban', status: 'todo' }]
   await board.replace(0, data)
   const mock = fake(options)
-  const service = await CodexService.open(directory, board, mock.connect)
+  const service = await CodexService.open(directory, board, mock.connect, serviceOptions)
   const args = (changes: Partial<CodexStart> = {}): CodexStart => ({ operationId: randomUUID(), expectedVersion: board.snapshot().tasks[0].version!, model: 'test-model', permission: 'read-only', approval: 'never', fullAccessConfirmed: false, ...changes })
   const taskId = data.tasks[0].id
   return { directory, board, mock, service, args, taskId, close: async () => { await service.close(); await board.close(); await rm(directory, { recursive: true }) } }
@@ -128,6 +128,7 @@ test('模拟 App Server：配置、需求快照、幂等和继续会话，结束
     const finished = await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
     assert.equal(finished.output, '测试回复'); assert.equal(finished.effective?.model, 'test-model')
     assert.deepEqual(finished.turnPolicy, { type: 'readOnly', networkAccess: false })
+    assert.equal(Object.hasOwn(f.mock.calls.find((call) => call.method === 'turn/start')!.params, 'effort'), false)
     assert.match(finished.prompt, /人工审查/)
     assert.equal(f.board.snapshot().tasks[0].status, 'in_progress')
     assert.equal(f.board.snapshot().tasks[0].description, createDemoBoard().tasks[0].description)
@@ -138,6 +139,88 @@ test('模拟 App Server：配置、需求快照、幂等和继续会话，结束
     assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 2)
     const persisted = JSON.parse(await readFile(join(f.directory, 'codex-runs/runs.json'), 'utf8'))
     assert.equal(persisted.length, 2)
+  } finally { await f.close() }
+})
+
+const effortModels = [{
+  model: 'test-model', displayName: '测试模型', isDefault: true, defaultReasoningEffort: 'high',
+  supportedReasoningEfforts: ['low', 'high', 'max', 'ultra', 'future-effort'].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} description` })),
+}, { model: 'light-model', displayName: '轻量模型', isDefault: false, supportedReasoningEfforts: [{ reasoningEffort: 'low', description: 'low only' }] }]
+
+test('模型列表保留动态思考强度、默认值，忽略无效选项且缓存不被调用方修改', async () => {
+  const f = await fixture({ modelData: [{ ...effortModels[0], supportedReasoningEfforts: [...effortModels[0].supportedReasoningEfforts, null, { reasoningEffort: '' }, { reasoningEffort: 42 }] }] })
+  try {
+    const models = await f.service.models('kanban')
+    assert.deepEqual(models[0], { id: 'test-model', name: '测试模型', isDefault: true, supportedReasoningEfforts: effortModels[0].supportedReasoningEfforts, defaultReasoningEffort: 'high' })
+    models[0].supportedReasoningEfforts!.pop()
+    assert.equal((await f.service.models('kanban'))[0].supportedReasoningEfforts!.length, 5)
+  } finally { await f.close() }
+})
+
+test('思考强度需与实际所选模型能力匹配，无效请求不启动会话或变更任务', async () => {
+  const f = await fixture({ modelData: effortModels })
+  try {
+    for (const reasoningEffort of [null, 42, '', ' ', 'unsupported', 'x'.repeat(101)]) {
+      await assert.rejects(f.service.start(f.taskId, { ...f.args(), reasoningEffort }), /执行参数无效|不支持该思考强度/)
+    }
+    await assert.rejects(f.service.start(f.taskId, f.args({ model: 'light-model', reasoningEffort: 'high' })), /不支持该思考强度/)
+    await assert.rejects(f.service.start(f.taskId, f.args({ model: 'missing', reasoningEffort: 'low' })), /不支持该思考强度/)
+    assert.equal(f.service.list(f.taskId).length, 0)
+    assert.equal(f.board.snapshot().tasks[0].status, 'todo')
+    assert.equal(f.mock.calls.some((call) => call.method === 'thread/start' || call.method === 'turn/start'), false)
+  } finally { await f.close() }
+})
+
+test('思考强度传入真实轮次参数，参与幂等和续接校验，保存后重启仍保留', async () => {
+  const f = await fixture({ modelData: effortModels })
+  try {
+    const args = f.args({ model: 'default', reasoningEffort: 'high' })
+    const first = await f.service.start(f.taskId, args)
+    assert.equal((await f.service.start(f.taskId, args)).id, first.id)
+    await assert.rejects(f.service.start(f.taskId, { ...args, reasoningEffort: 'low' }), /不同执行请求/)
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    const resume = f.args({ model: 'default', parentRunId: first.id, message: '继续检查' })
+    await assert.rejects(f.service.start(f.taskId, resume), /思考强度/)
+    await assert.rejects(f.service.start(f.taskId, { ...resume, reasoningEffort: 'low' }), /思考强度/)
+    await f.service.start(f.taskId, { ...resume, reasoningEffort: 'high' })
+    const continued = await waitFor(f.service, f.taskId, (run) => run.parentRunId === first.id && run.status === 'completed')
+    assert.equal(continued.requested.reasoningEffort, 'high')
+    assert.deepEqual(f.mock.calls.filter((call) => call.method === 'turn/start').map((call) => call.params.effort), ['high', 'high'])
+    await f.service.close()
+    const reopened = await CodexService.open(f.directory, f.board, f.mock.connect)
+    try { assert.deepEqual(reopened.list(f.taskId).map((run) => run.requested.reasoningEffort), ['high', 'high']) }
+    finally { await reopened.close() }
+  } finally { await f.close() }
+})
+
+test('模型新增档位直接透传，不被固定枚举截断', async () => {
+  for (const reasoningEffort of ['max', 'ultra', 'future-effort']) {
+    const f = await fixture({ modelData: effortModels })
+    try {
+      await f.service.start(f.taskId, f.args({ reasoningEffort }))
+      await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+      assert.equal(f.mock.calls.find((call) => call.method === 'turn/start')!.params.effort, reasoningEffort)
+    } finally { await f.close() }
+  }
+})
+
+test('排队执行保留已选择的思考强度，出队后仍发送相同档位', async () => {
+  const f = await fixture({ modelData: effortModels, hold: true }, { maxConcurrent: 1, cooldownMs: 0 })
+  try {
+    await f.board.mutate(undefined, (board) => { board.tasks.push({ ...board.tasks[0], id: 'effort-queued' }) })
+    await f.service.start(f.taskId, f.args({ reasoningEffort: 'high' }))
+    const first = await waitFor(f.service, f.taskId, (run) => run.status === 'running' && !!run.turnId)
+    const queued = await f.service.start('effort-queued', f.args({ expectedVersion: f.board.snapshot().tasks[1].version!, reasoningEffort: 'low' }))
+    assert.equal(queued.status, 'queued')
+    assert.equal(queued.requested.reasoningEffort, 'low')
+    f.mock.send('turn/completed', { turn: { id: first.turnId, status: 'completed' } })
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'in_review' })
+    const started = await waitFor(f.service, 'effort-queued', (run) => run.status === 'running' && !!run.turnId)
+    assert.equal(started.requested.reasoningEffort, 'low')
+    assert.deepEqual(f.mock.calls.filter((call) => call.method === 'turn/start').map((call) => call.params.effort), ['high', 'low'])
+    f.mock.send('turn/completed', { turn: { id: started.turnId, status: 'completed' } })
+    await waitFor(f.service, 'effort-queued', (run) => run.status === 'completed')
   } finally { await f.close() }
 })
 

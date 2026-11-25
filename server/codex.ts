@@ -8,10 +8,12 @@ import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } 
 import type { CodexModel, CodexQueueSnapshot, CodexRun, CodexStart } from '../src/codex-types.ts'
 import { EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS, taskProject, type BoardData } from '../src/data.ts'
 
+const reasoningEffortSchema = z.string().trim().min(1).max(100)
 export const codexStartSchema = z.object({
   operationId: z.uuid(), expectedVersion: z.number().int().positive(), model: z.string().trim().min(1).max(200),
   permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']), approval: z.enum(['never', 'on-request']),
   fullAccessConfirmed: z.boolean(), parentRunId: z.uuid().optional(), message: z.string().trim().min(1).max(10_000).optional(),
+  reasoningEffort: reasoningEffortSchema.optional(),
 }).strict()
 const active = (run: CodexRun) => ['starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
 const samePath = (a: string, b: string) => process.platform === 'win32' ? normalize(a).toLowerCase() === normalize(b).toLowerCase() : normalize(a) === normalize(b)
@@ -76,7 +78,7 @@ export class CodexService {
     try {
       const raw = JSON.parse(await readFile(join(service.directory, 'runs.json'), 'utf8'))
       const schema = z.object({ id: z.uuid(), taskId: z.string(), projectId: z.string(), taskVersion: z.number().int().positive(), title: z.string(), cwd: z.string(), fingerprint: z.string(),
-        createdAt: z.number(), updatedAt: z.number(), requested: z.object({ model: z.string(), permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']), approval: z.enum(['never', 'on-request']) }),
+        createdAt: z.number(), updatedAt: z.number(), requested: z.object({ model: z.string(), permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']), approval: z.enum(['never', 'on-request']), reasoningEffort: reasoningEffortSchema.optional() }),
         prompt: z.string(), output: z.string(), truncated: z.boolean(), events: z.array(z.object({ time: z.number(), text: z.string() })), pendingApprovals: z.array(z.object({ id: z.uuid(), method: z.string(), details: z.string() })),
         status: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'completed', 'failed', 'interrupted', 'disconnected']), priorTurnIds: z.array(z.string()).optional(), threadId: z.string().optional(), turnId: z.string().optional(),
       }).passthrough()
@@ -356,7 +358,12 @@ export class CodexService {
         if (!Array.isArray(result.data)) throw new Error('Codex 模型列表无效。')
         const list: CodexModel[] = result.data
           .filter((entry: any) => typeof entry.model === 'string' && entry.model && typeof entry.displayName === 'string')
-          .map((entry: any) => ({ id: entry.model, name: entry.displayName, isDefault: entry.isDefault === true }))
+          .map((entry: any) => ({ id: entry.model, name: entry.displayName, isDefault: entry.isDefault === true,
+            ...(Array.isArray(entry.supportedReasoningEfforts) ? { supportedReasoningEfforts: entry.supportedReasoningEfforts
+              .filter((option: any) => reasoningEffortSchema.safeParse(option?.reasoningEffort).success)
+              .map((option: any) => ({ reasoningEffort: option.reasoningEffort, description: typeof option.description === 'string' ? option.description : '' })) } : {}),
+            ...(reasoningEffortSchema.safeParse(entry.defaultReasoningEffort).success ? { defaultReasoningEffort: entry.defaultReasoningEffort } : {}),
+          }))
         this.modelCache.set(cacheKey, { models: list, expiresAt: Date.now() + MODEL_CACHE_TTL })
         return list
       } finally { await rpc.close() }
@@ -424,7 +431,12 @@ export class CodexService {
         throw new BoardError(409, 'codex_busy', '同一任务或同一项目已有执行、排队或结果未知的会话，请先停止或同步历史。')
       }
       const parent = args.parentRunId ? this.get(args.parentRunId) : undefined
-      if (parent && (parent.taskId !== taskId || !parent.threadId || active(parent) || parent.status === 'queued' || !samePath(parent.cwd, cwd) || JSON.stringify(parent.requested) !== JSON.stringify({ model: args.model, permission: args.permission, approval: args.approval }))) throw new BoardError(409, 'codex_resume', '继续会话必须使用同一任务、目录、模型和权限，且上一轮已结束。')
+      const requested = { model: args.model, permission: args.permission, approval: args.approval, ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}) }
+      if (parent && (parent.taskId !== taskId || !parent.threadId || active(parent) || parent.status === 'queued' || !samePath(parent.cwd, cwd) || JSON.stringify(parent.requested) !== JSON.stringify(requested))) throw new BoardError(409, 'codex_resume', '继续会话必须使用同一任务、目录、模型、思考强度和权限，且上一轮已结束。')
+      if (args.reasoningEffort) {
+        const model = (await this.fetchModels(cwd)).find((entry) => args.model === 'default' ? entry.isDefault : entry.id === args.model)
+        if (!model?.supportedReasoningEfforts?.some((option) => option.reasoningEffort === args.reasoningEffort)) throw new BoardError(400, 'codex_effort', '所选模型不支持该思考强度，请刷新模型后重新选择。')
+      }
       if (!!parent !== !!args.message) throw new BoardError(400, 'codex_message', '继续会话需要补充消息；首次执行使用任务需求快照。')
       const prompt = parent ? args.message! : [
         `请处理 Kanban 任务 ${task.id}：${task.title}`, `项目目录：${cwd}`, '\n任务需求：', task.description || '未填写。',
@@ -438,7 +450,7 @@ export class CodexService {
       const hasEarlierQueued = !isAlreadyInProgress && this.queuedRunsSorted().length > 0
       const shouldQueue = !slot.canStart || hasEarlierQueued
       const record: StoredRun = { id: args.operationId, fingerprint, taskId, projectId: project.id, taskVersion: task.version!, title: task.title, cwd,
-        createdAt: now, updatedAt: now, status: shouldQueue ? 'queued' : 'starting', requested: { model: args.model, permission: args.permission, approval: args.approval },
+        createdAt: now, updatedAt: now, status: shouldQueue ? 'queued' : 'starting', requested,
         parentRunId: parent?.id, threadId: parent?.threadId, prompt, output: '', truncated: false,
         events: shouldQueue ? [{ time: now, text: `已加入执行排队：${slot.reason ?? '等待前序排队任务启动'}。` }] : [],
         pendingApprovals: [],
@@ -499,7 +511,7 @@ export class CodexService {
         current.turnPolicy = policy; current.status = 'running'; this.event(current, '模型、目录和线程权限已核对，准备发送本轮消息。')
       })
       submitted = true
-      const started = await rpc.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, input: [{ type: 'text', text: run.prompt }] })
+      const started = await rpc.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: run.prompt }] })
       await this.change(id, (current) => { if (typeof started.turn?.id === 'string' && (!current.turnId || current.turnId === started.turn.id)) current.turnId = started.turn.id })
     } catch (error) {
       try { await this.change(id, (current) => { if (!['completed', 'interrupted'].includes(current.status)) { current.status = submitted ? 'disconnected' : 'failed'; current.error = messageText(error); current.pendingApprovals = [] } }) }

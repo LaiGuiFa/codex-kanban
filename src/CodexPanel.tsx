@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { ChevronDown, Play, RefreshCw, Square } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
-import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, type CodexApproval, type CodexModel, type CodexPermission, type CodexRun, type CodexStart } from './codex-types'
+import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexRun, type CodexStart } from './codex-types'
 
 const live = (run: CodexRun) => ['queued', 'starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
 const initialTaskModel = (modelId: string) => modelId && !isLegacyPlaceholderModel(modelId) ? modelId : 'default'
@@ -21,6 +21,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
   const [selected, setSelected] = useState('')
   const [models, setModels] = useState<CodexModel[]>(initialModels)
   const [model, setModel] = useState(() => initialTaskModel(task.modelId))
+  const [reasoningEffort, setReasoningEffort] = useState('')
   const [permission, setPermission] = useState<CodexPermission>('read-only')
   const [approval, setApproval] = useState<CodexApproval>('never')
   const [fullAccess, setFullAccess] = useState(false)
@@ -38,6 +39,10 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
   const current = runs.find((run) => run.id === selected) ?? runs[0]
   const hasLive = runs.some(live)
   const canStart = loaded && !hasLive && ['todo', 'in_progress'].includes(task.status) && !!project?.path
+  const selectedModel = models.find((entry) => model === 'default' ? entry.isDefault : entry.id === model)
+  const supportedEfforts = selectedModel?.supportedReasoningEfforts ?? []
+  const selectedEffort = supportedEfforts.some((option) => option.reasoningEffort === reasoningEffort) ? reasoningEffort : ''
+  const effectiveEffort = continuing && current ? current.requested.reasoningEffort : selectedEffort
 
   const reload = async () => {
     const request = ++generation.current
@@ -50,7 +55,11 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
   }, [initialModels, models.length])
   useEffect(() => {
     setModel(initialTaskModel(task.modelId))
+    setReasoningEffort('')
   }, [task.id, task.modelId])
+  useEffect(() => {
+    if (reasoningEffort && !selectedEffort) setReasoningEffort('')
+  }, [reasoningEffort, selectedEffort])
   useEffect(() => {
     if (!project?.path || models.length > 0) return
     let active = true
@@ -87,6 +96,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
     const body: CodexStart = attempt ?? {
       operationId: crypto.randomUUID(), expectedVersion: task.version ?? 1,
       model: continuing && current ? current.requested.model : model,
+      ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
       permission: continuing && current ? current.requested.permission : permission,
       approval: continuing && current ? current.requested.approval : approval,
       fullAccessConfirmed: fullAccess,
@@ -115,12 +125,12 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
     {error && <p className="form-error" role="alert">{error}</p>}
     <form id={formId} onSubmit={(event) => { event.preventDefault(); void start() }}>
       <fieldset disabled={busy || !!attempt || !canStart} className="codex-controls">
-        {current?.threadId && !live(current) && <label className="codex-check"><input type="checkbox" checked={continuing} onChange={(event) => { setContinuing(event.target.checked); setFullAccess(false) }} />继续所选会话（沿用模型和权限）</label>}
+        {current?.threadId && !live(current) && <label className="codex-check"><input type="checkbox" checked={continuing} onChange={(event) => { setContinuing(event.target.checked); setFullAccess(false) }} />继续所选会话（沿用模型、思考强度和权限）</label>}
         {!continuing && <div className="form-grid">
           <label className="field">
             <span>实际模型</span>
             <div className="select-wrap">
-              <select value={model} onChange={(event) => setModel(event.target.value)}>
+              <select value={model} onChange={(event) => { setModel(event.target.value); setReasoningEffort('') }}>
                 <option value="default">跟随 Codex 默认模型{models.find((entry) => entry.isDefault) ? `（${models.find((entry) => entry.isDefault)!.name}）` : ''}</option>
                 {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}
                 {model !== 'default' && !models.some((entry) => entry.id === model) && <option value={model}>{model}</option>}
@@ -132,6 +142,17 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
             const value = await serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}&refresh=1`) as { models: CodexModel[] }
             if (mounted.current) { setModels(value.models); onModelsLoaded?.(value.models) }
           })}>刷新模型</button>
+          <label className="field codex-reasoning">
+            <span>思考强度</span>
+            <div className="select-wrap">
+              <select value={selectedEffort} disabled={supportedEfforts.length === 0} onChange={(event) => setReasoningEffort(event.target.value)}>
+                <option value="">跟随 Codex 配置</option>
+                {supportedEfforts.map((option) => <option key={option.reasoningEffort} value={option.reasoningEffort} title={option.description}>{reasoningEffortLabel(option.reasoningEffort)}</option>)}
+              </select>
+              <ChevronDown size={14} />
+            </div>
+            {supportedEfforts.length === 0 && <small>尚未获取此模型支持的思考强度，请刷新模型。</small>}
+          </label>
           <label className="field">
             <span>执行权限</span>
             <div className="select-wrap">
@@ -152,6 +173,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
             </div>
           </label>
         </div>}
+        {continuing && current && <p className="detail-empty">沿用思考强度：{reasoningEffortLabel(current.requested.reasoningEffort)}</p>}
         <p className="detail-empty">只读与工作区写入均请求禁用网络；工作区写入只授权当前项目。按需审批可能请求扩大访问，请逐项核对。全权限可访问项目外文件和网络。</p>
         {effectivePermission === 'danger-full-access' && <label className="codex-check codex-warning"><input required type="checkbox" checked={fullAccess} onChange={(event) => setFullAccess(event.target.checked)} />我明确允许本次全权限执行，理解其可修改项目外文件并访问网络。</label>}
         {continuing && <label className="field"><span>补充消息</span><textarea required maxLength={10_000} rows={3} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="说明本轮需要继续处理的内容" /></label>}
@@ -173,7 +195,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
             {current.earliestStartAt && <p>预计冷却倒计时：<strong>{formatCountdown(current.earliestStartAt, nowTick)}</strong></p>}
           </div>
         )}
-        <p>请求：{current.requested.model} · {CODEX_PERMISSIONS[current.requested.permission]} · {current.requested.approval}</p>
+        <p>请求：{current.requested.model} · 思考强度：{reasoningEffortLabel(current.requested.reasoningEffort)} · {CODEX_PERMISSIONS[current.requested.permission]} · {current.requested.approval}</p>
         <p>服务已确认：{current.effective ? `${current.effective.model} · ${current.effective.sandbox.type} · ${current.effective.approval} · 审批交由 ${current.effective.reviewer}` : '尚未确认，不代表已生效'}</p>
         <code className="codex-path">{current.cwd}</code>
         {current.threadId && <div className="codex-thread"><code>{current.threadId}</code><button className="text-button" onClick={() => void perform(() => navigator.clipboard.writeText(current.threadId!))}>复制会话 ID</button></div>}
