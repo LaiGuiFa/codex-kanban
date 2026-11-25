@@ -9,10 +9,11 @@ import { taskProject, validateBoard } from '../src/data.ts'
 import { projectGitOverview, projectGitPatch } from './git.ts'
 import type { GitMode } from '../src/git-types.ts'
 import type { CodexService } from './codex.ts'
+import type { SupervisorService } from './supervisor.ts'
 import { BrowserRegistry } from './browsers.ts'
 import { OneTimeKeyStore } from './one-time-key.ts'
 
-interface ServiceOptions { oneTimeKey?: OneTimeKeyStore; uiKey?: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; browsers?: BrowserRegistry; onRestart?: () => void }
+interface ServiceOptions { oneTimeKey?: OneTimeKeyStore; uiKey?: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; supervisor?: SupervisorService; browsers?: BrowserRegistry; onRestart?: () => void }
 
 export function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
@@ -124,7 +125,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         json(response, 200, { csrf }); return
       }
       if (!session || session.expires < Date.now() || !browsers.has(session.browserId)) throw new BoardError(401, 'session', '网页会话已失效，正在尝试恢复浏览器认证；若已撤销，请重新配对。')
-      if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers') {
+      if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers' || url.pathname === '/api/supervisor') {
         const csrf = request.headers['x-kanban-csrf']
         if (typeof csrf !== 'string' || Buffer.byteLength(csrf) !== Buffer.byteLength(session.csrf) || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
@@ -193,6 +194,43 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
             else await options.codex.refresh(codexAction[1])
           }
           json(response, 200, { ok: true }); return
+        }
+        throw new BoardError(405, 'method', '请求方法不支持。')
+      }
+      const supervisorProposal = /^\/api\/supervisor\/proposals\/([a-f0-9-]{36})\/(apply|dismiss)$/.exec(url.pathname)
+      const taskReviews = /^\/api\/tasks\/([^/]+)\/reviews$/.exec(url.pathname)
+      if (url.pathname === '/api/supervisor' || url.pathname.startsWith('/api/supervisor/') || taskReviews) {
+        if (!options.supervisor) throw new BoardError(503, 'supervisor_disabled', '主管 Agent 服务未启用。')
+        if (url.pathname === '/api/supervisor' && request.method === 'GET') {
+          json(response, 200, options.supervisor.snapshot()); return
+        }
+        if (url.pathname === '/api/supervisor/config' && request.method === 'PATCH') {
+          json(response, 200, await options.supervisor.updateConfig(await readJson(request, 10_000))); return
+        }
+        if (url.pathname === '/api/supervisor/chat' && request.method === 'POST') {
+          json(response, 202, await options.supervisor.chat(await readJson(request, 30_000))); return
+        }
+        if (url.pathname === '/api/supervisor/read' && request.method === 'POST') {
+          if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'supervisor_input', '不接受额外参数。')
+          json(response, 200, await options.supervisor.markRead()); return
+        }
+        if (url.pathname === '/api/supervisor/reset' && request.method === 'POST') {
+          json(response, 200, await options.supervisor.reset(await readJson(request, 2000))); return
+        }
+        if (supervisorProposal && request.method === 'POST') {
+          if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'supervisor_input', '不接受额外参数。')
+          if (supervisorProposal[2] === 'apply') json(response, 200, await options.supervisor.applyProposal(supervisorProposal[1]))
+          else json(response, 200, await options.supervisor.dismissProposal(supervisorProposal[1]))
+          return
+        }
+        if (taskReviews) {
+          const taskId = decodeURIComponent(taskReviews[1])
+          if (!store.snapshot().tasks.some((task) => task.id === taskId)) throw new BoardError(404, 'task', '任务不存在。')
+          if (request.method === 'GET') { json(response, 200, { reviews: options.supervisor.listReviews(taskId) }); return }
+          if (request.method === 'POST') {
+            if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'review_input', '不接受额外参数。')
+            json(response, 202, { review: await options.supervisor.startCodeReview(taskId) }); return
+          }
         }
         throw new BoardError(405, 'method', '请求方法不支持。')
       }

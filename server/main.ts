@@ -6,6 +6,7 @@ import { createBoardServer } from './http.ts'
 import { AgentRegistry } from './agents.ts'
 import { AttachmentStore } from './attachments.ts'
 import { CodexService } from './codex.ts'
+import { SupervisorService } from './supervisor.ts'
 import { BrowserRegistry } from './browsers.ts'
 import { OneTimeKeyStore } from './one-time-key.ts'
 import { fork } from 'node:child_process'
@@ -43,16 +44,18 @@ async function start() {
   const agents = await AgentRegistry.open(directory)
   const attachments = await AttachmentStore.open(directory)
   const codex = await CodexService.open(directory, store)
+  const supervisor = await SupervisorService.open(directory, store, { codex })
   const browsers = await BrowserRegistry.open(directory)
   const oneTimeKey = await OneTimeKeyStore.create(keyFile)
   const web = await createWebUi(root, directory, port, [keyFile])
-  const server = createBoardServer(store, web.middleware, { oneTimeKey, agents, attachments, codex, browsers, onRestart: () => { void stop(restartExitCode) } })
+  const server = createBoardServer(store, web.middleware, { oneTimeKey, agents, attachments, codex, supervisor, browsers, onRestart: () => { void stop(restartExitCode) } })
   let stopping: Promise<void> | undefined
   function stop(code = 0) {
     return stopping ??= (async () => {
       server.closeAllConnections()
       await new Promise<void>((done) => server.close(() => done()))
       await web.close()
+      await supervisor.close()
       await codex.close()
       await store.close()
       process.exitCode = code

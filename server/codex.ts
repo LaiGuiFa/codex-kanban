@@ -32,7 +32,19 @@ export class CodexService {
   private directory: string
   private board: BoardStore
   private connect: CodexConnector
+  private onRunFinished?: (run: CodexRun) => void
   private constructor(directory: string, board: BoardStore, connect: CodexConnector) { this.directory = directory; this.board = board; this.connect = connect }
+
+  setOnRunFinished(handler?: (run: CodexRun) => void) {
+    this.onRunFinished = handler
+  }
+
+  private notifyRunFinished(run: StoredRun) {
+    if (!this.onRunFinished) return
+    const { fingerprint: _, priorTurnIds: __, ...publicRun } = structuredClone(run)
+    try { this.onRunFinished(publicRun) }
+    catch (error) { console.error('Codex 完成回调执行失败：', messageText(error)) }
+  }
 
   static async open(directory: string, board: BoardStore, connect: CodexConnector = CodexRpc.connect) {
     const service = new CodexService(join(directory, 'codex-runs'), board, connect)
@@ -80,7 +92,13 @@ export class CodexService {
   }
   list(taskId: string): CodexRun[] {
     return [...this.runs.values()].filter((run) => run.taskId === taskId).sort((a, b) => b.createdAt - a.createdAt).map((run) => {
-      const { fingerprint: _, ...publicRun } = structuredClone(run)
+      const { fingerprint: _, priorTurnIds: __, ...publicRun } = structuredClone(run)
+      return publicRun
+    })
+  }
+  listAll(): CodexRun[] {
+    return [...this.runs.values()].sort((a, b) => b.createdAt - a.createdAt).map((run) => {
+      const { fingerprint: _, priorTurnIds: __, ...publicRun } = structuredClone(run)
       return publicRun
     })
   }
@@ -288,7 +306,7 @@ export class CodexService {
       if (reject) rpc?.reject(message.id)
       return
     }
-    let completed = false
+    let finishedRun: StoredRun | undefined
     await this.serial(async () => {
       const current = this.get(id)
       if (params.threadId !== current.threadId || !['running', 'waiting_approval'].includes(current.status)) return
@@ -307,14 +325,18 @@ export class CodexService {
       if (message.method === 'turn/completed') {
         current.status = params.turn?.status === 'completed' ? 'completed' : params.turn?.status === 'interrupted' ? 'interrupted' : 'failed'
         current.error = params.turn?.error?.message; current.pendingApprovals = []
-        this.event(current, '本轮已结束；卡片保留进行中，须人工提交审查与验收。')
+        this.event(current, '本轮已结束；执行结果已记录。')
         for (const [key, approval] of this.approvals) if (approval.runId === id) this.approvals.delete(key)
-        completed = true
+        finishedRun = structuredClone(current)
       }
       current.updatedAt = Date.now()
       await this.save(current)
     })
-    if (completed) { this.connections.delete(id); if (rpc) await rpc.close() }
+    if (finishedRun) {
+      this.connections.delete(id)
+      if (rpc) await rpc.close()
+      this.notifyRunFinished(finishedRun)
+    }
   }
 
   async decide(id: string, approvalId: string, approved: boolean) {
@@ -354,13 +376,15 @@ export class CodexService {
       if (result.thread?.id !== run.threadId || !Array.isArray(result.thread.turns)) throw new Error('会话历史无效。')
       const turn = run.turnId ? result.thread.turns.find((turn: any) => turn.id === run.turnId) : result.thread.turns.find((turn: any) => !run.priorTurnIds?.includes(turn.id) && turn.items?.some((item: any) => item.type === 'userMessage' && item.content?.some((part: any) => part.type === 'text' && part.text === run.prompt)))
       if (!turn || !Array.isArray(turn.items)) throw new Error('尚未找到本轮历史；为避免重复执行，不会自动重发。')
-      await this.change(id, (current) => {
+      const wasDisconnected = run.status === 'disconnected'
+      const updated = await this.change(id, (current) => {
         const output = turn.items.filter((item: any) => item.type === 'agentMessage' && typeof item.text === 'string').map((item: any) => item.text).join('\n\n')
         current.output = output.slice(0, MAX_OUTPUT); current.truncated = output.length > MAX_OUTPUT; current.turnId = turn.id
         current.status = turn.status === 'completed' ? 'completed' : turn.status === 'interrupted' ? 'interrupted' : turn.status === 'failed' ? 'failed' : 'disconnected'
         current.error = current.status === 'disconnected' ? '历史显示执行尚未结束，请在桌面端检查；不会重复发送。' : turn.error?.message
         this.event(current, '已从真实会话同步历史，没有发送新消息。')
       })
+      if (wasDisconnected && ['completed', 'interrupted', 'failed'].includes(updated.status)) this.notifyRunFinished(updated)
     } finally { await rpc.close() }
   }
   async close() {
