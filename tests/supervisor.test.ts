@@ -524,3 +524,418 @@ test('HTTP 接口：主管配置、对话、已读、重置、提案处理与审
     await env.close()
   }
 })
+
+test('[P1-1] App Server 初始化阶段断连不会产生未捕获 Promise 拒绝或退出进程', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-sup-initfail-'))
+  const board = await BoardStore.open(directory)
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+
+  const failingConnect: CodexConnector = async (_cwd, _onMessage, onFailure) => {
+    onFailure(new Error('模拟 App Server 初始化期间提前退出'))
+    throw new Error('初始化连接失败')
+  }
+  const supervisor = await SupervisorService.open(directory, board, { connect: failingConnect, turnTimeoutMs: 5000 })
+  try {
+    await supervisor.chat({ message: '测试初始化断连' })
+    await supervisor.waitIdle()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(unhandled.length, 0)
+    const last = supervisor.snapshot().messages.at(-1)!
+    assert.equal(last.role, 'system')
+    assert.match(last.text, /初始化连接失败|提前退出/)
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled)
+    await supervisor.close()
+    await board.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('[P1-2] 审查或执行期间修改任务需求后，过期结果保留展示但不得自动推进状态', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-sup-stale-'))
+  const board = await BoardStore.open(directory)
+  const data = createDemoBoard()
+  data.projects = [{ ...data.projects[0], path: directory }]
+  data.tasks = [
+    { ...data.tasks[0], id: 'KB-001', projectId: 'kanban', status: 'in_review', title: '旧需求标题', description: '旧需求描述' },
+    { ...data.tasks[1], id: 'KB-002', projectId: 'kanban', status: 'todo', title: '执行期被修改的任务', description: '初始描述' },
+  ]
+  data.nextNumber = 3
+  await board.replace(0, data)
+
+  let releaseReview!: () => void
+  const reviewStarted = new Promise<void>((resolve) => {
+    // 稍后由 mock 触发
+    void resolve
+  })
+  let markReviewTurnStarted!: () => void
+  const reviewTurnStarted = new Promise<void>((resolve) => { markReviewTurnStarted = resolve })
+  let releaseWorker!: () => void
+  let markWorkerTurnStarted!: () => void
+  const workerTurnStarted = new Promise<void>((resolve) => { markWorkerTurnStarted = resolve })
+
+  const heldSupervisorConnect: CodexConnector = async (cwd, onMessage) => {
+    let tid = ''
+    return {
+      request: async (method, params) => {
+        if (method === 'thread/start' || method === 'thread/resume') {
+          tid = method === 'thread/resume' ? String(params.threadId) : `t-${randomUUID()}`
+          return { thread: { id: tid }, cwd, model: 'gpt-test-model', approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false } }
+        }
+        if (method === 'turn/start') {
+          const turnId = `turn-${randomUUID()}`
+          const prompt = String(params.input?.[0]?.text ?? '')
+          if (prompt.includes('你是专职的「代码审查 Agent」')) {
+            markReviewTurnStarted()
+            releaseReview = () => {
+              onMessage({ method: 'item/completed', params: { threadId: tid, turnId, item: { type: 'agentMessage', text: JSON.stringify({ verdict: 'pass', summary: '基于旧版本审查通过', findings: [] }) } } })
+              onMessage({ method: 'turn/completed', params: { threadId: tid, turn: { id: turnId, status: 'completed' } } })
+            }
+          } else {
+            setTimeout(() => {
+              onMessage({ method: 'item/completed', params: { threadId: tid, turnId, item: { type: 'agentMessage', text: JSON.stringify({ reply: '不应自动移卡', actions: [{ kind: 'move_task', taskId: 'KB-001', to: 'in_acceptance', reason: '旧审查通过' }, { kind: 'move_task', taskId: 'KB-002', to: 'in_review', reason: '旧执行完成' }], proposals: [] }) } } })
+              onMessage({ method: 'turn/completed', params: { threadId: tid, turn: { id: turnId, status: 'completed' } } })
+            }, 10)
+          }
+          return { turn: { id: turnId } }
+        }
+        return {}
+      },
+      respond: () => {}, reject: () => {}, close: async () => {},
+    }
+  }
+
+  const heldWorkerConnect: CodexConnector = async (cwd, onMessage) => {
+    let tid = ''
+    return {
+      request: async (method, params) => {
+        if (method === 'thread/start') {
+          tid = `wt-${randomUUID()}`
+          return { thread: { id: tid }, cwd, model: 'gpt-test-model', approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [], excludeTmpdirEnvVar: true, excludeSlashTmp: true } }
+        }
+        if (method === 'turn/start') {
+          const turnId = `wturn-${randomUUID()}`
+          markWorkerTurnStarted()
+          releaseWorker = () => {
+            onMessage({ method: 'item/completed', params: { threadId: tid, turnId, item: { type: 'agentMessage', text: '旧执行输出' } } })
+            onMessage({ method: 'turn/completed', params: { threadId: tid, turn: { id: turnId, status: 'completed' } } })
+          }
+          return { turn: { id: turnId } }
+        }
+        return {}
+      },
+      respond: () => {}, reject: () => {}, close: async () => {},
+    }
+  }
+
+  const codex = await CodexService.open(directory, board, heldWorkerConnect)
+  const supervisor = await SupervisorService.open(directory, board, { codex, connect: heldSupervisorConnect, turnTimeoutMs: 5000 })
+  try {
+    void reviewStarted
+    // 场景 A：审查期间修改任务描述，旧审查返回 pass 后不得推入待验收
+    await supervisor.startCodeReview('KB-001')
+    await reviewTurnStarted
+    await board.mutate(undefined, (draft) => {
+      draft.tasks.find((t) => t.id === 'KB-001')!.description = '审查期间被修改后的新需求'
+    })
+    releaseReview()
+    await supervisor.waitIdle()
+
+    assert.equal(board.snapshot().tasks.find((t) => t.id === 'KB-001')!.status, 'in_review')
+    assert.equal(supervisor.listReviews('KB-001')[0].report?.verdict, 'pass')
+    assert.ok(supervisor.snapshot().messages.some((m) => m.taskId === 'KB-001' && m.needsAttention && m.text.includes('未自动移动卡片')))
+
+    // 场景 B：执行期间修改任务描述，旧执行结束后不得自动推进
+    const kb2 = board.snapshot().tasks.find((t) => t.id === 'KB-002')!
+    await codex.start('KB-002', {
+      operationId: randomUUID(), expectedVersion: kb2.version!, model: 'gpt-test-model',
+      permission: 'workspace-write', approval: 'never', fullAccessConfirmed: false,
+    })
+    await workerTurnStarted
+    await board.mutate(undefined, (draft) => {
+      draft.tasks.find((t) => t.id === 'KB-002')!.description = '执行期间追加的新需求'
+    })
+    releaseWorker()
+    for (let i = 0; i < 100; i++) {
+      if (codex.list('KB-002')[0]?.status === 'completed') break
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    await supervisor.waitIdle()
+
+    assert.equal(board.snapshot().tasks.find((t) => t.id === 'KB-002')!.status, 'in_progress')
+    assert.ok(supervisor.snapshot().messages.some((m) => m.taskId === 'KB-002' && m.needsAttention && m.text.includes('未自动移动卡片')))
+  } finally {
+    await supervisor.close()
+    await codex.close()
+    await board.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('[P1-3] 自动事件动作严格限定在本轮任务内，跨任务移卡与评论被拦截；人工对话可跨任务调度', async () => {
+  const env = await setupEnv(({ prompt }) => {
+    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+      return JSON.stringify({ verdict: 'pass', summary: 'KB-001 审查通过', findings: [] })
+    }
+    if (prompt.includes('专职代码审查 Agent 已完成审查')) {
+      return JSON.stringify({
+        reply: '故意返回跨任务动作测试拦截',
+        actions: [
+          { kind: 'move_task', taskId: 'KB-002', to: 'in_acceptance', reason: '非法跨任务移卡' },
+          { kind: 'comment', taskId: 'KB-002', text: '非法跨任务评论' },
+          { kind: 'move_task', taskId: 'KB-001', to: 'in_acceptance', reason: '本轮任务审查通过' },
+        ],
+        proposals: [],
+      })
+    }
+    return JSON.stringify({
+      reply: '已按你的对话指令把 KB-002 移到待验收',
+      actions: [{ kind: 'move_task', taskId: 'KB-002', to: 'in_acceptance', reason: '人工对话确认移卡' }],
+      proposals: [],
+    })
+  })
+  try {
+    await env.board.mutate(undefined, (draft) => {
+      draft.tasks.find((t) => t.id === 'KB-001')!.status = 'in_review'
+      draft.tasks.find((t) => t.id === 'KB-002')!.status = 'in_review'
+    })
+
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+
+    assert.equal(env.board.snapshot().tasks.find((t) => t.id === 'KB-001')!.status, 'in_acceptance')
+    const kb2AfterAuto = env.board.snapshot().tasks.find((t) => t.id === 'KB-002')!
+    assert.equal(kb2AfterAuto.status, 'in_review')
+    assert.equal(kb2AfterAuto.activity.some((e) => e.text.includes('非法跨任务评论')), false)
+
+    // 人工全局对话保留跨任务能力
+    await env.supervisor.chat({ message: '把 KB-002 移到待验收' })
+    await env.supervisor.waitIdle()
+    assert.equal(env.board.snapshot().tasks.find((t) => t.id === 'KB-002')!.status, 'in_acceptance')
+  } finally {
+    await env.close()
+  }
+})
+
+test('[P2-4 & P2-5] 并发采纳同一提案不会重复建卡，并发启动同一任务代码审查严格防重', async () => {
+  const env = await setupEnv(({ prompt }) => {
+    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+      return JSON.stringify({ verdict: 'pass', summary: '通过', findings: [] })
+    }
+    return JSON.stringify({
+      reply: '给出建卡提案',
+      actions: [],
+      proposals: [{
+        kind: 'create_task',
+        projectId: 'kanban',
+        summary: '并发去重测试',
+        title: '唯一创建的任务',
+        description: '只能创建一张',
+      }],
+    })
+  })
+  try {
+    await env.supervisor.chat({ message: '请生成一个建卡提案' })
+    await env.supervisor.waitIdle()
+    const proposal = env.supervisor.snapshot().messages.flatMap((m) => m.proposals ?? [])[0]!
+
+    // 并发两次采纳同一提案
+    const [a, b] = await Promise.allSettled([
+      env.supervisor.applyProposal(proposal.id),
+      env.supervisor.applyProposal(proposal.id),
+    ])
+    assert.equal([a, b].filter((r) => r.status === 'fulfilled').length, 1)
+    assert.equal([a, b].filter((r) => r.status === 'rejected').length, 1)
+    assert.equal(env.board.snapshot().tasks.filter((t) => t.title === '唯一创建的任务').length, 1)
+
+    // 并发两次启动同一任务代码审查
+    const [r1, r2] = await Promise.allSettled([
+      env.supervisor.startCodeReview('KB-001'),
+      env.supervisor.startCodeReview('KB-001'),
+    ])
+    assert.equal([r1, r2].filter((r) => r.status === 'fulfilled').length, 1)
+    assert.equal([r1, r2].filter((r) => r.status === 'rejected').length, 1)
+    await env.supervisor.waitIdle()
+    assert.equal(env.supervisor.listReviews('KB-001').length, 1)
+  } finally {
+    await env.close()
+  }
+})
+
+test('[P2-6] 开启 autoReviewOnInReview 后，主管对话送审与人工 PUT /api/board 送审均自动拉起审查', async () => {
+  const env = await setupEnv(({ prompt }) => {
+    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+      return JSON.stringify({ verdict: 'pass', summary: '自动审查通过', findings: [] })
+    }
+    if (prompt.includes('专职代码审查 Agent 已完成审查')) {
+      const targetId = prompt.includes('任务：KB-002') ? 'KB-002' : 'KB-001'
+      return JSON.stringify({
+        reply: `${targetId} 审查通过，推入待验收。`,
+        actions: [{ kind: 'move_task', taskId: targetId, to: 'in_acceptance', reason: '审查通过' }],
+        proposals: [],
+      })
+    }
+    return JSON.stringify({
+      reply: '已按对话将 KB-001 送入待审查',
+      actions: [{ kind: 'move_task', taskId: 'KB-001', to: 'in_review', reason: '对话送审' }],
+      proposals: [],
+    })
+  })
+  const uiKey = 'AUTO-REVW-TEST'
+  const server = createBoardServer(env.board, undefined, { uiKey, codex: env.codex, supervisor: env.supervisor })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as { port: number }
+  const origin = `http://127.0.0.1:${port}`
+
+  try {
+    await env.supervisor.updateConfig({ autoReviewOnInReview: true })
+    await env.board.mutate(undefined, (draft) => {
+      draft.tasks.find((t) => t.id === 'KB-001')!.status = 'in_progress'
+      draft.tasks.find((t) => t.id === 'KB-002')!.status = 'in_progress'
+    })
+
+    // 入口 1：主管对话把 KB-001 移入 in_review
+    await env.supervisor.chat({ message: '请把 KB-001 送审' })
+    for (let i = 0; i < 100; i++) {
+      await env.supervisor.waitIdle()
+      if (env.board.snapshot().tasks.find((t) => t.id === 'KB-001')?.status === 'in_acceptance') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.equal(env.supervisor.listReviews('KB-001').length, 1)
+    assert.equal(env.board.snapshot().tasks.find((t) => t.id === 'KB-001')!.status, 'in_acceptance')
+
+    // 入口 2：人工通过 PUT /api/board 把 KB-002 移入 in_review
+    const pair = await fetch(`${origin}/api/pairing`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: uiKey }),
+    })
+    const cookie = pair.headers.get('set-cookie')!.split(';')[0]
+    const { csrf } = await pair.json() as { csrf: string }
+    const headers = { Origin: origin, Cookie: cookie, 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json' }
+    const snapshot = env.board.snapshot()
+    snapshot.tasks.find((t) => t.id === 'KB-002')!.status = 'in_review'
+    const putRes = await fetch(`${origin}/api/board`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ expectedRevision: snapshot.revision, operationId: randomUUID(), board: snapshot }),
+    })
+    assert.equal(putRes.status, 200)
+
+    for (let i = 0; i < 100; i++) {
+      await env.supervisor.waitIdle()
+      if (env.board.snapshot().tasks.find((t) => t.id === 'KB-002')?.status === 'in_acceptance') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.equal(env.supervisor.listReviews('KB-002').length, 1)
+    assert.equal(env.board.snapshot().tasks.find((t) => t.id === 'KB-002')!.status, 'in_acceptance')
+  } finally {
+    server.close()
+    await env.close()
+  }
+})
+
+test('[P2-7] 审查报告含 blocker/major 却返回 pass 时，服务端强制校正为 changes_requested', async () => {
+  const env = await setupEnv(({ prompt }) => {
+    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+      return JSON.stringify({
+        verdict: 'pass',
+        summary: '模型误判为通过',
+        findings: [{ severity: 'blocker', file: 'server/http.ts', line: '99', issue: '缺少权限校验', suggestion: '补充鉴权' }],
+      })
+    }
+    if (prompt.includes('专职代码审查 Agent 已完成审查')) {
+      assert.ok(prompt.includes('"verdict": "changes_requested"'))
+      return JSON.stringify({
+        reply: '存在阻塞问题，已退回进行中。',
+        actions: [{ kind: 'move_task', taskId: 'KB-001', to: 'in_progress', reason: '服务端校正为需修改' }],
+        proposals: [],
+      })
+    }
+    return JSON.stringify({ reply: 'ok', actions: [], proposals: [] })
+  })
+  try {
+    await env.board.mutate(undefined, (draft) => {
+      draft.tasks.find((t) => t.id === 'KB-001')!.status = 'in_review'
+    })
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+
+    const review = env.supervisor.listReviews('KB-001')[0]!
+    assert.equal(review.report?.verdict, 'changes_requested')
+    assert.match(review.report?.summary ?? '', /服务端一致性校正/)
+    assert.equal(env.board.snapshot().tasks.find((t) => t.id === 'KB-001')!.status, 'in_progress')
+  } finally {
+    await env.close()
+  }
+})
+
+test('[P2-8] 关闭在途主管会话立即取消等待，且重启门禁拦截运行中的主管会话并可安全回滚', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-sup-close-'))
+  const board = await BoardStore.open(directory)
+  const data = createDemoBoard()
+  data.projects = [{ ...data.projects[0], path: directory }]
+  data.tasks = [{ ...data.tasks[0], id: 'KB-001', projectId: 'kanban', status: 'todo' }]
+  await board.replace(0, data)
+
+  let markTurnRunning!: () => void
+  const turnRunning = new Promise<void>((resolve) => { markTurnRunning = resolve })
+  const hangingConnect: CodexConnector = async (cwd) => ({
+    request: async (method, params) => {
+      if (method === 'thread/start') {
+        return { thread: { id: 'hang-thread' }, cwd, model: 'gpt-test-model', approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false } }
+      }
+      if (method === 'turn/start') {
+        markTurnRunning()
+        return { turn: { id: 'hang-turn' } }
+      }
+      return {}
+    },
+    respond: () => {}, reject: () => {}, close: async () => {},
+  })
+
+  const codex = await CodexService.open(directory, board, hangingConnect)
+  const supervisor = await SupervisorService.open(directory, board, { codex, connect: hangingConnect, turnTimeoutMs: 10_000 })
+  const uiKey = 'REST-GATE-TEST'
+  let restarted = false
+  const server = createBoardServer(board, undefined, { uiKey, codex, supervisor, onRestart: () => { restarted = true } })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as { port: number }
+  const origin = `http://127.0.0.1:${port}`
+
+  try {
+    const pair = await fetch(`${origin}/api/pairing`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: uiKey }),
+    })
+    const cookie = pair.headers.get('set-cookie')!.split(';')[0]
+    const { csrf } = await pair.json() as { csrf: string }
+    const headers = { Origin: origin, Cookie: cookie, 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json' }
+
+    // 启动一个永不返回的挂起主管轮次
+    await supervisor.chat({ message: '测试挂起关闭与重启门禁' })
+    await turnRunning
+
+    // 在途主管会话应阻止 /api/restart 返回 409，并回滚 codex.closing
+    const restartRes = await fetch(`${origin}/api/restart`, { method: 'POST', headers, body: JSON.stringify({}) })
+    assert.equal(restartRes.status, 409)
+    assert.equal(restarted, false)
+
+    // 关闭主管服务应立即取消等待，远小于 10 秒超时
+    const startedClose = Date.now()
+    await supervisor.close()
+    const elapsed = Date.now() - startedClose
+    assert.ok(elapsed < 1000, `Expected fast close, took ${elapsed}ms`)
+  } finally {
+    server.close()
+    await codex.close()
+    await board.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+

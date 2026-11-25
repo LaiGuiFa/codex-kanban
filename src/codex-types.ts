@@ -26,6 +26,7 @@ export interface CodexRun {
   taskId: string
   projectId: string
   taskVersion: number
+  postLaunchTaskVersion?: number
   title: string
   cwd: string
   createdAt: number

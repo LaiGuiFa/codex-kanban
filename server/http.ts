@@ -136,8 +136,14 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (restarting) throw new BoardError(409, 'restarting', '服务正在重启，请稍候。')
         if (!options.onRestart) throw new BoardError(503, 'restart_disabled', '当前启动方式不支持重启，请在终端重新运行 npm run dev。')
         restarting = true
-        try { await options.codex?.prepareRestart() }
-        catch (error) { restarting = false; throw error }
+        try {
+          await options.codex?.prepareRestart()
+          try { options.supervisor?.prepareRestart() }
+          catch (error) {
+            await options.codex?.cancelRestart()
+            throw error
+          }
+        } catch (error) { restarting = false; throw error }
         let scheduled = false
         const restart = () => { if (!scheduled) { scheduled = true; setImmediate(options.onRestart!) } }
         response.once('finish', restart)
@@ -281,7 +287,22 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           try { input = validateBoard(body.board) } catch { throw new BoardError(400, 'invalid_board', '台账格式无效，修改未保存。') }
           await options.attachments.verify(input)
         }
-        const board = await store.replace(Number(body.expectedRevision), body.board, url.pathname === '/api/import', body.operationId, options.codex ? (current, next) => options.codex!.assertBoardMutation(current, next) : undefined)
+        const isImport = url.pathname === '/api/import'
+        const enteredReview: string[] = []
+        const board = await store.replace(Number(body.expectedRevision), body.board, isImport, body.operationId, (current, next) => {
+          options.codex?.assertBoardMutation(current, next)
+          if (!isImport && options.supervisor) {
+            enteredReview.length = 0
+            for (const task of next.tasks) {
+              if (task.status !== 'in_review') continue
+              const previous = current.tasks.find((entry) => entry.id === task.id)
+              if (previous && previous.status !== 'in_review') enteredReview.push(task.id)
+            }
+          }
+        })
+        if (!isImport && options.supervisor) {
+          for (const taskId of enteredReview) options.supervisor.maybeAutoStartReview(taskId)
+        }
         json(response, 200, board); return
       }
       json(response, 404, { error: 'not_found', message: '接口不存在。' })

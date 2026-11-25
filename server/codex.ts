@@ -108,6 +108,11 @@ export class CodexService {
       this.closing = true
     })
   }
+  cancelRestart() {
+    return this.serial(async () => {
+      this.closing = false
+    })
+  }
   assertBoardMutation(current: import('../src/data.ts').BoardData, next: import('../src/data.ts').BoardData) {
     const removed = current.tasks.filter((task) => !next.tasks.some((candidate) => candidate.id === task.id))
     if (removed.some((task) => [...this.runs.values()].some((run) => run.taskId === task.id && active(run)))) {
@@ -230,12 +235,16 @@ export class CodexService {
     let submitted = false
     try {
       const run = this.get(id)
-      await this.board.mutate(undefined, (board) => {
+      const afterLaunch = await this.board.mutate(undefined, (board) => {
         const task = board.tasks.find((entry) => entry.id === run.taskId)
         if (!task || task.version !== args.expectedVersion || !['todo', 'in_progress'].includes(task.status) || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
         task.status = 'in_progress'; task.updatedAt = Date.now()
         task.activity.push({ id: randomUUID(), kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: Date.now() })
       })
+      const launchedVersion = afterLaunch.tasks.find((entry) => entry.id === run.taskId)?.version
+      if (launchedVersion !== undefined) {
+        await this.change(id, (current) => { current.postLaunchTaskVersion = launchedVersion })
+      }
       if (this.closing || this.get(id).status !== 'starting') return
       rpc = await this.connect(run.cwd, (message) => this.track(this.handle(id, message)), (error) => {
         this.track(this.change(id, (current) => { if (active(current)) { current.status = 'disconnected'; current.error = error.message; current.pendingApprovals = [] } }).then(() => {}))
