@@ -2467,12 +2467,21 @@ select option {
 
 .supervisor-shortcuts {
   display: flex; flex-wrap: wrap; gap: 7px; padding: 12px 24px; border-bottom: 1px solid #edf1ea; background: #fafcf9; flex-shrink: 0;
+  max-height: min(180px, 25dvh); overflow-y: auto; overscroll-behavior: contain;
 }
-.supervisor-shortcuts button {
-  display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 5px 10px;
+.supervisor-shortcut {
+  display: inline-flex; align-items: center; max-width: 100%; min-width: 0;
   border-radius: 999px; border: 1px solid #dce6dc; background: #fff; color: #476354;
 }
-.supervisor-shortcuts button:hover:not(:disabled) { border-color: #9dc5b3; background: #eff7f3; color: var(--green-dark); }
+.supervisor-shortcut button {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 5px 10px;
+  border-radius: inherit; border: 0; background: transparent; color: inherit; min-width: 0;
+}
+.supervisor-shortcut button > svg { flex-shrink: 0; }
+.supervisor-shortcut button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.supervisor-shortcut button:hover:not(:disabled) { background: #eff7f3; color: var(--green-dark); }
+.supervisor-shortcut .supervisor-shortcut-remove { padding: 5px 7px; flex-shrink: 0; border-left: 1px solid #e7ede5; }
+.supervisor-shortcuts-hint { flex-basis: 100%; font-size: 11px; color: #7d8d81; }
 
 .supervisor-error {
   margin: 10px 24px 0; padding: 9px 12px; border-radius: 7px; border: 1px solid #f0cfb8; flex-shrink: 0;

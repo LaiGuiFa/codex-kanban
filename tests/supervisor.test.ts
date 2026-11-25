@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -12,6 +12,7 @@ import { createBoardServer } from '../server/http.ts'
 import { createDemoBoard, EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS } from '../src/data.ts'
 import type { CodexConnector, RpcMessage } from '../server/codex-rpc.ts'
 import type { CodexStart } from '../src/codex-types.ts'
+import { MAX_SUPERVISOR_PROMPT_SHORTCUTS, MAX_SUPERVISOR_PROMPT_TITLE, MAX_SUPERVISOR_PROMPT_LENGTH } from '../src/supervisor-types.ts'
 
 interface MockTurnContext {
   cwd: string
@@ -159,6 +160,85 @@ test('extractJsonObject 支持 fenced JSON、纯 JSON 与前后夹杂文字', ()
   assert.deepEqual(extractJsonObject('{"reply":"plain"}'), { reply: 'plain' })
   assert.deepEqual(extractJsonObject('说明文字 {"reply":"wrapped","actions":[]} 结尾'), { reply: 'wrapped', actions: [] })
   assert.equal(extractJsonObject('没有 JSON 内容'), undefined)
+})
+
+test('自定义主管提示词兼容旧配置，并发追加和重启后保持内容且不触发对话', async () => {
+  const env = await setupEnv(() => JSON.stringify({ reply: '保留原有对话' }))
+  let reopened: SupervisorService | undefined
+  try {
+    await env.supervisor.chat({ message: '原有消息' })
+    await env.supervisor.waitIdle()
+    await env.supervisor.updateConfig({ enabled: false, maxReworkCycles: 4 })
+    const original = env.supervisor.snapshot()
+    await env.supervisor.close()
+    const path = join(env.directory, 'supervisor', 'state.json')
+    const legacy = JSON.parse(await readFile(path, 'utf8'))
+    delete legacy.config.promptShortcuts
+    await writeFile(path, JSON.stringify(legacy))
+
+    reopened = await SupervisorService.open(env.directory, env.board, { connect: env.supervisorMock.connect })
+    assert.deepEqual(reopened.snapshot().config.promptShortcuts, [])
+    const callsBefore = env.supervisorMock.calls.length
+    const prompt = '  请汇总当前项目\n\n- 列出阻塞事项\n'
+    await Promise.all([
+      reopened.updateConfig({ addPromptShortcut: { title: '  进展汇报  ', prompt } }),
+      reopened.updateConfig({ addPromptShortcut: { title: '验收检查', prompt: '请检查验收清单。' } }),
+    ])
+    const saved = reopened.snapshot()
+    assert.equal(saved.config.promptShortcuts.length, 2)
+    assert.equal(saved.config.promptShortcuts[0].title, '进展汇报')
+    assert.equal(saved.config.promptShortcuts[0].prompt, prompt)
+    assert.notEqual(saved.config.promptShortcuts[0].id, saved.config.promptShortcuts[1].id)
+    assert.equal(saved.config.enabled, false)
+    assert.equal(saved.config.maxReworkCycles, 4)
+    assert.deepEqual(saved.messages, JSON.parse(JSON.stringify(original.messages)))
+    assert.equal(saved.threadId, original.threadId)
+    assert.equal(env.supervisorMock.calls.length, callsBefore)
+    await reopened.close()
+    reopened = await SupervisorService.open(env.directory, env.board, { connect: env.supervisorMock.connect })
+    assert.deepEqual(reopened.snapshot(), saved)
+
+    for (const shortcut of [
+      { title: ' ', prompt: '内容' },
+      { title: '标题', prompt: '\n ' },
+      { title: '长'.repeat(MAX_SUPERVISOR_PROMPT_TITLE + 1), prompt: '内容' },
+      { title: '标题', prompt: '长'.repeat(MAX_SUPERVISOR_PROMPT_LENGTH + 1) },
+      { title: '标题', prompt: '内容', unexpected: true },
+    ]) {
+      await assert.rejects(reopened.updateConfig({ addPromptShortcut: shortcut }), { status: 400, code: 'supervisor_config' })
+    }
+    assert.deepEqual(reopened.snapshot(), saved)
+
+    await reopened.updateConfig({ addPromptShortcut: { title: '标'.repeat(MAX_SUPERVISOR_PROMPT_TITLE), prompt: '第三个提示词' } })
+    const attempts = await Promise.allSettled([
+      reopened.updateConfig({ addPromptShortcut: { title: '第四个甲', prompt: '第四个提示词' } }),
+      reopened.updateConfig({ addPromptShortcut: { title: '第四个乙', prompt: '并发新增' } }),
+    ])
+    assert.equal(attempts.filter((entry) => entry.status === 'fulfilled').length, 1)
+    const rejected = attempts.find((entry) => entry.status === 'rejected') as PromiseRejectedResult
+    assert.equal(rejected.reason.code, 'supervisor_prompt_limit')
+    const full = reopened.snapshot()
+    assert.equal(full.config.promptShortcuts.length, MAX_SUPERVISOR_PROMPT_SHORTCUTS)
+    await assert.rejects(reopened.updateConfig({ enabled: true, addPromptShortcut: { title: '第五个', prompt: '不应保存' } }), { code: 'supervisor_prompt_limit' })
+    assert.deepEqual(reopened.snapshot(), full)
+
+    const removedId = full.config.promptShortcuts[0].id
+    const removed = await reopened.updateConfig({ removePromptShortcutId: removedId })
+    assert.equal(removed.config.promptShortcuts.length, MAX_SUPERVISOR_PROMPT_SHORTCUTS - 1)
+    assert.ok(!removed.config.promptShortcuts.some((entry) => entry.id === removedId))
+    assert.deepEqual(removed.messages, full.messages)
+    assert.equal(env.supervisorMock.calls.length, callsBefore)
+    await assert.rejects(reopened.updateConfig({ removePromptShortcutId: removedId }), { code: 'supervisor_prompt_not_found' })
+    await assert.rejects(reopened.updateConfig({ removePromptShortcutId: 'invalid' }), { code: 'supervisor_config' })
+    const replaced = await reopened.updateConfig({ addPromptShortcut: { title: '删除后新增', prompt: '新提示词' } })
+    assert.equal(replaced.config.promptShortcuts.length, MAX_SUPERVISOR_PROMPT_SHORTCUTS)
+    await reopened.close()
+    reopened = await SupervisorService.open(env.directory, env.board, { connect: env.supervisorMock.connect })
+    assert.deepEqual(reopened.snapshot(), replaced)
+  } finally {
+    await reopened?.close()
+    await env.close()
+  }
 })
 
 test('执行完成后自动唤醒主管：代码改动进待审查，调研无改动跳过代码审查直进待验收并给出拆卡提案', async () => {
@@ -479,6 +559,28 @@ test('HTTP 接口：主管配置、对话、已读、重置、提案处理与审
     const patchedState = await patched.json() as any
     assert.equal(patchedState.config.maxReworkCycles, 3)
     assert.equal(patchedState.config.reviewerModel, 'gpt-review-model')
+
+    const prompt = '请检查当前项目进展。\n'.repeat(500)
+    const shortcutRes = await fetch(`${origin}/api/supervisor/config`, {
+      method: 'PATCH', headers,
+      body: JSON.stringify({ addPromptShortcut: { title: '项目进展', prompt } }),
+    })
+    assert.equal(shortcutRes.status, 200)
+    const shortcutState = await shortcutRes.json() as any
+    assert.equal(shortcutState.config.promptShortcuts[0].prompt, prompt)
+    assert.equal(shortcutState.messages.length, initial.messages.length)
+
+    const invalidTitleRes = await fetch(`${origin}/api/supervisor/config`, {
+      method: 'PATCH', headers,
+      body: JSON.stringify({ addPromptShortcut: { title: '长'.repeat(MAX_SUPERVISOR_PROMPT_TITLE + 1), prompt: '内容' } }),
+    })
+    assert.equal(invalidTitleRes.status, 400)
+    const removeShortcutRes = await fetch(`${origin}/api/supervisor/config`, {
+      method: 'PATCH', headers,
+      body: JSON.stringify({ removePromptShortcutId: shortcutState.config.promptShortcuts[0].id }),
+    })
+    assert.equal(removeShortcutRes.status, 200)
+    assert.deepEqual((await removeShortcutRes.json() as any).config.promptShortcuts, [])
 
     // 对话并返回 202
     const chatRes = await fetch(`${origin}/api/supervisor/chat`, {

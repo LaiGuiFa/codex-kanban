@@ -1,11 +1,22 @@
 import type { Status, Urgency } from './data.ts'
 
+export const MAX_SUPERVISOR_PROMPT_SHORTCUTS = 4
+export const MAX_SUPERVISOR_PROMPT_TITLE = 10
+export const MAX_SUPERVISOR_PROMPT_LENGTH = 10_000
+
+export interface SupervisorPromptShortcut {
+  id: string
+  title: string
+  prompt: string
+}
+
 export interface SupervisorConfig {
   enabled: boolean
   model: string
   reviewerModel: string
   autoReviewOnInReview: boolean
   maxReworkCycles: number
+  promptShortcuts: SupervisorPromptShortcut[]
 }
 
 export const DEFAULT_SUPERVISOR_CONFIG: SupervisorConfig = {
@@ -14,6 +25,7 @@ export const DEFAULT_SUPERVISOR_CONFIG: SupervisorConfig = {
   reviewerModel: 'default',
   autoReviewOnInReview: false,
   maxReworkCycles: 2,
+  promptShortcuts: [],
 }
 
 export type ReviewSeverity = 'blocker' | 'major' | 'minor' | 'suggestion'

@@ -16,6 +16,7 @@ import {
 import { serviceRequest } from './api'
 import { STATUSES, URGENCIES, type BoardData, type Project, type Task } from './data'
 import type { CodexModel } from './codex-types'
+import { MAX_SUPERVISOR_PROMPT_SHORTCUTS, MAX_SUPERVISOR_PROMPT_TITLE, MAX_SUPERVISOR_PROMPT_LENGTH } from './supervisor-types'
 import type { SupervisorProposal, SupervisorState } from './supervisor-types'
 
 const TRIGGER_LABELS = {
@@ -26,6 +27,60 @@ const TRIGGER_LABELS = {
 
 function formatTime(time: number) {
   return new Date(time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+}
+
+export function SupervisorPromptForm({ onClose, onSaved, onBusyChange }: {
+  onClose: () => void
+  onSaved: (state: SupervisorState) => void
+  onBusyChange: (busy: boolean) => void
+}) {
+  const [title, setTitle] = useState('')
+  const [prompt, setPrompt] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => { onBusyChange(saving); return () => onBusyChange(false) }, [saving, onBusyChange])
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (saving || !title.trim() || !prompt.trim()) return
+    setSaving(true)
+    setError('')
+    try {
+      const next = await serviceRequest('/api/supervisor/config', 'PATCH', {
+        addPromptShortcut: { title: title.trim(), prompt },
+      }) as SupervisorState
+      onSaved(next)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存提示词失败。')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <form onSubmit={(event) => void submit(event)}>
+      <div className="modal-body">
+        <p className="modal-intro">保存后显示为快捷按钮；点击只填入输入框，由你确认发送。</p>
+        <label className="field">
+          <span>标题 <em>*</em><small>最多 {MAX_SUPERVISOR_PROMPT_TITLE} 个字</small></span>
+          <input required maxLength={MAX_SUPERVISOR_PROMPT_TITLE} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="例如：每周进展汇报" />
+        </label>
+        <label className="field">
+          <span>提示词 <em>*</em></span>
+          <textarea required rows={8} maxLength={MAX_SUPERVISOR_PROMPT_LENGTH} value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="填写要粘贴到主管输入框的提示词" />
+        </label>
+        {error && <p className="form-error" role="alert">{error}</p>}
+      </div>
+      <footer className="modal-footer">
+        <button className="button secondary" type="button" onClick={onClose}>取消</button>
+        <button className="button primary" type="submit" disabled={saving || !title.trim() || !prompt.trim()}>
+          <Check size={16} />{saving ? '保存中…' : '保存提示词'}
+        </button>
+      </footer>
+    </form>
+  )
 }
 
 export function SupervisorDrawer({
@@ -41,6 +96,7 @@ export function SupervisorDrawer({
   onBoardUpdated,
   onOpenTask,
   onNotify,
+  onAddPrompt,
 }: {
   open: boolean
   state: SupervisorState | null
@@ -54,6 +110,7 @@ export function SupervisorDrawer({
   onBoardUpdated: (board: BoardData) => void
   onOpenTask: (taskId: string) => void
   onNotify: (text: string, error?: boolean) => void
+  onAddPrompt: () => void
 }) {
   const [showSettings, setShowSettings] = useState(false)
   const [selectedProjectId, setSelectedProjectId] = useState('')
@@ -61,8 +118,10 @@ export function SupervisorDrawer({
   const [input, setInput] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null)
+  const [removingPromptId, setRemovingPromptId] = useState<string | null>(null)
   const [error, setError] = useState('')
   const listRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const focusedTaskProjectId = tasks.find((task) => task.id === focusTaskId)?.projectId
 
   useEffect(() => {
@@ -100,8 +159,24 @@ export function SupervisorDrawer({
   if (!open) return null
 
   const activeTasks = tasks.filter((task) => task.status !== 'done' && (!selectedProjectId || task.projectId === selectedProjectId))
-  const selectedTask = tasks.find((task) => task.id === selectedTaskId)
   const config = state?.config
+  const promptShortcuts = config?.promptShortcuts ?? []
+  const promptLimitReached = promptShortcuts.length >= MAX_SUPERVISOR_PROMPT_SHORTCUTS
+
+  const removePromptShortcut = async (id: string) => {
+    if (removingPromptId) return
+    setRemovingPromptId(id)
+    setError('')
+    try {
+      const next = await serviceRequest('/api/supervisor/config', 'PATCH', { removePromptShortcutId: id }) as SupervisorState
+      onStateChange(next)
+      onNotify('自定义提示词已删除')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除提示词失败。')
+    } finally {
+      setRemovingPromptId(null)
+    }
+  }
 
   const sendMessage = async (text: string, explicitTaskId?: string) => {
     const trimmed = text.trim()
@@ -197,6 +272,9 @@ export function SupervisorDrawer({
             </div>
           </div>
           <div className="supervisor-header-actions">
+            <button className="icon-button" aria-label="添加自定义提示词" title={promptLimitReached ? `最多 ${MAX_SUPERVISOR_PROMPT_SHORTCUTS} 个，请先删除一个再新增` : '添加自定义提示词'} disabled={!config || promptLimitReached} onClick={onAddPrompt}>
+              <Plus size={17} />
+            </button>
             <button
               className={`icon-button ${showSettings ? 'is-active' : ''}`}
               aria-label="主管设置"
@@ -300,33 +378,24 @@ export function SupervisorDrawer({
           </section>
         )}
 
-        <div className="supervisor-shortcuts">
-          <button
-            type="button"
-            disabled={submitting || state?.busy}
-            onClick={() => void sendMessage('请汇总当前全部项目的任务进展、阻塞卡点，以及建议我下一步优先处理的事项。', '')}
-          >
-            <Sparkles size={12} />全局进度汇报
-          </button>
-          <button
-            type="button"
-            disabled={submitting || state?.busy}
-            onClick={() =>
-              selectedTask
-                ? void sendMessage(`请分析任务 ${selectedTask.id}（${selectedTask.title}）的需求描述与验收清单，指出含糊或遗漏点，并给出优化提案供我一键采纳。`, selectedTask.id)
-                : void sendMessage('请检查「已保存」和「待办」队列中的任务，挑出描述不够清晰的任务并给出提示词与验收清单优化提案。', '')
-            }
-          >
-            <Sparkles size={12} />{selectedTask ? `优化 ${selectedTask.id} 提示词` : '优化待办提示词'}
-          </button>
-          <button
-            type="button"
-            disabled={submitting || state?.busy}
-            onClick={() => void sendMessage('请盘点目前停留在「待审查」和「待验收」的任务，告诉我哪些最值得先看。', '')}
-          >
-            <Sparkles size={12} />待审/待验盘点
-          </button>
-        </div>
+        {promptShortcuts.length > 0 && (
+          <div className="supervisor-shortcuts" aria-label="自定义提示词">
+            {promptShortcuts.map((shortcut) => (
+              <div className="supervisor-shortcut" key={shortcut.id}>
+                <button type="button" disabled={submitting} title={shortcut.prompt} onClick={() => {
+                  setInput(shortcut.prompt)
+                  inputRef.current?.focus()
+                }}>
+                  <Sparkles size={12} /><span>{shortcut.title}</span>
+                </button>
+                <button type="button" className="supervisor-shortcut-remove" aria-label={`删除提示词：${shortcut.title}`} title="删除此提示词" disabled={removingPromptId !== null} onClick={() => void removePromptShortcut(shortcut.id)}>
+                  {removingPromptId === shortcut.id ? <Loader2 size={12} className="spin-icon" /> : <X size={12} />}
+                </button>
+              </div>
+            ))}
+            <span className="supervisor-shortcuts-hint">已添加 {promptShortcuts.length}/{MAX_SUPERVISOR_PROMPT_SHORTCUTS} 个{promptLimitReached ? '，删除一个后可新增' : ''}</span>
+          </div>
+        )}
 
         {error && <div className="supervisor-error" role="alert">{error}</div>}
 
@@ -482,6 +551,7 @@ export function SupervisorDrawer({
           </div>
           <div className="supervisor-composer-row">
             <textarea
+              ref={inputRef}
               rows={2}
               maxLength={10_000}
               aria-label="给主管的消息"

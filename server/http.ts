@@ -215,7 +215,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           json(response, 200, options.supervisor.snapshot()); return
         }
         if (url.pathname === '/api/supervisor/config' && request.method === 'PATCH') {
-          json(response, 200, await options.supervisor.updateConfig(await readJson(request, 10_000))); return
+          json(response, 200, await options.supervisor.updateConfig(await readJson(request, 100_000))); return
         }
         if (url.pathname === '/api/supervisor/chat' && request.method === 'POST') {
           json(response, 202, await options.supervisor.chat(await readJson(request, 30_000))); return

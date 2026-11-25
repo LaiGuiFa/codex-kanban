@@ -19,6 +19,9 @@ import {
 } from '../src/data.ts'
 import {
   DEFAULT_SUPERVISOR_CONFIG,
+  MAX_SUPERVISOR_PROMPT_SHORTCUTS,
+  MAX_SUPERVISOR_PROMPT_TITLE,
+  MAX_SUPERVISOR_PROMPT_LENGTH,
   type CodeReviewFinding,
   type CodeReviewReport,
   type CodeReviewRun,
@@ -41,12 +44,19 @@ const samePath = (a: string, b: string) =>
 const messageText = (error: unknown) => (error instanceof Error ? error.message.slice(0, 2000) : '主管服务操作失败。')
 const statusLabel = (status: Status) => STATUSES.find((entry) => entry.id === status)?.label ?? status
 
+const promptShortcutSchema = z.object({
+  title: z.string().trim().min(1, '请输入提示词标题。').max(MAX_SUPERVISOR_PROMPT_TITLE, `标题不能超过 ${MAX_SUPERVISOR_PROMPT_TITLE} 个字。`),
+  prompt: z.string().min(1).max(MAX_SUPERVISOR_PROMPT_LENGTH).refine((value) => value.trim().length > 0, '请输入提示词内容。'),
+}).strict()
+
 export const supervisorConfigPatchSchema = z.object({
   enabled: z.boolean().optional(),
   model: z.string().trim().refine(isValidModelId, '主管模型标识无效。').optional(),
   reviewerModel: z.string().trim().refine(isValidModelId, '审查模型标识无效。').optional(),
   autoReviewOnInReview: z.boolean().optional(),
   maxReworkCycles: z.number().int().min(1).max(10).optional(),
+  addPromptShortcut: promptShortcutSchema.optional(),
+  removePromptShortcutId: z.string().uuid().optional(),
 }).strict()
 
 export const supervisorChatSchema = z.object({
@@ -131,6 +141,7 @@ const persistedSchema = z.object({
     reviewerModel: z.string(),
     autoReviewOnInReview: z.boolean(),
     maxReworkCycles: z.number().int().min(1).max(10),
+    promptShortcuts: z.array(promptShortcutSchema.extend({ id: z.string().uuid() })).max(MAX_SUPERVISOR_PROMPT_SHORTCUTS).default([]),
   }),
   threadId: z.string().optional(),
   effectiveModel: z.string().optional(),
@@ -357,9 +368,22 @@ export class SupervisorService {
   async updateConfig(input: unknown): Promise<SupervisorState> {
     const parsed = supervisorConfigPatchSchema.safeParse(input)
     if (!parsed.success) throw new BoardError(400, 'supervisor_config', parsed.error.issues[0]?.message ?? '主管配置参数无效。')
-    const patch = parsed.data
+    const { addPromptShortcut, removePromptShortcutId, ...patch } = parsed.data
     const modelChanged = patch.model !== undefined && patch.model !== this.state.config.model
-    this.state.config = { ...this.state.config, ...patch }
+    let promptShortcuts = this.state.config.promptShortcuts
+    if (removePromptShortcutId) {
+      if (!promptShortcuts.some((shortcut) => shortcut.id === removePromptShortcutId)) {
+        throw new BoardError(404, 'supervisor_prompt_not_found', '该自定义提示词已不存在，请刷新后重试。')
+      }
+      promptShortcuts = promptShortcuts.filter((shortcut) => shortcut.id !== removePromptShortcutId)
+    }
+    if (addPromptShortcut) {
+      if (promptShortcuts.length >= MAX_SUPERVISOR_PROMPT_SHORTCUTS) {
+        throw new BoardError(400, 'supervisor_prompt_limit', `最多创建 ${MAX_SUPERVISOR_PROMPT_SHORTCUTS} 个提示词按钮，请先删除一个再新增。`)
+      }
+      promptShortcuts = [...promptShortcuts, { id: randomUUID(), ...addPromptShortcut }]
+    }
+    this.state.config = { ...this.state.config, ...patch, promptShortcuts }
     // 切换主管模型时清空旧 threadId，确保下一轮按新模型建立线程。
     if (modelChanged) {
       this.state.threadId = undefined

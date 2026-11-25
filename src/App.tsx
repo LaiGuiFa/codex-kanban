@@ -66,7 +66,7 @@ import { BrowserSettings, OneTimeKeyPairing } from './BrowserSettings'
 import { Attachments } from './Attachments'
 import { GitDiff } from './GitDiff'
 import { CodexPanel } from './CodexPanel'
-import { SupervisorDrawer } from './SupervisorDrawer'
+import { SupervisorDrawer, SupervisorPromptForm } from './SupervisorDrawer'
 import { ReviewPanel } from './ReviewPanel'
 import type { CodexModel, CodexQueueSnapshot } from './codex-types'
 import type { SupervisorState } from './supervisor-types'
@@ -973,6 +973,7 @@ export function App() {
   const [agentSettings, setAgentSettings] = useState(false)
   const [browserSettings, setBrowserSettings] = useState(false)
   const [supervisorOpen, setSupervisorOpen] = useState(false)
+  const [supervisorPromptOpen, setSupervisorPromptOpen] = useState(false)
   const [supervisorFocusTaskId, setSupervisorFocusTaskId] = useState<string | undefined>(undefined)
   const [supervisorState, setSupervisorState] = useState<SupervisorState | null>(null)
   const [queueStatus, setQueueStatus] = useState<CodexQueueSnapshot | null>(null)
@@ -1962,7 +1963,17 @@ export function App() {
           setDetailId(taskId)
         }}
         onNotify={(text, error) => setToast({ text, error })}
+        onAddPrompt={() => setSupervisorPromptOpen(true)}
       />
+      {supervisorPromptOpen && (
+        <Modal title="添加自定义提示词" onClose={() => setSupervisorPromptOpen(false)}>
+          <SupervisorPromptForm
+            onClose={() => setSupervisorPromptOpen(false)}
+            onSaved={(next) => { setSupervisorState(next); setToast({ text: '自定义提示词已保存' }) }}
+            onBusyChange={setSaving}
+          />
+        </Modal>
+      )}
       {toast && (!toast.error || (!form && !detail && !projectForm)) && (
         <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
           {toast.error ? <Circle size={16} /> : <CircleCheck size={16} />}
