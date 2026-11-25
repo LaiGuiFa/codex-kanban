@@ -1,0 +1,474 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import {
+  AlertCircle,
+  Bot,
+  Check,
+  ChevronDown,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Settings2,
+  Sparkles,
+  X,
+} from 'lucide-react'
+import { serviceRequest } from './api'
+import { STATUSES, URGENCIES, type BoardData, type Project, type Task } from './data'
+import type { CodexModel } from './codex-types'
+import type { SupervisorProposal, SupervisorState } from './supervisor-types'
+
+const TRIGGER_LABELS = {
+  chat: '对话',
+  run_completed: '执行研判',
+  review_completed: '审查闭环',
+} as const
+
+function formatTime(time: number) {
+  return new Date(time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+}
+
+export function SupervisorDrawer({
+  open,
+  state,
+  tasks,
+  projects,
+  codexModels,
+  focusTaskId,
+  onClose,
+  onStateChange,
+  onRefresh,
+  onBoardUpdated,
+  onOpenTask,
+  onNotify,
+}: {
+  open: boolean
+  state: SupervisorState | null
+  tasks: Task[]
+  projects: Project[]
+  codexModels: CodexModel[]
+  focusTaskId?: string
+  onClose: () => void
+  onStateChange: (next: SupervisorState) => void
+  onRefresh: () => Promise<void>
+  onBoardUpdated: (board: BoardData) => void
+  onOpenTask: (taskId: string) => void
+  onNotify: (text: string, error?: boolean) => void
+}) {
+  const [showSettings, setShowSettings] = useState(false)
+  const [selectedTaskId, setSelectedTaskId] = useState(focusTaskId ?? '')
+  const [input, setInput] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [busyProposalId, setBusyProposalId] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const listRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (focusTaskId) setSelectedTaskId(focusTaskId)
+  }, [focusTaskId])
+
+  useEffect(() => {
+    if (open && state && state.unreadCount > 0) {
+      void serviceRequest('/api/supervisor/read', 'POST', {})
+        .then((next) => onStateChange(next as SupervisorState))
+        .catch(() => {})
+    }
+  }, [open, state?.unreadCount])
+
+  useEffect(() => {
+    if (open && listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight
+    }
+  }, [open, state?.messages.length, state?.busy])
+
+  if (!open) return null
+
+  const activeTasks = tasks.filter((task) => task.status !== 'done')
+  const selectedTask = tasks.find((task) => task.id === selectedTaskId)
+  const config = state?.config
+
+  const sendMessage = async (text: string, explicitTaskId?: string) => {
+    const trimmed = text.trim()
+    if (!trimmed || submitting) return
+    setSubmitting(true)
+    setError('')
+    try {
+      const targetTaskId = explicitTaskId !== undefined ? explicitTaskId : selectedTaskId
+      const next = await serviceRequest('/api/supervisor/chat', 'POST', {
+        message: trimmed,
+        ...(targetTaskId ? { taskId: targetTaskId } : {}),
+      }) as SupervisorState
+      onStateChange(next)
+      setInput('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '发送给主管失败。')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault()
+    void sendMessage(input)
+  }
+
+  const updateConfig = async (patch: Record<string, unknown>) => {
+    setError('')
+    try {
+      const next = await serviceRequest('/api/supervisor/config', 'PATCH', patch) as SupervisorState
+      onStateChange(next)
+      onNotify('主管配置已保存')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存配置失败。')
+    }
+  }
+
+  const resetSession = async (clearMessages: boolean) => {
+    setError('')
+    try {
+      const next = await serviceRequest('/api/supervisor/reset', 'POST', { clearMessages }) as SupervisorState
+      onStateChange(next)
+      onNotify(clearMessages ? '主管会话与记录已清空' : '已重置主管会话线程，下一轮将建立新会话')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重置会话失败。')
+    }
+  }
+
+  const handleProposal = async (proposal: SupervisorProposal, action: 'apply' | 'dismiss') => {
+    setBusyProposalId(proposal.id)
+    setError('')
+    try {
+      if (action === 'apply') {
+        const result = await serviceRequest(`/api/supervisor/proposals/${proposal.id}/apply`, 'POST', {}) as {
+          state: SupervisorState
+          board: BoardData
+        }
+        onStateChange(result.state)
+        onBoardUpdated(result.board)
+        onNotify(proposal.kind === 'optimize_task' ? `已采纳并更新 ${proposal.taskId}` : '已采纳主管建议并创建新任务')
+      } else {
+        const next = await serviceRequest(`/api/supervisor/proposals/${proposal.id}/dismiss`, 'POST', {}) as SupervisorState
+        onStateChange(next)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '处理提案失败。')
+    } finally {
+      setBusyProposalId(null)
+    }
+  }
+
+  const projectName = (projectId?: string) => projects.find((entry) => entry.id === projectId)?.name ?? projectId ?? '未指定项目'
+
+  return (
+    <div className="supervisor-backdrop" role="presentation" onClick={(e) => { if (e.target === e.currentTarget) onClose() }}>
+      <aside className="supervisor-drawer" aria-label="全局主管助手">
+        <header className="supervisor-header">
+          <div className="supervisor-title-wrap">
+            <span className="supervisor-avatar">
+              <Bot size={18} />
+            </span>
+            <div>
+              <h2>全局主管助手</h2>
+              <span className={`supervisor-status ${state?.busy ? 'is-busy' : ''}`}>
+                {state?.busy ? (
+                  <><Loader2 size={12} className="spin-icon" />{state.activeReason ?? '主管思考中…'}</>
+                ) : config?.enabled ? (
+                  '事件驱动在线 · 统筹全部项目'
+                ) : (
+                  '自动研判已暂停 · 仅手动对话'
+                )}
+              </span>
+            </div>
+          </div>
+          <div className="supervisor-header-actions">
+            <button
+              className={`icon-button ${showSettings ? 'is-active' : ''}`}
+              aria-label="主管设置"
+              title="主管与审查 Agent 设置"
+              onClick={() => setShowSettings((prev) => !prev)}
+            >
+              <Settings2 size={17} />
+            </button>
+            <button className="icon-button" aria-label="刷新主管状态" title="刷新" onClick={() => void onRefresh()}>
+              <RefreshCw size={16} />
+            </button>
+            <button className="icon-button" aria-label="关闭主管助手" onClick={onClose}>
+              <X size={18} />
+            </button>
+          </div>
+        </header>
+
+        {showSettings && config && (
+          <section className="supervisor-settings" aria-label="主管配置">
+            <label className="supervisor-toggle">
+              <input
+                type="checkbox"
+                checked={config.enabled}
+                onChange={(e) => void updateConfig({ enabled: e.target.checked })}
+              />
+              <div>
+                <strong>执行完成后自动唤醒主管研判与移卡</strong>
+                <span>自动区分代码交付（进待审查）、调研/测试报告（直进待验收）与阻塞卡点（留进行中提醒）</span>
+              </div>
+            </label>
+            <label className="supervisor-toggle">
+              <input
+                type="checkbox"
+                checked={config.autoReviewOnInReview}
+                onChange={(e) => void updateConfig({ autoReviewOnInReview: e.target.checked })}
+              />
+              <div>
+                <strong>进入「待审查」后自动拉起专职代码审查 Agent</strong>
+                <span>审查 Agent 仅只读审查不移卡；审查完成后由主管退回修改（转述清单提醒，不自动返工）或推入待验收</span>
+              </div>
+            </label>
+            <div className="supervisor-settings-grid">
+              <label className="field">
+                <span>主管模型</span>
+                <div className="select-wrap">
+                  <select value={config.model} onChange={(e) => void updateConfig({ model: e.target.value })}>
+                    <option value="default">跟随 Codex 默认模型</option>
+                    {codexModels.map((entry) => (
+                      <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>
+                    ))}
+                    {config.model !== 'default' && !codexModels.some((entry) => entry.id === config.model) && (
+                      <option value={config.model}>{config.model}</option>
+                    )}
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
+              </label>
+              <label className="field">
+                <span>代码审查 Agent 模型</span>
+                <div className="select-wrap">
+                  <select value={config.reviewerModel} onChange={(e) => void updateConfig({ reviewerModel: e.target.value })}>
+                    <option value="default">跟随 Codex 默认模型</option>
+                    {codexModels.map((entry) => (
+                      <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>
+                    ))}
+                    {config.reviewerModel !== 'default' && !codexModels.some((entry) => entry.id === config.reviewerModel) && (
+                      <option value={config.reviewerModel}>{config.reviewerModel}</option>
+                    )}
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
+              </label>
+              <label className="field">
+                <span>返工提醒阈值</span>
+                <div className="select-wrap">
+                  <select
+                    value={config.maxReworkCycles}
+                    onChange={(e) => void updateConfig({ maxReworkCycles: Number(e.target.value) })}
+                  >
+                    {[1, 2, 3, 4, 5].map((num) => (
+                      <option key={num} value={num}>退回 {num} 次后升级提醒</option>
+                    ))}
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
+              </label>
+            </div>
+            <div className="supervisor-session-meta">
+              <span>
+                {state?.threadId ? `持久会话：${state.threadId.slice(0, 14)}…（${state.effectiveModel ?? config.model}）` : '尚未建立主管会话，发送消息或等待事件自动建立'}
+              </span>
+              <div className="supervisor-session-actions">
+                <button type="button" className="text-button" disabled={state?.busy} onClick={() => void resetSession(false)}>
+                  <RotateCcw size={12} />重置线程
+                </button>
+                <button type="button" className="text-button" disabled={state?.busy} onClick={() => void resetSession(true)}>
+                  清空记录
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+        <div className="supervisor-shortcuts">
+          <button
+            type="button"
+            disabled={submitting || state?.busy}
+            onClick={() => void sendMessage('请汇总当前全部项目的任务进展、阻塞卡点，以及建议我下一步优先处理的事项。', '')}
+          >
+            <Sparkles size={12} />全局进度汇报
+          </button>
+          <button
+            type="button"
+            disabled={submitting || state?.busy}
+            onClick={() =>
+              selectedTask
+                ? void sendMessage(`请分析任务 ${selectedTask.id}（${selectedTask.title}）的需求描述与验收清单，指出含糊或遗漏点，并给出优化提案供我一键采纳。`, selectedTask.id)
+                : void sendMessage('请检查「已保存」和「待办」队列中的任务，挑出描述不够清晰的任务并给出提示词与验收清单优化提案。', '')
+            }
+          >
+            <Sparkles size={12} />{selectedTask ? `优化 ${selectedTask.id} 提示词` : '优化待办提示词'}
+          </button>
+          <button
+            type="button"
+            disabled={submitting || state?.busy}
+            onClick={() => void sendMessage('请盘点目前停留在「待审查」和「待验收」的任务，告诉我哪些最值得先看。', '')}
+          >
+            <Sparkles size={12} />待审/待验盘点
+          </button>
+        </div>
+
+        {error && <div className="supervisor-error" role="alert">{error}</div>}
+
+        <div className="supervisor-messages" ref={listRef}>
+          {(!state || state.messages.length === 0) && (
+            <div className="supervisor-empty">
+              <Bot size={28} strokeWidth={1.5} />
+              <strong>我是全局主管 Agent</strong>
+              <p>我始终以只读模式统筹全部项目：执行结束后自动研判是否进入「待审查」或「待验收」；代码审查有问题时由我退回「进行中」并转述返工清单提醒你（绝不自动返工，绝不越权标为已完成）。</p>
+            </div>
+          )}
+
+          {state?.messages.map((msg) => (
+            <article
+              key={msg.id}
+              className={`supervisor-msg role-${msg.role} ${msg.needsAttention ? 'needs-attention' : ''} ${msg.error ? 'has-error' : ''}`}
+            >
+              <div className="supervisor-msg-meta">
+                <span className="supervisor-msg-role">
+                  {msg.role === 'user' ? '我' : msg.role === 'supervisor' ? '主管 Agent' : '系统提示'}
+                </span>
+                {msg.trigger && <span className="supervisor-badge">{TRIGGER_LABELS[msg.trigger]}</span>}
+                {msg.taskId && (
+                  <button type="button" className="supervisor-task-link" onClick={() => onOpenTask(msg.taskId!)}>
+                    {msg.taskId}
+                  </button>
+                )}
+                {msg.needsAttention && (
+                  <span className="supervisor-attention-badge"><AlertCircle size={11} />需关注</span>
+                )}
+                <time>{formatTime(msg.createdAt)}</time>
+              </div>
+
+              <div className="supervisor-msg-text">{msg.text}</div>
+
+              {msg.actions && msg.actions.length > 0 && (
+                <ul className="supervisor-actions-list">
+                  {msg.actions.map((action, idx) => (
+                    <li key={`${msg.id}-act-${idx}`}>
+                      <button type="button" onClick={() => onOpenTask(action.taskId)}>
+                        <Check size={12} />
+                        <span>{action.detail}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {msg.proposals && msg.proposals.length > 0 && (
+                <div className="supervisor-proposals">
+                  {msg.proposals.map((proposal) => (
+                    <div key={proposal.id} className={`proposal-card status-${proposal.status}`}>
+                      <div className="proposal-header">
+                        <strong>
+                          {proposal.kind === 'optimize_task' ? `优化任务 ${proposal.taskId}` : `建议新建任务 · ${projectName(proposal.projectId)}`}
+                        </strong>
+                        {proposal.status !== 'pending' && (
+                          <span className="proposal-status-tag">
+                            {proposal.status === 'applied' ? '已采纳' : '已忽略'}
+                          </span>
+                        )}
+                      </div>
+                      <p className="proposal-summary">{proposal.summary}</p>
+                      {proposal.title && <div className="proposal-field"><span>标题：</span>{proposal.title}</div>}
+                      {proposal.description && <pre className="proposal-desc">{proposal.description}</pre>}
+                      {proposal.checklist && proposal.checklist.length > 0 && (
+                        <ul className="proposal-checklist">
+                          {proposal.checklist.map((item, idx) => <li key={idx}>{item}</li>)}
+                        </ul>
+                      )}
+                      {proposal.kind === 'create_task' && (
+                        <div className="proposal-meta">
+                          <span>队列：{STATUSES.find((s) => s.id === (proposal.targetStatus ?? 'todo'))?.label}</span>
+                          <span>紧急：{URGENCIES[proposal.urgency ?? 'normal']}</span>
+                        </div>
+                      )}
+                      <div className="proposal-actions">
+                        {proposal.status === 'pending' ? (
+                          <>
+                            <button
+                              type="button"
+                              className="button primary"
+                              disabled={busyProposalId === proposal.id}
+                              onClick={() => void handleProposal(proposal, 'apply')}
+                            >
+                              {proposal.kind === 'optimize_task' ? <><Check size={13} />采纳应用</> : <><Plus size={13} />一键建卡</>}
+                            </button>
+                            <button
+                              type="button"
+                              className="button secondary"
+                              disabled={busyProposalId === proposal.id}
+                              onClick={() => void handleProposal(proposal, 'dismiss')}
+                            >
+                              忽略
+                            </button>
+                          </>
+                        ) : proposal.appliedTaskId ? (
+                          <button type="button" className="text-button" onClick={() => onOpenTask(proposal.appliedTaskId!)}>
+                            查看新任务 {proposal.appliedTaskId} →
+                          </button>
+                        ) : proposal.taskId && proposal.status === 'applied' ? (
+                          <button type="button" className="text-button" onClick={() => onOpenTask(proposal.taskId!)}>
+                            打开 {proposal.taskId} →
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </article>
+          ))}
+
+          {state?.busy && (
+            <div className="supervisor-thinking">
+              <Loader2 size={14} className="spin-icon" />
+              <span>{state.activeReason ?? '主管正在分析看板上下文…'}</span>
+            </div>
+          )}
+        </div>
+
+        <form className="supervisor-composer" onSubmit={handleSubmit}>
+          <div className="supervisor-composer-context">
+            <label>
+              <span>聚焦任务</span>
+              <div className="select-wrap">
+                <select value={selectedTaskId} onChange={(e) => setSelectedTaskId(e.target.value)}>
+                  <option value="">全局（全部项目）</option>
+                  {activeTasks.map((task) => (
+                    <option key={task.id} value={task.id}>
+                      {task.id} · {task.title}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={13} />
+              </div>
+            </label>
+          </div>
+          <div className="supervisor-composer-row">
+            <textarea
+              rows={2}
+              maxLength={10_000}
+              placeholder="告诉主管你的需求：例如「优化 KB-003 提示词」「把 KB-002 移回待办」「帮我梳理今天先做什么」…"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  void sendMessage(input)
+                }
+              }}
+            />
+            <button type="submit" className="button primary" disabled={submitting || !input.trim()}>
+              <Send size={14} />发送
+            </button>
+          </div>
+        </form>
+      </aside>
+    </div>
+  )
+}

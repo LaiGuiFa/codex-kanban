@@ -4,6 +4,7 @@ import {
   ArrowDownWideNarrow,
   ArrowRight,
   ArrowUp,
+  Bot,
   Check,
   CheckCheck,
   ChevronDown,
@@ -64,7 +65,10 @@ import { BrowserSettings, OneTimeKeyPairing } from './BrowserSettings'
 import { Attachments } from './Attachments'
 import { GitDiff } from './GitDiff'
 import { CodexPanel } from './CodexPanel'
+import { SupervisorDrawer } from './SupervisorDrawer'
+import { ReviewPanel } from './ReviewPanel'
 import type { CodexModel } from './codex-types'
+import type { SupervisorState } from './supervisor-types'
 
 const STATUS_ICONS = {
   saved: Inbox,
@@ -596,6 +600,10 @@ function TaskDetail({
   onDecide,
   onToggleChecklist,
   onComment,
+  reworkCount,
+  maxReworkCycles,
+  onOpenSupervisor,
+  onRefreshSupervisor,
 }: {
   task: Task
   project?: Project
@@ -613,6 +621,10 @@ function TaskDetail({
   onDecide: (note: string, allowIncomplete: boolean) => Promise<boolean>
   onToggleChecklist: (itemId: string) => void
   onComment: (body: string) => Promise<boolean>
+  reworkCount: number
+  maxReworkCycles: number
+  onOpenSupervisor: (taskId: string) => void
+  onRefreshSupervisor: () => Promise<void>
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
@@ -629,6 +641,11 @@ function TaskDetail({
             <StatusIcon size={13} />
             {status.label}
           </span>
+          {task.status !== 'done' && (
+            <button type="button" className="text-button detail-supervisor-link" onClick={() => onOpenSupervisor(task.id)}>
+              <Bot size={13} />请主管分析/优化
+            </button>
+          )}
         </div>
         <h3 className="detail-title">{task.title}</h3>
         {(waiting || task.status === 'in_progress') && (
@@ -692,6 +709,14 @@ function TaskDetail({
         )}
         {project && <section className="detail-section"><button className="button secondary" disabled={!project.path} onClick={() => setShowDiff(true)}><Code2 size={14} />查看项目 Git diff</button></section>}
         <CodexPanel key={task.id} task={task} project={project} initialModels={codexModels} onModelsLoaded={onModelsLoaded} />
+        <ReviewPanel
+          task={task}
+          project={project}
+          reworkCount={reworkCount}
+          maxReworkCycles={maxReworkCycles}
+          onOpenSupervisor={onOpenSupervisor}
+          onRefreshSupervisor={onRefreshSupervisor}
+        />
         <div className="description-heading">
           <FileText size={15} />
           <h4>任务描述</h4>
@@ -925,6 +950,9 @@ export function App() {
   const [projectForm, setProjectForm] = useState<{ project?: Project } | null>(null)
   const [agentSettings, setAgentSettings] = useState(false)
   const [browserSettings, setBrowserSettings] = useState(false)
+  const [supervisorOpen, setSupervisorOpen] = useState(false)
+  const [supervisorFocusTaskId, setSupervisorFocusTaskId] = useState<string | undefined>(undefined)
+  const [supervisorState, setSupervisorState] = useState<SupervisorState | null>(null)
   const [codexModels, setCodexModels] = useState<CodexModel[]>([])
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState('')
@@ -1020,10 +1048,35 @@ export function App() {
       setModelsLoading(false)
     }
   }
+  const refreshSupervisor = async () => {
+    try {
+      const next = await serviceRequest('/api/supervisor') as SupervisorState
+      setSupervisorState(next)
+    } catch { /* 静默跳过背景轮询错误，避免打断看板操作。 */ }
+  }
+  const openSupervisorForTask = (taskId?: string) => {
+    setDetailId(null)
+    setDecision(null)
+    setSupervisorFocusTaskId(taskId)
+    setSupervisorOpen(true)
+    void refreshSupervisor()
+  }
   useEffect(() => {
     if (!connected) return
     void loadCodexModels()
   }, [connected])
+  useEffect(() => {
+    if (!connected) return
+    let active = true
+    const syncSupervisor = () => {
+      void serviceRequest('/api/supervisor')
+        .then((next) => { if (active) setSupervisorState(next as SupervisorState) })
+        .catch(() => {})
+    }
+    syncSupervisor()
+    const timer = setInterval(syncSupervisor, supervisorOpen || supervisorState?.busy ? 2000 : 4000)
+    return () => { active = false; clearInterval(timer) }
+  }, [connected, supervisorOpen, supervisorState?.busy])
   useEffect(() => {
     if (!toast || toast.error) return
     const timer = setTimeout(() => setToast(null), 3_500)
@@ -1038,7 +1091,7 @@ export function App() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (form || detailId || projectForm || agentSettings || browserSettings || pairingModalOpen) return
+      if (form || detailId || projectForm || agentSettings || browserSettings || pairingModalOpen || supervisorOpen) return
       const target = e.target as HTMLElement
       if (target.closest('input, textarea, select, [contenteditable="true"]')) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -1052,7 +1105,7 @@ export function App() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [form, detailId, projectForm, agentSettings, browserSettings, pairingModalOpen])
+  }, [form, detailId, projectForm, agentSettings, browserSettings, pairingModalOpen, supervisorOpen])
 
   const restart = async () => {
     if (!connected || saving || writing.current) return
@@ -1345,6 +1398,18 @@ export function App() {
             <span>{activeProject?.name ?? '全部任务'}</span>
           </div>
           <div className="topbar-right">
+            <button
+              className={`button secondary supervisor-trigger ${supervisorState?.busy ? 'is-busy' : ''}`}
+              disabled={!connected}
+              onClick={() => openSupervisorForTask(undefined)}
+            >
+              <Bot size={14} />
+              主管助手
+              {supervisorState?.busy && <span className="supervisor-live-dot" title={supervisorState.activeReason ?? '主管处理中'} />}
+              {(supervisorState?.unreadCount ?? 0) > 0 && (
+                <span className="supervisor-unread-badge">{supervisorState!.unreadCount > 99 ? '99+' : supervisorState!.unreadCount}</span>
+              )}
+            </button>
             <button className="button secondary" disabled={!connected || saving} onClick={() => void restart()}>{restarting ? '正在重启…' : '重启'}</button>
             <button className="button secondary" onClick={() => setAgentSettings(true)}><Code2 size={14} />Agent 工具</button>
             <button className="local-indicator browser-auth-button" onClick={() => setBrowserSettings(true)}>
@@ -1749,6 +1814,10 @@ export function App() {
             ? decideTask(detail.id, decision.kind, note, allowIncomplete) : Promise.resolve(false)}
           onToggleChecklist={(itemId) => toggleChecklist(detail.id, itemId)}
           onComment={(body) => addComment(detail.id, body)}
+          reworkCount={supervisorState?.reworkCounts[detail.id] ?? 0}
+          maxReworkCycles={supervisorState?.config.maxReworkCycles ?? 2}
+          onOpenSupervisor={(taskId) => openSupervisorForTask(taskId)}
+          onRefreshSupervisor={refreshSupervisor}
           feedback={!liveDetail ? '任务已在其他页面删除。当前草稿仍保留，请复制需要的内容后关闭。' : toast?.error ? toast.text : undefined}
           onDelete={async () => {
             if (await commit({ ...data, tasks: data.tasks.filter((t) => t.id !== detail.id) }, '任务已删除')) {
@@ -1811,6 +1880,23 @@ export function App() {
           </div>
         </Modal>
       )}
+      <SupervisorDrawer
+        open={supervisorOpen}
+        state={supervisorState}
+        tasks={data.tasks}
+        projects={data.projects}
+        codexModels={codexModels}
+        focusTaskId={supervisorFocusTaskId}
+        onClose={() => setSupervisorOpen(false)}
+        onStateChange={setSupervisorState}
+        onRefresh={refreshSupervisor}
+        onBoardUpdated={(nextBoard) => setData(nextBoard)}
+        onOpenTask={(taskId) => {
+          setSupervisorOpen(false)
+          setDetailId(taskId)
+        }}
+        onNotify={(text, error) => setToast({ text, error })}
+      />
       {toast && (!toast.error || (!form && !detail && !projectForm)) && (
         <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
           {toast.error ? <Circle size={16} /> : <CircleCheck size={16} />}
