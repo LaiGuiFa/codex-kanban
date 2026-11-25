@@ -142,9 +142,9 @@ const persistedSchema = z.object({
 
 const CHAT_TRANSITIONS: Record<Status, Status[]> = {
   saved: ['todo'],
-  todo: ['saved', 'in_progress'],
+  todo: ['saved'],
   in_progress: ['todo', 'in_review', 'in_acceptance'],
-  in_review: ['in_progress', 'in_acceptance'],
+  in_review: ['todo', 'in_acceptance'],
   in_acceptance: [],
   done: [],
 }
@@ -152,7 +152,7 @@ const CHAT_TRANSITIONS: Record<Status, Status[]> = {
 const RUN_COMPLETED_TRANSITIONS: Record<Status, Status[]> = {
   saved: [],
   todo: [],
-  in_progress: ['in_review', 'in_acceptance'],
+  in_progress: ['todo', 'in_review', 'in_acceptance'],
   in_review: [],
   in_acceptance: [],
   done: [],
@@ -162,7 +162,7 @@ const REVIEW_COMPLETED_TRANSITIONS: Record<Status, Status[]> = {
   saved: [],
   todo: [],
   in_progress: [],
-  in_review: ['in_progress', 'in_acceptance'],
+  in_review: ['todo', 'in_acceptance'],
   in_acceptance: [],
   done: [],
 }
@@ -207,7 +207,7 @@ const SUPERVISOR_SYSTEM_INSTRUCTIONS = [
   '1. 你永远工作在只读模式，不修改任何代码文件，也不启动执行或自动返工；需要返工时，只移动卡片、转述清晰的修改清单并提醒人工确认后再启动执行。',
   '2. 你永远不能将任务标记为「已完成 (done)」，最终验收和完成归人工专属。',
   '3. 你永远不能悄悄覆写任务原始描述或验收清单；如需优化需求/验收清单或拆分新任务，请通过 proposals 给出提案，等待人工一键采纳。',
-  '4. 只有你负责移卡：执行 Agent 只干活，审查 Agent 只做只读代码审查。',
+  '4. 只有你负责移卡：执行 Agent 只干活，审查 Agent 只做只读代码审查。「进行中 (in_progress)」仅代表正在执行的任务且全局最多 3 个；所有被打回、中断或暂停执行的任务都必须退回「待办 (todo)」排队，不可直接塞进「进行中」。',
   '5. 必须且仅输出一个合法的 JSON 对象（可用 ```json 代码块包裹），不要输出多余解释；字段结构：',
   '{',
   '  "reply": "给用户看的简洁中文回复/播报（必填）",',
@@ -1076,7 +1076,7 @@ export class SupervisorService {
             createdAt: now,
             source: SUPERVISOR_SOURCE,
           })
-          if (from === 'in_review' && to === 'in_progress') {
+          if (from === 'in_review' && to === 'todo') {
             reworkOps.push({ taskId: task.id, op: 'inc' })
           } else if (to === 'in_acceptance') {
             reworkOps.push({ taskId: task.id, op: 'clear' })
@@ -1263,8 +1263,8 @@ export class SupervisorService {
       `【执行 Agent 输出摘要】\n${(run.output || '（无文本输出）').slice(0, 8000)}`,
       '',
       '【主管研判规则】',
-      '1. 若执行失败、被中断、有未解报错，或输出明确等待人工决策/补充信息 → 保持在 in_progress（不移卡），needsAttention=true，清晰总结卡点。',
-      '2. 若任务明确要求修改代码，但 Git 零改动 → 保持在 in_progress（不移卡），needsAttention=true，提醒人工检查是否被只读权限拦截或理解偏差。',
+      '1. 若执行失败、被中断、有未解报错，或输出明确等待人工决策/补充信息 → move_task 退回 todo（待办排队，释放进行中执行名额），needsAttention=true，清晰总结卡点。',
+      '2. 若任务明确要求修改代码，但 Git 零改动 → move_task 退回 todo（释放进行中名额），needsAttention=true，提醒人工检查是否被只读权限拦截或理解偏差。',
       '3. 若产生了实际代码改动且本轮交付完整 → move_task 到 in_review，并说明改动摘要。',
       '4. 若任务属于纯调研、排查发现问题、测试验证等无需改代码的类型，且 Git 零改动、输出结论完整 → 直接 move_task 到 in_acceptance（跳过代码审查），总结结论，并把发现的待修问题作为 create_task proposals 提供给用户一键建卡。',
       '5. 若任务当前已不在 in_progress，则不要重复移卡，仅做简要汇报。严禁移至 done，严禁假设会自动返工。',
@@ -1335,9 +1335,9 @@ export class SupervisorService {
       '【主管闭环处理规则】',
       '1. 审查 Agent 只做审查不移卡，现在由你统筹决定流转与转述：',
       '2. 若 verdict 为 "changes_requested"：',
-      '   - 若任务当前在 in_review，必须通过 move_task 将任务退回 in_progress；',
+      '   - 若任务当前在 in_review，必须通过 move_task 将任务退回 todo（待办排队，不能直接退回进行中）；',
       '   - 通过 comment 将审查意见去噪、归类，转述成清晰、可执行、按优先级排列的「返工修改清单」写入任务动态；',
-      '   - 设置 needsAttention=true，提醒人工查看返工清单并决定是否手动继续执行（绝不自动启动返工）；',
+      '   - 设置 needsAttention=true，提醒人工查看返工清单并在待办中确认排队或重新启动执行（绝不自动启动返工）；',
       reachedLimit ? `   - 特别注意：本次退回后已达到或超过最大返工轮次阈值（${this.state.config.maxReworkCycles} 次），请在回复中明确建议人工介入核查方案，避免继续无效循环。` : '',
       '3. 若 verdict 为 "pass"：',
       '   - 若任务当前在 in_review，必须通过 move_task 将任务推进到 in_acceptance；',

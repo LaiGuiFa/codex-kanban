@@ -1,7 +1,7 @@
 import { link, mkdir, open, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { createDemoBoard, isTaskProjectLocked, taskProject, validateBoard, type BoardData } from '../src/data.ts'
+import { createDemoBoard, isTaskProjectLocked, MAX_IN_PROGRESS_TASKS, taskProject, validateBoard, type BoardData } from '../src/data.ts'
 
 export class BoardError extends Error {
   status: number
@@ -19,11 +19,17 @@ export class BoardStore {
   private queue: Promise<unknown> = Promise.resolve()
   private lock: string
   private closed = false
+  private listeners = new Set<(previous: BoardData, next: BoardData) => void>()
 
   private constructor(directory: string, data: BoardData, lock: string) {
     this.directory = directory
     this.data = data
     this.lock = lock
+  }
+
+  onMutated(listener: (previous: BoardData, next: BoardData) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
   }
 
   static async open(directory: string): Promise<BoardStore> {
@@ -81,13 +87,21 @@ export class BoardStore {
   snapshot(): BoardData { return structuredClone(this.data) }
 
   // 版本检查与修改放在同一个串行队列，先落盘成功，再替换内存快照。
-  mutate(expectedRevision: number | undefined, update: (draft: BoardData) => void, operationId?: string): Promise<BoardData> {
+  mutate(expectedRevision: number | undefined, update: (draft: BoardData) => void, operationId?: string, options: { allowInProgressOverflow?: boolean } = {}): Promise<BoardData> {
     const result = this.queue.then(async () => {
       if (this.closed) throw new BoardError(503, 'closed', '台账服务已关闭。')
       if (operationId && this.data.operations?.includes(operationId)) return this.snapshot()
       if (expectedRevision !== undefined && expectedRevision !== this.data.revision) throw new BoardError(409, 'conflict', '看板已被其他操作更新，请刷新后重试；当前输入仍保留。')
+      const previousBoard = this.snapshot()
       const draft = this.snapshot()
       update(draft)
+      if (!options.allowInProgressOverflow) {
+        const previousInProgress = new Set(previousBoard.tasks.filter((task) => task.status === 'in_progress').map((task) => task.id))
+        const nextInProgress = draft.tasks.filter((task) => task.status === 'in_progress')
+        if (nextInProgress.some((task) => !previousInProgress.has(task.id)) && nextInProgress.length > MAX_IN_PROGRESS_TASKS) {
+          throw new BoardError(409, 'in_progress_limit', `进行中队列最多只能同时执行 ${MAX_IN_PROGRESS_TASKS} 个任务；请先完成当前任务，或在待办任务中启动执行加入排队。`)
+        }
+      }
       for (const task of draft.tasks) {
         const previous = this.data.tasks.find((entry) => entry.id === task.id)
         if (previous && isTaskProjectLocked(previous)) {
@@ -124,7 +138,12 @@ export class BoardStore {
         await unlink(temporary).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
       }
       this.data = next
-      return this.snapshot()
+      const nextSnapshot = this.snapshot()
+      for (const listener of this.listeners) {
+        try { listener(structuredClone(previousBoard), structuredClone(nextSnapshot)) }
+        catch (error) { console.error('台账变更监听器执行失败：', error) }
+      }
+      return nextSnapshot
     })
     this.queue = result.catch(() => undefined)
     return result
@@ -138,7 +157,7 @@ export class BoardStore {
       if (importing && (draft.revision !== 0 || draft.tasks.length > 0)) throw new BoardError(409, 'already_initialized', '服务端已有数据，不能覆盖导入；原浏览器数据仍保留。')
       beforeReplace?.(draft, next)
       Object.assign(draft, next)
-    }, operationId)
+    }, operationId, { allowInProgressOverflow: importing })
   }
 
   async close() {

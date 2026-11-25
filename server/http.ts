@@ -164,11 +164,15 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       }
       if (url.pathname === '/api/board' && request.method === 'GET') { json(response, 200, store.snapshot()); return }
       const codexGlobalModels = url.pathname === '/api/codex/models'
+      const codexQueue = url.pathname === '/api/codex/queue'
       const codexModels = /^\/api\/projects\/([^/]+)\/codex\/models$/.exec(url.pathname)
       const codexTask = /^\/api\/tasks\/([^/]+)\/codex\/runs$/.exec(url.pathname)
       const codexAction = /^\/api\/codex\/runs\/([a-f0-9-]{36})\/(stop|refresh|approval)$/.exec(url.pathname)
-      if (codexGlobalModels || codexModels || codexTask || codexAction) {
+      if (codexGlobalModels || codexQueue || codexModels || codexTask || codexAction) {
         if (!options.codex) throw new BoardError(503, 'codex_disabled', 'Codex 会话服务未启用。')
+        if (codexQueue && request.method === 'GET') {
+          json(response, 200, options.codex.queueSnapshot()); return
+        }
         if (codexGlobalModels && request.method === 'GET') {
           if ([...url.searchParams.keys()].some((key) => !['projectId', 'taskId', 'refresh'].includes(key))) throw new BoardError(400, 'codex_query', '模型查询参数无效。')
           json(response, 200, {

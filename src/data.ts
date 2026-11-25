@@ -11,6 +11,8 @@ export type Status = (typeof STATUSES)[number]['id']
 export type Urgency = 'relaxed' | 'normal' | 'urgent'
 export const URGENCIES: Record<Urgency, string> = { relaxed: '不紧急', normal: '普通', urgent: '紧急' }
 
+export const MAX_IN_PROGRESS_TASKS = 3
+export const EXECUTION_COOLDOWN_MS = 5 * 60_000
 export const MAX_CHECKLIST_ITEMS = 30
 export const MAX_CHECKLIST_TEXT = 200
 export const MAX_COMMENT_TEXT = 4_000
@@ -30,9 +32,9 @@ export const ACTIVITY_LABELS = {
 
 export const TASK_DECISIONS = {
   review_pass: { label: '审查通过', from: 'in_review', to: 'in_acceptance', needsReason: false },
-  review_reject: { label: '审查退回', from: 'in_review', to: 'in_progress', needsReason: true },
+  review_reject: { label: '审查退回', from: 'in_review', to: 'todo', needsReason: true },
   acceptance_pass: { label: '验收通过', from: 'in_acceptance', to: 'done', needsReason: false },
-  acceptance_reject: { label: '验收退回', from: 'in_acceptance', to: 'in_progress', needsReason: true },
+  acceptance_reject: { label: '验收退回', from: 'in_acceptance', to: 'todo', needsReason: true },
 } as const
 export type TaskDecision = keyof typeof TASK_DECISIONS
 

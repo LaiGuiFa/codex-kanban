@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -9,7 +9,7 @@ import { BoardStore } from '../server/store.ts'
 import { CodexService } from '../server/codex.ts'
 import { SupervisorService, extractJsonObject } from '../server/supervisor.ts'
 import { createBoardServer } from '../server/http.ts'
-import { createDemoBoard } from '../src/data.ts'
+import { createDemoBoard, EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS } from '../src/data.ts'
 import type { CodexConnector, RpcMessage } from '../server/codex-rpc.ts'
 import type { CodexStart } from '../src/codex-types.ts'
 
@@ -112,7 +112,7 @@ async function setupEnv(
 
   const workerMock = createMockCodex(options.workerResponder ?? (() => '已完成代码修改，共修改 2 个文件并通过单测。'))
   const supervisorMock = createMockCodex(supervisorResponder, options.supervisorMockOptions)
-  const codex = await CodexService.open(directory, board, workerMock.connect)
+  const codex = await CodexService.open(directory, board, workerMock.connect, { cooldownMs: 0 })
   const supervisor = await SupervisorService.open(directory, board, { codex, connect: supervisorMock.connect, turnTimeoutMs: 5000 })
 
   const startWorker = async (taskId: string, permission: CodexStart['permission'] = 'workspace-write') => {
@@ -324,10 +324,10 @@ test('专职代码审查 Agent 只做审查，有问题时由主管退回进行�
     if (prompt.includes('专职代码审查 Agent 已完成审查')) {
       if (prompt.includes('"verdict": "changes_requested"')) {
         return JSON.stringify({
-          reply: '代码审查发现 1 项阻塞问题，已退回「进行中」并整理返工清单，请确认后手动继续执行。',
+          reply: '代码审查发现 1 项阻塞问题，已退回「待办」排队并整理返工清单，请确认后手动继续执行。',
           needsAttention: true,
           actions: [
-            { kind: 'move_task', taskId: 'KB-001', to: 'in_progress', reason: '审查发现 1 项阻塞问题需修改' },
+            { kind: 'move_task', taskId: 'KB-001', to: 'todo', reason: '审查发现 1 项阻塞问题需退回待办排队修改' },
             { kind: 'comment', taskId: 'KB-001', text: '【主管转述返工清单】\n1. [阻塞] server/auth.ts:42 token 为空字符串时未拦截，请补充 trim 非空校验并返回 401。' },
           ],
           proposals: [],
@@ -353,13 +353,13 @@ test('专职代码审查 Agent 只做审查，有问题时由主管退回进行�
       draft.tasks.find((t) => t.id === 'KB-001')!.status = 'in_review'
     })
 
-    // 第一轮审查：有问题 → 主管退回 in_progress + 转述意见 + 不自动启动 worker
+    // 第一轮审查：有问题 → 主管退回 todo（待办排队）+ 转述意见 + 不自动启动 worker
     const r1 = await env.supervisor.startCodeReview('KB-001')
     assert.equal(r1.status, 'running')
     await env.supervisor.waitIdle()
 
     const kb1AfterReject = env.board.snapshot().tasks.find((t) => t.id === 'KB-001')!
-    assert.equal(kb1AfterReject.status, 'in_progress')
+    assert.equal(kb1AfterReject.status, 'todo')
     assert.ok(kb1AfterReject.activity.some((e) => e.kind === 'review' && e.source?.id === 'supervisor' && e.text.includes('返工清单')))
     assert.equal(env.supervisor.snapshot().reworkCounts['KB-001'], 1)
     // 绝不自动启动执行 Agent 返工
@@ -850,8 +850,8 @@ test('[P2-7] 审查报告含 blocker/major 却返回 pass 时，服务端强制�
     if (prompt.includes('专职代码审查 Agent 已完成审查')) {
       assert.ok(prompt.includes('"verdict": "changes_requested"'))
       return JSON.stringify({
-        reply: '存在阻塞问题，已退回进行中。',
-        actions: [{ kind: 'move_task', taskId: 'KB-001', to: 'in_progress', reason: '服务端校正为需修改' }],
+        reply: '存在阻塞问题，已退回待办排队。',
+        actions: [{ kind: 'move_task', taskId: 'KB-001', to: 'todo', reason: '服务端校正为需修改' }],
         proposals: [],
       })
     }
@@ -867,7 +867,7 @@ test('[P2-7] 审查报告含 blocker/major 却返回 pass 时，服务端强制�
     const review = env.supervisor.listReviews('KB-001')[0]!
     assert.equal(review.report?.verdict, 'changes_requested')
     assert.match(review.report?.summary ?? '', /服务端一致性校正/)
-    assert.equal(env.board.snapshot().tasks.find((t) => t.id === 'KB-001')!.status, 'in_progress')
+    assert.equal(env.board.snapshot().tasks.find((t) => t.id === 'KB-001')!.status, 'todo')
   } finally {
     await env.close()
   }
@@ -938,4 +938,169 @@ test('[P2-8] 关闭在途主管会话立即取消等待，且重启门禁拦截�
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('并发会话上限为 3、进行中最多 3 个、退出后冷却间隔再自动启动排队任务，且主管/审查会话不占名额', async () => {
+  assert.equal(MAX_IN_PROGRESS_TASKS, 3)
+  assert.equal(EXECUTION_COOLDOWN_MS, 5 * 60_000)
+
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-queue-limit-'))
+  const dirs = await Promise.all(['p1', 'p2', 'p3', 'p4', 'p5'].map(async (name) => {
+    const dir = join(directory, name)
+    await mkdir(dir, { recursive: true })
+    return dir
+  }))
+  const board = await BoardStore.open(directory)
+  const data = createDemoBoard()
+  data.projects = dirs.map((dir, i) => ({ id: `p${i + 1}`, name: `项目 ${i + 1}`, path: dir, color: '#35967c' }))
+  data.tasks = dirs.map((_, i) => ({
+    ...data.tasks[0],
+    id: `KB-00${i + 1}`,
+    projectId: `p${i + 1}`,
+    status: 'todo' as const,
+    title: `并发任务 ${i + 1}`,
+    description: `执行任务 ${i + 1}`,
+    checklist: [],
+    activity: [],
+    attachments: [],
+  }))
+  data.nextNumber = 6
+  await board.replace(0, data)
+
+  const releases = new Map<string, () => void>()
+  const runningCwd = new Set<string>()
+  const workerConnect: CodexConnector = async (cwd, onMessage) => {
+    let tid = ''
+    return {
+      request: async (method) => {
+        if (method === 'thread/start') {
+          tid = `t-${randomUUID()}`
+          return { thread: { id: tid }, cwd, model: 'gpt-test-model', approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false } }
+        }
+        if (method === 'turn/start') {
+          const turnId = `turn-${randomUUID()}`
+          runningCwd.add(cwd)
+          releases.set(cwd, () => {
+            onMessage({ method: 'item/completed', params: { threadId: tid, turnId, item: { type: 'agentMessage', text: '执行完成' } } })
+            onMessage({ method: 'turn/completed', params: { threadId: tid, turn: { id: turnId, status: 'completed' } } })
+          })
+          return { turn: { id: turnId } }
+        }
+        return {}
+      },
+      respond: () => {}, reject: () => {}, close: async () => {},
+    }
+  }
+
+  const supervisorMock = createMockCodex(({ prompt }) => {
+    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+      return JSON.stringify({ verdict: 'pass', summary: '不占执行名额的只读审查通过', findings: [] })
+    }
+    return JSON.stringify({ reply: '主管在线，不占执行名额。', actions: [], proposals: [] })
+  })
+
+  // 用 220ms 模拟 5 分钟冷却间隔，验证严格等待后再启动
+  const codex = await CodexService.open(directory, board, workerConnect, { cooldownMs: 220 })
+  const supervisor = await SupervisorService.open(directory, board, { codex, connect: supervisorMock.connect, turnTimeoutMs: 5000 })
+  await supervisor.updateConfig({ enabled: false }) // 本测试手动控制移出进行中以精确验证冷却计时
+
+  const uiKey = 'QUEUE-TEST-KEY'
+  const server = createBoardServer(board, undefined, { uiKey, codex, supervisor })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as { port: number }
+  const origin = `http://127.0.0.1:${port}`
+
+  const startTask = async (taskId: string) => {
+    const task = board.snapshot().tasks.find((t) => t.id === taskId)!
+    return codex.start(taskId, {
+      operationId: randomUUID(), expectedVersion: task.version!, model: 'gpt-test-model',
+      permission: 'read-only', approval: 'never', fullAccessConfirmed: false,
+    })
+  }
+  const waitRunning = async (taskId: string) => {
+    for (let i = 0; i < 150; i++) {
+      if (codex.list(taskId)[0]?.status === 'running') return
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.fail(`${taskId} did not enter running state: ${JSON.stringify(codex.list(taskId))}`)
+  }
+
+  try {
+    // 1. 启动前 3 个任务，全部进入 running 和 in_progress
+    await startTask('KB-001')
+    await startTask('KB-002')
+    await startTask('KB-003')
+    await Promise.all([waitRunning('KB-001'), waitRunning('KB-002'), waitRunning('KB-003')])
+    assert.equal(board.snapshot().tasks.filter((t) => t.status === 'in_progress').length, 3)
+
+    // 2. 强行将第 4 个任务直接改到 in_progress 必须被 BoardStore 拒绝（最多 3 个）
+    await assert.rejects(
+      board.mutate(undefined, (draft) => { draft.tasks.find((t) => t.id === 'KB-004')!.status = 'in_progress' }),
+      /最多只能同时执行 3 个任务/,
+    )
+
+    // 3. 启动第 4、第 5 个任务 → 自动进入排队（status='queued'），卡片保留在 todo
+    const q4 = await startTask('KB-004')
+    const q5 = await startTask('KB-005')
+    assert.equal(q4.status, 'queued')
+    assert.equal(q4.queuePosition, 1)
+    assert.equal(q5.status, 'queued')
+    assert.equal(q5.queuePosition, 2)
+    assert.equal(board.snapshot().tasks.find((t) => t.id === 'KB-004')!.status, 'todo')
+    assert.equal(board.snapshot().tasks.find((t) => t.id === 'KB-005')!.status, 'todo')
+
+    // 4. 在 3 个执行会话满载期间，主管对话和专职代码审查 Agent 均不占名额，可正常运行
+    await supervisor.chat({ message: '3 个任务满载时主管是否仍可响应？' })
+    await supervisor.startCodeReview('KB-001')
+    await supervisor.waitIdle()
+    assert.equal(supervisor.listReviews('KB-001')[0].status, 'completed')
+
+    // 5. 取消第 5 个任务的排队
+    await codex.stop(q5.id)
+    assert.equal(codex.list('KB-005')[0].status, 'interrupted')
+    assert.equal(codex.queueSnapshot().queuedRuns.length, 1)
+
+    // 6. 校验 /api/codex/queue 接口返回正确的并发与排队状态
+    const pair = await fetch(`${origin}/api/pairing`, {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ key: uiKey }),
+    })
+    const cookie = pair.headers.get('set-cookie')!.split(';')[0]
+    const { csrf } = await pair.json() as { csrf: string }
+    const queueRes = await (await fetch(`${origin}/api/codex/queue`, { headers: { Origin: origin, Cookie: cookie, 'X-Kanban-CSRF': csrf } })).json() as any
+    assert.equal(queueRes.maxConcurrent, 3)
+    assert.equal(queueRes.inProgressCount, 3)
+    assert.equal(queueRes.queuedRuns.length, 1)
+    assert.equal(queueRes.queuedRuns[0].taskId, 'KB-004')
+
+    // 7. KB-001 执行完毕并退出进行中（移入待审查）→ 触发冷却期，KB-004 不能立刻启动
+    releases.get(dirs[0])!()
+    for (let i = 0; i < 100; i++) {
+      if (codex.list('KB-001')[0].status === 'completed') break
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    const exitTime = Date.now()
+    await board.mutate(undefined, (draft) => { draft.tasks.find((t) => t.id === 'KB-001')!.status = 'in_review' })
+    // 冷却期内（80ms < 220ms），KB-004 必须仍在排队，不得立刻启动
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(codex.list('KB-004')[0].status, 'queued')
+    assert.equal(board.snapshot().tasks.find((t) => t.id === 'KB-004')!.status, 'todo')
+    assert.ok(codex.queueSnapshot().coolingSlots.length >= 1)
+
+    // 8. 冷却期结束后，KB-004 自动进入进行中并启动 Codex 执行
+    await waitRunning('KB-004')
+    assert.ok(Date.now() - exitTime >= 180, 'KB-004 started before cooldown finished')
+    assert.equal(board.snapshot().tasks.find((t) => t.id === 'KB-004')!.status, 'in_progress')
+    assert.equal(board.snapshot().tasks.filter((t) => t.status === 'in_progress').length, 3)
+
+    // 清理剩余挂起会话
+    for (const dir of [dirs[1], dirs[2], dirs[3]]) releases.get(dir)?.()
+  } finally {
+    server.close()
+    await supervisor.close()
+    await codex.close()
+    await board.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 

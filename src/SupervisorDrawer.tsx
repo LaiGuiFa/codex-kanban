@@ -219,7 +219,7 @@ export function SupervisorDrawer({
               />
               <div>
                 <strong>进入「待审查」后自动拉起专职代码审查 Agent</strong>
-                <span>审查 Agent 仅只读审查不移卡；审查完成后由主管退回修改（转述清单提醒，不自动返工）或推入待验收</span>
+                <span>审查 Agent 仅只读审查不移卡且不占 3 个执行名额；审查完成后由主管退回待办排队（转述清单提醒，不自动返工）或推入待验收</span>
               </div>
             </label>
             <div className="supervisor-settings-grid">
@@ -319,7 +319,7 @@ export function SupervisorDrawer({
             <div className="supervisor-empty">
               <Bot size={28} strokeWidth={1.5} />
               <strong>我是全局主管 Agent</strong>
-              <p>我始终以只读模式统筹全部项目：执行结束后自动研判是否进入「待审查」或「待验收」；代码审查有问题时由我退回「进行中」并转述返工清单提醒你（绝不自动返工，绝不越权标为已完成）。</p>
+              <p>我始终以只读模式统筹全部项目（不占 3 个进行中执行名额）：执行结束后自动研判流转；代码审查有问题时由我退回「待办」排队并转述返工清单提醒你（绝不自动返工，绝不越权标为已完成）。</p>
             </div>
           )}
 

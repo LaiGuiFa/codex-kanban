@@ -4,8 +4,15 @@ import { BoardRequestError, serviceRequest } from './api'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
 import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, type CodexApproval, type CodexModel, type CodexPermission, type CodexRun, type CodexStart } from './codex-types'
 
-const live = (run: CodexRun) => ['starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
+const live = (run: CodexRun) => ['queued', 'starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
 const initialTaskModel = (modelId: string) => modelId && !isLegacyPlaceholderModel(modelId) ? modelId : 'default'
+function formatCountdown(target?: number, now = Date.now()) {
+  if (!target) return ''
+  const remain = Math.max(0, Math.ceil((target - now) / 1000))
+  const m = Math.floor(remain / 60)
+  const s = remain % 60
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
 
 export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }: { task: Task; project?: Project; initialModels?: CodexModel[]; onModelsLoaded?: (models: CodexModel[]) => void }) {
   const [runs, setRuns] = useState<CodexRun[]>([])
@@ -21,6 +28,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [loaded, setLoaded] = useState(false)
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const writing = useRef(false)
   const mounted = useRef(true)
   const generation = useRef(0)
@@ -61,6 +69,11 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }
     const timer = setInterval(sync, 2000)
     return () => { mounted.current = false; generation.current++; clearInterval(timer) }
   }, [endpoint])
+  useEffect(() => {
+    if (!current?.earliestStartAt || current.status !== 'queued') return
+    const timer = setInterval(() => setNowTick(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [current?.earliestStartAt, current?.status])
   const perform = async (action: () => Promise<unknown>) => {
     if (writing.current) return
     writing.current = true; setBusy(true); setError(''); generation.current++
@@ -96,7 +109,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }
 
   return <section className="detail-section codex-panel" aria-label="Codex 执行">
     <div className="detail-section-heading"><h4><Play size={15} />Codex 执行</h4><button className="text-button" disabled={busy} onClick={() => void perform(async () => {})}><RefreshCw size={13} />刷新</button></div>
-    <p className="detail-empty">后台 App Server 创建持久会话，可在已添加对应项目的 Codex 桌面版查看。默认带出任务选定的执行模型，也可在启动前调整。附件正文暂不自动发送。</p>
+    <p className="detail-empty">后台 App Server 创建持久会话，全局最多同时执行 3 个进行中任务（主管与审查会话不占名额）；超出上限或上一任务退出进行中未满 5 分钟时自动在待办排队。默认带出任务选定模型，附件正文暂不自动发送。</p>
     {error && <p className="form-error" role="alert">{error}</p>}
     <form onSubmit={(event) => { event.preventDefault(); void start() }}>
       <fieldset disabled={busy || !!attempt || !canStart} className="codex-controls">
@@ -142,12 +155,22 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }
         {continuing && <label className="field"><span>补充消息</span><textarea required maxLength={10_000} rows={3} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="说明本轮需要继续处理的内容" /></label>}
       </fieldset>
       <button type="submit" className="button primary" disabled={busy || (!attempt && (!canStart || effectivePermission === 'danger-full-access' && !fullAccess || continuing && !message.trim()))}><Play size={14} />{attempt ? '重试相同请求' : continuing ? '发送并继续会话' : '启动 Codex 执行'}</button>
-      {!canStart && !attempt && <p className="detail-empty">{hasLive ? '已有执行或结果未知的会话，请先停止或同步历史。' : '需连接服务、填写真实项目目录，并将任务置于待办或进行中。'}</p>}
+      {!canStart && !attempt && <p className="detail-empty">{hasLive ? '该任务已有排队、执行中或结果未知的会话，请先取消排队、停止或同步历史。' : '需连接服务、填写真实项目目录，并将任务置于待办或进行中。'}</p>}
     </form>
     {runs.length > 0 && <div className="codex-record">
       <label className="field"><span>执行记录</span><select value={current?.id ?? ''} disabled={busy} onChange={(event) => { setSelected(event.target.value); setContinuing(false); setFullAccess(false) }}>{runs.map((run) => <option key={run.id} value={run.id}>{new Date(run.createdAt).toLocaleString('zh-CN')} · {CODEX_RUN_LABELS[run.status]}</option>)}</select></label>
       {current && <>
-        <div className="codex-summary"><strong>{CODEX_RUN_LABELS[current.status]}</strong><span>需求版本 v{current.taskVersion}</span></div>
+        <div className="codex-summary">
+          <strong>{CODEX_RUN_LABELS[current.status]}</strong>
+          <span>需求版本 v{current.taskVersion}</span>
+          {current.status === 'queued' && current.queuePosition && <span className="queue-pill">排队第 {current.queuePosition} 位</span>}
+        </div>
+        {current.status === 'queued' && (
+          <div className="codex-queue-notice">
+            <p>{current.queueReason ?? '等待前序任务退出进行中并完成 5 分钟冷却后自动开始。'}</p>
+            {current.earliestStartAt && <p>预计冷却倒计时：<strong>{formatCountdown(current.earliestStartAt, nowTick)}</strong></p>}
+          </div>
+        )}
         <p>请求：{current.requested.model} · {CODEX_PERMISSIONS[current.requested.permission]} · {current.requested.approval}</p>
         <p>服务已确认：{current.effective ? `${current.effective.model} · ${current.effective.sandbox.type} · ${current.effective.approval} · 审批交由 ${current.effective.reviewer}` : '尚未确认，不代表已生效'}</p>
         <code className="codex-path">{current.cwd}</code>
@@ -155,6 +178,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }
         <details><summary>查看需求快照与权限详情</summary><pre>{current.prompt}</pre><p>线程返回权限：</p><pre>{JSON.stringify(current.effective ?? null, null, 2)}</pre><p>本轮显式请求权限（非操作系统隔离实测）：</p><pre>{JSON.stringify(current.turnPolicy ?? null, null, 2)}</pre></details>
         {current.error && <p className="form-error">{current.error}</p>}
         <div className="workflow-actions">
+          {current.status === 'queued' && <button className="button secondary" disabled={busy} onClick={() => void action('stop')}><Square size={13} />取消排队</button>}
           {['running', 'waiting_approval'].includes(current.status) && <button className="button secondary" disabled={busy || !current.turnId} onClick={() => void action('stop')}><Square size={13} />停止本轮</button>}
           {current.threadId && ['disconnected', 'failed', 'interrupted', 'completed'].includes(current.status) && <button className="button secondary" disabled={busy} onClick={() => void action('refresh')}><RefreshCw size={13} />同步会话历史</button>}
         </div>

@@ -83,7 +83,7 @@ export function ReviewPanel({
       </div>
 
       <p className="detail-empty">
-        审查 Agent 只做只读代码审查与问题定位，不修改文件也不移动卡片；审查结束后自动唤醒全局主管，由主管决定退回修改（转述返工清单并提醒你）或推入待验收。
+        审查 Agent 只做只读代码审查与问题定位（不占 3 个进行中执行名额），不修改文件也不移动卡片；审查结束后自动唤醒全局主管，由主管决定退回待办排队（转述返工清单并提醒你）或推入待验收。
       </p>
 
       {reworkCount > 0 && (
@@ -91,8 +91,8 @@ export function ReviewPanel({
           <AlertTriangle size={14} />
           <span>
             {reworkCount >= maxReworkCycles
-              ? `该任务已连续退回返工 ${reworkCount} 次（达到阈值 ${maxReworkCycles}），建议人工核查方案后再决定是否继续执行。`
-              : `该任务已被主管退回返工 ${reworkCount} 次，请在上方执行面板确认修改说明后手动续跑。`}
+              ? `该任务已连续退回返工 ${reworkCount} 次（达到阈值 ${maxReworkCycles}），建议人工核查方案后再决定是否继续排队执行。`
+              : `该任务已被主管退回待办返工 ${reworkCount} 次，请在上方执行面板确认修改说明后手动启动或加入排队。`}
           </span>
         </div>
       )}

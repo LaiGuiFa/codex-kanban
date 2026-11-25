@@ -2594,3 +2594,27 @@ select option {
 @media (max-width: 600px) {
   .supervisor-settings-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Execution Queue & Cooldown Indicators */
+.execution-queue-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  margin: 0 20px 12px; padding: 9px 14px; border-radius: 9px;
+  border: 1px solid #d9e8df; background: #f3f9f5; color: #365746; font-size: 12px; line-height: 1.5;
+}
+.queue-bar-stat { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--green-dark); }
+.queue-bar-cooldown { color: #8c6323; }
+.queue-bar-list { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.card-queue-badge {
+  display: inline-flex; align-items: center; gap: 5px; align-self: flex-start;
+  padding: 2px 8px; border-radius: 999px; background: #fff4df; border: 1px solid #efd3a1;
+  color: #9b681d; font-size: 11px; font-weight: 500; margin-top: 6px;
+}
+.queue-pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  background: #fff4df; border: 1px solid #efd3a1; color: #9b681d; font-size: 11px; font-weight: 600;
+}
+.codex-queue-notice {
+  margin: 10px 0; padding: 10px 12px; border-radius: 8px;
+  border: 1px solid #ebd1a4; background: #fff9ee; color: #8d5f1d; font-size: 12px; line-height: 1.6;
+}
+.codex-queue-notice p { margin: 0; }

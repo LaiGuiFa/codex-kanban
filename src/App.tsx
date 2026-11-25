@@ -44,6 +44,7 @@ import {
   modelLabel,
   URGENCIES,
   ACTIVITY_LABELS,
+  MAX_IN_PROGRESS_TASKS,
   MAX_CHECKLIST_ITEMS,
   MAX_CHECKLIST_TEXT,
   MAX_COMMENT_TEXT,
@@ -67,7 +68,7 @@ import { GitDiff } from './GitDiff'
 import { CodexPanel } from './CodexPanel'
 import { SupervisorDrawer } from './SupervisorDrawer'
 import { ReviewPanel } from './ReviewPanel'
-import type { CodexModel } from './codex-types'
+import type { CodexModel, CodexQueueSnapshot } from './codex-types'
 import type { SupervisorState } from './supervisor-types'
 
 const STATUS_ICONS = {
@@ -82,6 +83,14 @@ const DRAG_TYPE = 'application/x-kanban-task'
 type View = 'board' | 'list'
 type Sort = 'created' | 'updated' | 'urgency'
 const SavingContext = createContext(false)
+
+function formatCooldown(target?: number, now = Date.now()): string {
+  if (!target) return ''
+  const remain = Math.max(0, Math.ceil((target - now) / 1000))
+  const m = Math.floor(remain / 60)
+  const s = remain % 60
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
 
 function relativeTime(time: number): string {
   const minutes = Math.max(0, Math.floor((Date.now() - time) / 60_000))
@@ -692,7 +701,7 @@ function TaskDetail({
                 <option
                   key={s.id}
                   value={s.id}
-                  disabled={waiting && s.id !== task.status && s.id !== 'in_progress' && s.id !== (task.status === 'in_review' ? 'in_acceptance' : 'done')}
+                  disabled={waiting && s.id !== task.status && s.id !== 'todo' && s.id !== (task.status === 'in_review' ? 'in_acceptance' : 'done')}
                 >
                   {s.label}
                 </option>
@@ -869,12 +878,16 @@ function TaskCard({
   task,
   project,
   codexModels,
+  queueInfo,
+  nowTick,
   onOpen,
   onDrag,
 }: {
   task: Task
   project?: Project
   codexModels: CodexModel[]
+  queueInfo?: CodexQueueSnapshot['queuedRuns'][number]
+  nowTick: number
   onOpen: () => void
   onDrag: (id: string | null) => void
 }) {
@@ -908,6 +921,11 @@ function TaskCard({
       <h3>{task.title}</h3>
       <p className="card-description">{task.description.split('\n')[0]}</p>
       <ProjectDot project={project} />
+      {queueInfo && (
+        <span className="card-queue-badge" title={queueInfo.reason}>
+          <Clock3 size={12} />排队第 {queueInfo.position} 位{queueInfo.earliestStartAt ? ` · ${formatCooldown(queueInfo.earliestStartAt, nowTick)}` : ''}
+        </span>
+      )}
       {task.checklist.length > 0 && (
         <span className={`card-checklist ${(task.status === 'in_review' || task.status === 'in_acceptance') && checked < task.checklist.length ? 'checklist-pending' : ''}`}>
           <ListChecks size={13} />验收 {checked}/{task.checklist.length}
@@ -953,6 +971,8 @@ export function App() {
   const [supervisorOpen, setSupervisorOpen] = useState(false)
   const [supervisorFocusTaskId, setSupervisorFocusTaskId] = useState<string | undefined>(undefined)
   const [supervisorState, setSupervisorState] = useState<SupervisorState | null>(null)
+  const [queueStatus, setQueueStatus] = useState<CodexQueueSnapshot | null>(null)
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const [codexModels, setCodexModels] = useState<CodexModel[]>([])
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState('')
@@ -1078,6 +1098,23 @@ export function App() {
     return () => { active = false; clearInterval(timer) }
   }, [connected, supervisorOpen, supervisorState?.busy])
   useEffect(() => {
+    if (!connected) return
+    let active = true
+    const syncQueue = () => {
+      void serviceRequest('/api/codex/queue')
+        .then((next) => { if (active) setQueueStatus(next as CodexQueueSnapshot) })
+        .catch(() => {})
+    }
+    syncQueue()
+    const timer = setInterval(syncQueue, 2000)
+    return () => { active = false; clearInterval(timer) }
+  }, [connected])
+  useEffect(() => {
+    if (!queueStatus || (queueStatus.coolingSlots.length === 0 && !queueStatus.queuedRuns.some((entry) => entry.earliestStartAt))) return
+    const timer = setInterval(() => setNowTick(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [queueStatus])
+  useEffect(() => {
     if (!toast || toast.error) return
     const timer = setTimeout(() => setToast(null), 3_500)
     return () => clearTimeout(timer)
@@ -1167,10 +1204,10 @@ export function App() {
     // 拖放与下拉选择同样进入审查/验收确认，不能绕过意见和清单提示。
     if (status === 'done') { requestDecision(task, 'acceptance_pass'); return }
     if (status === 'in_acceptance') { requestDecision(task, 'review_pass'); return }
-    if (status === 'in_progress' && task.status === 'in_review') { requestDecision(task, 'review_reject'); return }
-    if (status === 'in_progress' && task.status === 'in_acceptance') { requestDecision(task, 'acceptance_reject'); return }
+    if (status === 'todo' && task.status === 'in_review') { requestDecision(task, 'review_reject'); return }
+    if (status === 'todo' && task.status === 'in_acceptance') { requestDecision(task, 'acceptance_reject'); return }
     if (task.status === 'in_review' || task.status === 'in_acceptance') {
-      setToast({ text: '待审查和待验收的任务，请通过「通过」或「退回修改」操作流转。', error: true })
+      setToast({ text: '待审查和待验收的任务，请通过「通过」或「退回修改（回待办排队）」操作流转。', error: true })
       return
     }
     const fromLabel = STATUSES.find((s) => s.id === task.status)!.label
@@ -1594,9 +1631,32 @@ export function App() {
             </span>
             <span>
               <GripVertical size={12} />
-              拖动卡片可调整状态
+              拖动卡片可调整状态 · 进行中上限 {MAX_IN_PROGRESS_TASKS} 个（主管/审查不占名额）
             </span>
           </div>
+          {queueStatus && (queueStatus.queuedRuns.length > 0 || queueStatus.coolingSlots.length > 0) && (
+            <div className="execution-queue-bar" role="status">
+              <span className="queue-bar-stat">
+                <Clock3 size={13} />
+                进行中并发：{queueStatus.inProgressCount}/{queueStatus.maxConcurrent}
+              </span>
+              {queueStatus.coolingSlots.length > 0 && queueStatus.nextReadyAt && (
+                <span className="queue-bar-cooldown">
+                  间隔冷却中（{queueStatus.coolingSlots.length} 个空位）：预计 <strong>{formatCooldown(queueStatus.nextReadyAt, nowTick)}</strong> 后可启动下一任务
+                </span>
+              )}
+              {queueStatus.queuedRuns.length > 0 && (
+                <span className="queue-bar-list">
+                  排队中（{queueStatus.queuedRuns.length}）：
+                  {queueStatus.queuedRuns.map((entry) => (
+                    <button key={entry.runId} type="button" className="supervisor-task-link" onClick={() => setDetailId(entry.taskId)}>
+                      #{entry.position} {entry.taskId}
+                    </button>
+                  ))}
+                </span>
+              )}
+            </div>
+          )}
           {serviceError && !pairingModalOpen && (
             <div className="storage-warning" role="alert">
               {serviceError}
@@ -1653,7 +1713,7 @@ export function App() {
                           <Icon size={15} />
                         </span>
                         <h2>{status.label}</h2>
-                        <span className="column-count">{tasks.length}</span>
+                        <span className="column-count">{status.id === 'in_progress' ? `${tasks.length}/${MAX_IN_PROGRESS_TASKS}` : tasks.length}</span>
                         {(status.id === 'saved' || status.id === 'todo') && (
                           <button
                             className="icon-button column-plus"
@@ -1672,6 +1732,8 @@ export function App() {
                             task={task}
                             project={taskProject(task, data.projects)}
                             codexModels={codexModels}
+                            queueInfo={queueStatus?.queuedRuns.find((entry) => entry.taskId === task.id)}
+                            nowTick={nowTick}
                             onOpen={() => setDetailId(task.id)}
                             onDrag={(id) => {
                               setDragId(id)

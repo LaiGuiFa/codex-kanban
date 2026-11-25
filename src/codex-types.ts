@@ -5,9 +5,9 @@ export const CODEX_PERMISSIONS = {
 } as const
 export type CodexPermission = keyof typeof CODEX_PERMISSIONS
 export type CodexApproval = 'never' | 'on-request'
-export type CodexRunStatus = 'starting' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'interrupted' | 'disconnected'
+export type CodexRunStatus = 'queued' | 'starting' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'interrupted' | 'disconnected'
 export const CODEX_RUN_LABELS: Record<CodexRunStatus, string> = {
-  starting: '正在连接', running: '执行中', waiting_approval: '等待人工审批', completed: '本轮已结束',
+  queued: '排队等待中', starting: '正在连接', running: '执行中', waiting_approval: '等待人工审批', completed: '本轮已结束',
   failed: '执行失败', interrupted: '已停止', disconnected: '连接中断，需同步',
 }
 export interface CodexModel { id: string; name: string; isDefault: boolean }
@@ -44,4 +44,27 @@ export interface CodexRun {
   events: { time: number; text: string }[]
   error?: string
   pendingApprovals: { id: string; method: string; details: string }[]
+  queuedAt?: number
+  queuePosition?: number
+  earliestStartAt?: number
+  queueReason?: string
+}
+
+export interface CodexQueueSnapshot {
+  maxConcurrent: number
+  cooldownMs: number
+  inProgressCount: number
+  activeRunCount: number
+  coolingSlots: { id: string; taskId: string; readyAt: number }[]
+  queuedRuns: {
+    runId: string
+    taskId: string
+    projectId: string
+    title: string
+    position: number
+    queuedAt: number
+    earliestStartAt?: number
+    reason: string
+  }[]
+  nextReadyAt?: number
 }
