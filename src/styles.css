@@ -1401,6 +1401,11 @@ select option {
   display: flex;
   gap: 9px;
 }
+.detail-footer-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
 .shortcut-hint {
   color: #b2bea6;
   font-size: 11px;

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { ChevronDown, Play, RefreshCw, Square } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
@@ -14,7 +15,8 @@ function formatCountdown(target?: number, now = Date.now()) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
-export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }: { task: Task; project?: Project; initialModels?: CodexModel[]; onModelsLoaded?: (models: CodexModel[]) => void }) {
+export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, actionContainer }: { task: Task; project?: Project; initialModels?: CodexModel[]; onModelsLoaded?: (models: CodexModel[]) => void; actionContainer: HTMLDivElement | null }) {
+  const formId = useId()
   const [runs, setRuns] = useState<CodexRun[]>([])
   const [selected, setSelected] = useState('')
   const [models, setModels] = useState<CodexModel[]>(initialModels)
@@ -111,7 +113,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }
     <div className="detail-section-heading"><h4><Play size={15} />Codex 执行</h4><button className="text-button" disabled={busy} onClick={() => void perform(async () => {})}><RefreshCw size={13} />刷新</button></div>
     <p className="detail-empty">后台 App Server 创建持久会话，全局最多同时执行 3 个进行中任务（主管与审查会话不占名额）；超出上限或上一任务退出进行中未满 5 分钟时自动在待办排队。默认带出任务选定模型，附件正文暂不自动发送。</p>
     {error && <p className="form-error" role="alert">{error}</p>}
-    <form onSubmit={(event) => { event.preventDefault(); void start() }}>
+    <form id={formId} onSubmit={(event) => { event.preventDefault(); void start() }}>
       <fieldset disabled={busy || !!attempt || !canStart} className="codex-controls">
         {current?.threadId && !live(current) && <label className="codex-check"><input type="checkbox" checked={continuing} onChange={(event) => { setContinuing(event.target.checked); setFullAccess(false) }} />继续所选会话（沿用模型和权限）</label>}
         {!continuing && <div className="form-grid">
@@ -154,7 +156,7 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded }
         {effectivePermission === 'danger-full-access' && <label className="codex-check codex-warning"><input required type="checkbox" checked={fullAccess} onChange={(event) => setFullAccess(event.target.checked)} />我明确允许本次全权限执行，理解其可修改项目外文件并访问网络。</label>}
         {continuing && <label className="field"><span>补充消息</span><textarea required maxLength={10_000} rows={3} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="说明本轮需要继续处理的内容" /></label>}
       </fieldset>
-      <button type="submit" className="button primary" disabled={busy || (!attempt && (!canStart || effectivePermission === 'danger-full-access' && !fullAccess || continuing && !message.trim()))}><Play size={14} />{attempt ? '重试相同请求' : continuing ? '发送并继续会话' : '启动 Codex 执行'}</button>
+      {actionContainer && createPortal(<button type="submit" form={formId} className="button primary" disabled={busy || (!attempt && (!canStart || effectivePermission === 'danger-full-access' && !fullAccess || continuing && !message.trim()))}><Play size={14} />{attempt ? '重试相同请求' : continuing ? '发送并继续会话' : '启动 Codex 执行'}</button>, actionContainer)}
       {!canStart && !attempt && <p className="detail-empty">{hasLive ? '该任务已有排队、执行中或结果未知的会话，请先取消排队、停止或同步历史。' : '需连接服务、填写真实项目目录，并将任务置于待办或进行中。'}</p>}
     </form>
     {runs.length > 0 && <div className="codex-record">

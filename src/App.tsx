@@ -637,6 +637,7 @@ function TaskDetail({
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
+  const [codexActions, setCodexActions] = useState<HTMLDivElement | null>(null)
   const status = STATUSES.find((s) => s.id === task.status)!
   const StatusIcon = STATUS_ICONS[task.status]
   const checked = task.checklist.filter((item) => item.checked).length
@@ -716,8 +717,7 @@ function TaskDetail({
             <span>{project.path || '未设置项目目录'}{isTaskProjectLocked(task) && <><br />已锁定开始时的项目信息，不受项目后续修改影响。</>}</span>
           </div>
         )}
-        {project && <section className="detail-section"><button className="button secondary" disabled={!project.path} onClick={() => setShowDiff(true)}><Code2 size={14} />查看项目 Git diff</button></section>}
-        <CodexPanel key={task.id} task={task} project={project} initialModels={codexModels} onModelsLoaded={onModelsLoaded} />
+        <CodexPanel key={task.id} task={task} project={project} initialModels={codexModels} onModelsLoaded={onModelsLoaded} actionContainer={codexActions} />
         <ReviewPanel
           task={task}
           project={project}
@@ -787,10 +787,14 @@ function TaskDetail({
             >
               <Trash2 size={17} />
             </button>
-            <button className="button primary" onClick={onEdit}>
-              <Pencil size={14} />
-              编辑任务
-            </button>
+            <div className="footer-actions detail-footer-actions">
+              <div ref={setCodexActions} />
+              {project && <button className="button secondary" disabled={!project.path} onClick={() => setShowDiff(true)}><Code2 size={14} />查看项目 Git diff</button>}
+              <button className="button primary" onClick={onEdit}>
+                <Pencil size={14} />
+                编辑任务
+              </button>
+            </div>
           </>
         )}
       </footer>
