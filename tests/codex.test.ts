@@ -12,7 +12,7 @@ import { createBoardServer } from '../server/http.ts'
 import { createDemoBoard } from '../src/data.ts'
 import type { CodexRun, CodexStart } from '../src/codex-types.ts'
 
-function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean; blockConnect?: boolean; wrongResumeThread?: boolean; emptyWritableRoots?: boolean } = {}) {
+function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean; blockConnect?: boolean; wrongResumeThread?: boolean; emptyWritableRoots?: boolean; extraWritableRoot?: boolean } = {}) {
   const calls: { method: string; params: any }[] = []
   const paths: string[] = []
   const answers: { id: string | number; value: any }[] = []
@@ -36,7 +36,7 @@ function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean
         calls.push({ method, params })
         if (method === 'model/list') return { data: [{ model: 'test-model', displayName: '测试模型', isDefault: true }] }
         if (method === 'thread/start' || method === 'thread/resume') return { thread: { id: method === 'thread/resume' && options.wrongResumeThread ? 'wrong-thread' : 'thread-test' }, cwd, model: params.model ?? 'test-model', approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
-          sandbox: options.mismatch ? { type: 'dangerFullAccess' } : params.sandbox === 'workspace-write' ? { type: 'workspaceWrite', networkAccess: false, writableRoots: options.emptyWritableRoots ? [] : [cwd], excludeTmpdirEnvVar: true, excludeSlashTmp: true } : params.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : { type: 'readOnly', networkAccess: false } }
+          sandbox: options.mismatch ? { type: 'dangerFullAccess' } : params.sandbox === 'workspace-write' ? { type: 'workspaceWrite', networkAccess: false, writableRoots: options.extraWritableRoot ? [cwd, join(cwd, '..')] : options.emptyWritableRoots ? [] : [cwd], excludeTmpdirEnvVar: true, excludeSlashTmp: true } : params.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : { type: 'readOnly', networkAccess: false } }
         if (method === 'turn/start') {
           const id = `turn-${++turn}`
           histories.push({ id, status: 'completed', items: [{ type: 'userMessage', content: params.input }, { type: 'agentMessage', text: '测试回复' }] })
@@ -181,7 +181,7 @@ test('权限不匹配时保留真实会话 ID，但绝不发送任务', async ()
   } finally { await f.close() }
 })
 
-test('续会话线程不匹配或工作区写目录缺失时拒绝发送', async () => {
+test('续会话线程不匹配或工作区包含项目外写目录时拒绝发送，规范化空 writableRoots 允许发送', async () => {
   const resumed = await fixture({ wrongResumeThread: true })
   try {
     const first = await resumed.service.start(resumed.taskId, resumed.args())
@@ -193,13 +193,21 @@ test('续会话线程不匹配或工作区写目录缺失时拒绝发送', async
     assert.equal(resumed.mock.calls.filter((call) => call.method === 'turn/start').length, before)
   } finally { await resumed.close() }
 
-  const roots = await fixture({ emptyWritableRoots: true })
+  const extra = await fixture({ extraWritableRoot: true })
   try {
-    await roots.service.start(roots.taskId, roots.args({ permission: 'workspace-write' }))
-    const failed = await waitFor(roots.service, roots.taskId, (run) => run.status === 'failed')
+    await extra.service.start(extra.taskId, extra.args({ permission: 'workspace-write' }))
+    const failed = await waitFor(extra.service, extra.taskId, (run) => run.status === 'failed')
     assert.match(failed.error!, /权限与请求不符/)
-    assert.equal(roots.mock.calls.some((call) => call.method === 'turn/start'), false)
-  } finally { await roots.close() }
+    assert.equal(extra.mock.calls.some((call) => call.method === 'turn/start'), false)
+  } finally { await extra.close() }
+
+  const normalized = await fixture({ emptyWritableRoots: true })
+  try {
+    await normalized.service.start(normalized.taskId, normalized.args({ permission: 'workspace-write' }))
+    const completed = await waitFor(normalized.service, normalized.taskId, (run) => run.status === 'completed')
+    assert.deepEqual(completed.effective?.sandbox.writableRoots, [])
+    assert.equal(normalized.mock.calls.some((call) => call.method === 'turn/start'), true)
+  } finally { await normalized.close() }
 })
 
 test('续会话忽略旧轮次迟到事件', async () => {

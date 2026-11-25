@@ -192,7 +192,7 @@ export class CodexService {
       const prompt = parent ? args.message! : [
         `请处理 Kanban 任务 ${task.id}：${task.title}`, `项目目录：${cwd}`, '\n任务需求：', task.description || '未填写。',
         '\n验收条件：', ...task.checklist.map((item, index) => `${index + 1}. ${item.text}`),
-        '\n执行边界：仅处理当前任务。不要修改看板的原始需求、验收条件或执行权限，不要代替人工审查/验收，不要将任务标记为已完成。未经用户明确要求不要提交或推送 Git，也不要运行编译/构建。结束时说明修改、检查证据和剩余问题。',
+        '\n执行边界：仅围绕当前任务需求与验收条件开展工作，遵守所在项目自身的代码规范与约定。不要修改看板的原始需求、验收条件或执行权限，不要代替人工审查/验收或将任务标记为已完成。未经用户明确说明，不要执行 Git 提交、推送等操作。完成后简要说明改动内容、验证结果与剩余问题。',
         task.attachments?.length ? '\n本任务有附件，本次未自动传入文件正文；若需求依赖附件，请先向用户索取，不能假装已读取。' : '',
       ].filter(Boolean).join('\n')
       const now = Date.now()
@@ -236,7 +236,9 @@ export class CodexService {
         if ((!run.threadId || result.thread?.id === run.threadId) && sandbox && typeof result.model === 'string' && typeof result.cwd === 'string') current.effective = { model: result.model, cwd: result.cwd, approval: result.approvalPolicy, reviewer: result.approvalsReviewer, sandbox }
       })
       const expectedType = { 'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess' }[args.permission]
-      if (!result.thread?.id || (run.threadId && result.thread.id !== run.threadId) || !samePath(result.cwd ?? '', run.cwd) || result.approvalPolicy !== args.approval || result.approvalsReviewer !== 'user' || sandbox?.type !== expectedType || typeof result.model !== 'string' || (args.model !== 'default' && result.model !== args.model) || (args.permission !== 'danger-full-access' && sandbox.networkAccess !== false) || (args.permission === 'workspace-write' && (!Array.isArray(sandbox.writableRoots) || sandbox.writableRoots.length !== 1 || typeof sandbox.writableRoots[0] !== 'string' || !samePath(sandbox.writableRoots[0], run.cwd) || sandbox.excludeTmpdirEnvVar !== true || sandbox.excludeSlashTmp !== true))) throw new Error('服务返回的模型、目录、人工审批或权限与请求不符，未发送任务消息。')
+      // Codex 的 workspaceWrite 默认授权 cwd，writableRoots 可能规范化为 [] 或仅含 cwd；绝不允许出现 cwd 之外的额外可写目录。
+      const validWorkspaceRoots = Array.isArray(sandbox?.writableRoots) && sandbox.writableRoots.every((root: unknown) => typeof root === 'string' && samePath(root, run.cwd))
+      if (!result.thread?.id || (run.threadId && result.thread.id !== run.threadId) || !samePath(result.cwd ?? '', run.cwd) || result.approvalPolicy !== args.approval || result.approvalsReviewer !== 'user' || sandbox?.type !== expectedType || typeof result.model !== 'string' || (args.model !== 'default' && result.model !== args.model) || (args.permission !== 'danger-full-access' && sandbox.networkAccess !== false) || (args.permission === 'workspace-write' && (!validWorkspaceRoots || sandbox.excludeTmpdirEnvVar !== true || sandbox.excludeSlashTmp !== true))) throw new Error('服务返回的模型、目录、人工审批或权限与请求不符，未发送任务消息。')
       if (run.parentRunId) {
         const history = await rpc.request('thread/read', { threadId: result.thread.id, includeTurns: true })
         if (!Array.isArray(history.thread?.turns) || history.thread.turns.some((turn: any) => turn.status === 'inProgress')) throw new Error('桌面端已有正在执行的轮次，未发送补充消息。')
