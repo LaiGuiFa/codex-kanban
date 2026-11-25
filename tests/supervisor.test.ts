@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -17,6 +17,7 @@ import { MAX_SUPERVISOR_PROMPT_SHORTCUTS, MAX_SUPERVISOR_PROMPT_TITLE, MAX_SUPER
 interface MockTurnContext {
   cwd: string
   prompt: string
+  developerInstructions?: string
   method: 'thread/start' | 'thread/resume'
   model: string | null
   sandbox: string
@@ -40,6 +41,7 @@ function createMockCodex(responder: (ctx: MockTurnContext) => string, options: {
     let lastModel: string | null = null
     let lastSandbox = 'read-only'
     let lastApproval = 'never'
+    let lastDeveloperInstructions: string | undefined
 
     return {
       request: async (method, params) => {
@@ -53,6 +55,7 @@ function createMockCodex(responder: (ctx: MockTurnContext) => string, options: {
           lastModel = params.model ?? null
           lastSandbox = params.sandbox
           lastApproval = params.approvalPolicy
+          lastDeveloperInstructions = typeof params.developerInstructions === 'string' ? params.developerInstructions : undefined
           activeThreadId = method === 'thread/resume' ? String(params.threadId) : `thread-${++threadSeq}`
           const sandbox = options.sandboxOverride ?? (
             params.sandbox === 'workspace-write'
@@ -71,7 +74,15 @@ function createMockCodex(responder: (ctx: MockTurnContext) => string, options: {
         if (method === 'turn/start') {
           const turnId = `turn-${++turnSeq}`
           const prompt = String(params.input?.[0]?.text ?? '')
-          const reply = responder({ cwd, prompt, method: lastMethod, model: lastModel, sandbox: lastSandbox, approvalPolicy: lastApproval })
+          const reply = responder({
+            cwd,
+            prompt,
+            developerInstructions: lastDeveloperInstructions,
+            method: lastMethod,
+            model: lastModel,
+            sandbox: lastSandbox,
+            approvalPolicy: lastApproval,
+          })
           setTimeout(() => {
             if (options.injectApprovalRequest) {
               onMessage({ id: 999, method: 'item/commandExecution/requestApproval', params: { threadId: activeThreadId, turnId } })
@@ -375,9 +386,9 @@ test('主管优化提案采纳与忽略流程正确，且线程 resume 失败时
 
 test('专职代码审查 Agent 只做审查，有问题时由主管退回进行中并转述意见且不自动返工；通过时由主管移至待验收', async () => {
   let reviewRound = 0
-  const env = await setupEnv(({ prompt }) => {
+  const env = await setupEnv(({ prompt, developerInstructions }) => {
     // 识别专职代码审查 Agent 提示词
-    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
       reviewRound++
       if (reviewRound === 1) {
         return JSON.stringify({
@@ -463,7 +474,7 @@ test('专职代码审查 Agent 只做审查，有问题时由主管退回进行�
 })
 
 test('开启 autoReviewOnInReview 时：执行完成 → 主管推入待审查 → 自动拉起只读审查 → 主管闭环流转', async () => {
-  const env = await setupEnv(({ prompt }) => {
+  const env = await setupEnv(({ prompt, developerInstructions }) => {
     if (prompt.includes('任务执行已结束')) {
       return JSON.stringify({
         reply: 'KB-001 执行结束，移至待审查。',
@@ -471,7 +482,7 @@ test('开启 autoReviewOnInReview 时：执行完成 → 主管推入待审查 �
         proposals: [],
       })
     }
-    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
       return JSON.stringify({
         verdict: 'pass',
         summary: '自动审查通过。',
@@ -507,8 +518,8 @@ test('开启 autoReviewOnInReview 时：执行完成 → 主管推入待审查 �
 })
 
 test('HTTP 接口：主管配置、对话、已读、重置、提案处理与审查接口均受本地会话与 CSRF 保护', async () => {
-  const env = await setupEnv(({ prompt }) => {
-    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+  const env = await setupEnv(({ developerInstructions }) => {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
       return JSON.stringify({ verdict: 'pass', summary: '接口审查通过', findings: [] })
     }
     return JSON.stringify({
@@ -680,16 +691,17 @@ test('[P1-2] 审查或执行期间修改任务需求后，过期结果保留展�
 
   const heldSupervisorConnect: CodexConnector = async (cwd, onMessage) => {
     let tid = ''
+    let devInstructions = ''
     return {
       request: async (method, params) => {
         if (method === 'thread/start' || method === 'thread/resume') {
           tid = method === 'thread/resume' ? String(params.threadId) : `t-${randomUUID()}`
+          devInstructions = typeof params.developerInstructions === 'string' ? params.developerInstructions : ''
           return { thread: { id: tid }, cwd, model: 'gpt-test-model', approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false } }
         }
         if (method === 'turn/start') {
           const turnId = `turn-${randomUUID()}`
-          const prompt = String(params.input?.[0]?.text ?? '')
-          if (prompt.includes('你是专职的「代码审查 Agent」')) {
+          if (devInstructions.includes('你是专职的「代码审查 Agent」')) {
             markReviewTurnStarted()
             releaseReview = () => {
               onMessage({ method: 'item/completed', params: { threadId: tid, turnId, item: { type: 'agentMessage', text: JSON.stringify({ verdict: 'pass', summary: '基于旧版本审查通过', findings: [] }) } } })
@@ -777,8 +789,8 @@ test('[P1-2] 审查或执行期间修改任务需求后，过期结果保留展�
 })
 
 test('[P1-3] 自动事件动作严格限定在本轮任务内，跨任务移卡与评论被拦截；人工对话可跨任务调度', async () => {
-  const env = await setupEnv(({ prompt }) => {
-    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+  const env = await setupEnv(({ prompt, developerInstructions }) => {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
       return JSON.stringify({ verdict: 'pass', summary: 'KB-001 审查通过', findings: [] })
     }
     if (prompt.includes('专职代码审查 Agent 已完成审查')) {
@@ -822,8 +834,8 @@ test('[P1-3] 自动事件动作严格限定在本轮任务内，跨任务移卡�
 })
 
 test('[P2-4 & P2-5] 并发采纳同一提案不会重复建卡，并发启动同一任务代码审查严格防重', async () => {
-  const env = await setupEnv(({ prompt }) => {
-    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+  const env = await setupEnv(({ developerInstructions }) => {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
       return JSON.stringify({ verdict: 'pass', summary: '通过', findings: [] })
     }
     return JSON.stringify({
@@ -867,8 +879,8 @@ test('[P2-4 & P2-5] 并发采纳同一提案不会重复建卡，并发启动同
 })
 
 test('[P2-6] 开启 autoReviewOnInReview 后，主管对话送审与人工 PUT /api/board 送审均自动拉起审查', async () => {
-  const env = await setupEnv(({ prompt }) => {
-    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+  const env = await setupEnv(({ prompt, developerInstructions }) => {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
       return JSON.stringify({ verdict: 'pass', summary: '自动审查通过', findings: [] })
     }
     if (prompt.includes('专职代码审查 Agent 已完成审查')) {
@@ -941,8 +953,8 @@ test('[P2-6] 开启 autoReviewOnInReview 后，主管对话送审与人工 PUT /
 })
 
 test('[P2-7] 审查报告含 blocker/major 却返回 pass 时，服务端强制校正为 changes_requested', async () => {
-  const env = await setupEnv(({ prompt }) => {
-    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+  const env = await setupEnv(({ prompt, developerInstructions }) => {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
       return JSON.stringify({
         verdict: 'pass',
         summary: '模型误判为通过',
@@ -1093,8 +1105,8 @@ test('并发会话上限为 3、进行中最多 3 个、退出后冷却间隔再
     }
   }
 
-  const supervisorMock = createMockCodex(({ prompt }) => {
-    if (prompt.includes('你是专职的「代码审查 Agent」')) {
+  const supervisorMock = createMockCodex(({ developerInstructions }) => {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
       return JSON.stringify({ verdict: 'pass', summary: '不占执行名额的只读审查通过', findings: [] })
     }
     return JSON.stringify({ reply: '主管在线，不占执行名额。', actions: [], proposals: [] })
@@ -1204,5 +1216,166 @@ test('并发会话上限为 3、进行中最多 3 个、退出后冷却间隔再
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('主管会话指令通过 developerInstructions 传递，每轮消息不重复系统说明与全量看板，并同步只读快照目录', async () => {
+  const seenTurns: Array<{ method: string; prompt: string; developerInstructions?: string }> = []
+  const env = await setupEnv((ctx) => {
+    seenTurns.push({ method: ctx.method, prompt: ctx.prompt, developerInstructions: ctx.developerInstructions })
+    if (ctx.developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
+      return JSON.stringify({ verdict: 'pass', summary: '审查通过', findings: [] })
+    }
+    return JSON.stringify({ reply: '已收到', actions: [], proposals: [] })
+  })
+  try {
+    // 第 1 轮全局对话：thread/start 携带 developerInstructions，user prompt 极简且不含系统设定与全量看板
+    await env.supervisor.chat({ message: 'helo' })
+    await env.supervisor.waitIdle()
+
+    // 第 2 轮无变更对话：thread/resume 仍携带 developerInstructions，快照版本号保持一致
+    await env.supervisor.chat({ message: '再来一句' })
+    await env.supervisor.waitIdle()
+
+    assert.equal(seenTurns.length, 2)
+    assert.equal(seenTurns[0].method, 'thread/start')
+    assert.equal(seenTurns[1].method, 'thread/resume')
+    for (const turn of seenTurns) {
+      assert.match(turn.developerInstructions ?? '', /你是 Kanban 看板的全局「主管 Agent」/)
+      assert.match(turn.developerInstructions ?? '', /context\/board-summary\.json/)
+      assert.doesNotMatch(turn.prompt, /你是 Kanban 看板的全局「主管 Agent」/)
+      assert.doesNotMatch(turn.prompt, /【全部任务概览/)
+      assert.doesNotMatch(turn.prompt, /【当前看板项目】/)
+      assert.match(turn.prompt, /^\[看板快照: r\d+-[0-9a-f]{8}\]/)
+    }
+    const ver1 = /^\[看板快照: ([^\]]+)\]/.exec(seenTurns[0].prompt)?.[1]
+    const ver2 = /^\[看板快照: ([^\]]+)\]/.exec(seenTurns[1].prompt)?.[1]
+    assert.ok(ver1)
+    assert.equal(ver1, ver2)
+
+    // 校验只读快照文件内容完整
+    const contextDir = join(env.directory, 'supervisor', 'context')
+    const summary = JSON.parse(await readFile(join(contextDir, 'board-summary.json'), 'utf8'))
+    assert.equal(summary.snapshotVersion, ver1)
+    assert.equal(summary.taskCount, 2)
+    assert.equal(summary.projects[0].id, 'kanban')
+    assert.equal(summary.tasks[0].detailFile, 'context/tasks/KB-001.json')
+    const kb1Detail = JSON.parse(await readFile(join(contextDir, 'tasks', 'KB-001.json'), 'utf8'))
+    assert.equal(kb1Detail.id, 'KB-001')
+    assert.equal(kb1Detail.description, '请修改服务端登录校验逻辑并补充测试。')
+    assert.equal(kb1Detail.projectGitSummary, undefined)
+
+    // 第 3 轮聚焦任务对话：prompt 仅附带聚焦文件路径，聚焦任务 JSON 附带 projectGitSummary
+    await env.supervisor.chat({ message: '请分析这个任务', taskId: 'KB-001' })
+    await env.supervisor.waitIdle()
+    assert.match(seenTurns[2].prompt, /\[聚焦任务: KB-001 -> context\/tasks\/KB-001\.json\]/)
+    const kb1Focused = JSON.parse(await readFile(join(contextDir, 'tasks', 'KB-001.json'), 'utf8'))
+    assert.equal(typeof kb1Focused.projectGitSummary, 'string')
+    assert.ok(kb1Focused.projectGitSummary.length > 0)
+
+    // 删除任务后快照版本号更新，且已删除任务的旧快照文件被自动清理
+    await env.board.mutate(undefined, (draft) => {
+      draft.tasks = draft.tasks.filter((task) => task.id !== 'KB-002')
+    })
+    // 外部意外删除整个 context 目录后，下一轮可自动重建
+    await rm(contextDir, { recursive: true, force: true })
+    await env.supervisor.chat({ message: '确认任务列表已同步' })
+    await env.supervisor.waitIdle()
+
+    const ver4 = /^\[看板快照: ([^\]]+)\]/.exec(seenTurns[3].prompt)?.[1]
+    assert.ok(ver4 && ver4 !== ver1)
+    const rebuiltSummary = JSON.parse(await readFile(join(contextDir, 'board-summary.json'), 'utf8'))
+    assert.equal(rebuiltSummary.taskCount, 1)
+    const taskFiles = await readdir(join(contextDir, 'tasks'))
+    assert.deepEqual(taskFiles, ['KB-001.json'])
+
+    // 专职代码审查同样走 developerInstructions，不在 user prompt 中重复系统角色说明
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+    const reviewTurn = seenTurns.find((turn) => turn.developerInstructions?.includes('你是专职的「代码审查 Agent」'))
+    assert.ok(reviewTurn)
+    assert.doesNotMatch(reviewTurn.prompt, /你是专职的「代码审查 Agent」/)
+    assert.match(reviewTurn.prompt, /【待审查任务：KB-001/)
+  } finally {
+    await env.close()
+  }
+})
+
+test('快照边界保护：异常任务 ID 无法越出 context/tasks 目录，且排队期间删除聚焦任务不会崩溃', async () => {
+  const seenPrompts: string[] = []
+  let releaseFirstTurn!: () => void
+  let markFirstTurn!: () => void
+  const firstTurnStarted = new Promise<void>((resolve) => { markFirstTurn = resolve })
+
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-sup-ctx-edge-'))
+  const board = await BoardStore.open(directory)
+  const data = createDemoBoard()
+  data.projects = [{ ...data.projects[0], path: directory }]
+  data.tasks = [
+    { ...data.tasks[0], id: 'KB-001', projectId: 'kanban', status: 'todo', title: '常规任务' },
+    { ...data.tasks[1], id: '../escape-task', projectId: 'kanban', status: 'todo', title: '异常 ID 任务' },
+  ]
+  data.nextNumber = 3
+  await board.replace(0, data)
+
+  let turnIndex = 0
+  const connect: CodexConnector = async (cwd, onMessage) => {
+    let tid = ''
+    return {
+      request: async (method, params) => {
+        if (method === 'thread/start' || method === 'thread/resume') {
+          tid = method === 'thread/resume' ? String(params.threadId) : 'edge-thread'
+          return { thread: { id: tid }, cwd, model: 'gpt-test-model', approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false } }
+        }
+        if (method === 'turn/start') {
+          const current = ++turnIndex
+          const turnId = `edge-turn-${current}`
+          seenPrompts.push(String(params.input?.[0]?.text ?? ''))
+          const finish = () => {
+            onMessage({ method: 'item/completed', params: { threadId: tid, turnId, item: { type: 'agentMessage', text: JSON.stringify({ reply: `第 ${current} 轮完成`, actions: [], proposals: [] }) } } })
+            onMessage({ method: 'turn/completed', params: { threadId: tid, turn: { id: turnId, status: 'completed' } } })
+          }
+          if (current === 1) {
+            markFirstTurn()
+            releaseFirstTurn = finish
+          } else {
+            setTimeout(finish, 10)
+          }
+          return { turn: { id: turnId } }
+        }
+        return {}
+      },
+      respond: () => {}, reject: () => {}, close: async () => {},
+    }
+  }
+
+  const supervisor = await SupervisorService.open(directory, board, { connect, turnTimeoutMs: 5000 })
+  try {
+    // 发起第 1 轮占位，并排队一条聚焦 KB-001 的第 2 轮对话，随后在第 2 轮开始前删掉 KB-001
+    await supervisor.chat({ message: '第一轮占位' })
+    await firstTurnStarted
+    await supervisor.chat({ message: '分析即将被删除的任务', taskId: 'KB-001' })
+    await board.mutate(undefined, (draft) => {
+      draft.tasks = draft.tasks.filter((task) => task.id !== 'KB-001')
+    })
+    releaseFirstTurn()
+    await supervisor.waitIdle()
+
+    assert.equal(seenPrompts.length, 2)
+    assert.match(seenPrompts[1], /\[聚焦任务: KB-001（当前台账中未找到该任务）\]/)
+
+    // 异常任务 ID 被哈希到安全文件名，未逃逸出 context/tasks 目录
+    const tasksDir = join(directory, 'supervisor', 'context', 'tasks')
+    const files = await readdir(tasksDir)
+    assert.equal(files.length, 1)
+    assert.match(files[0], /^task-[0-9a-f]{16}\.json$/)
+    const summary = JSON.parse(await readFile(join(directory, 'supervisor', 'context', 'board-summary.json'), 'utf8'))
+    assert.equal(summary.tasks[0].id, '../escape-task')
+    assert.equal(summary.tasks[0].detailFile, `context/tasks/${files[0]}`)
+  } finally {
+    await supervisor.close()
+    await board.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 
 

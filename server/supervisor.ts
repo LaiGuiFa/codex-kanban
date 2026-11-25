@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, realpath, rename, stat, unlink } from 'node:fs/promises'
-import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, open, readdir, readFile, realpath, rename, stat, unlink } from 'node:fs/promises'
+import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
@@ -38,11 +38,53 @@ const MAX_REVIEWS = 50
 const MAX_OUTPUT = 64_000
 const TURN_TIMEOUT_MS = 5 * 60_000
 const SUPERVISOR_SOURCE = { kind: 'agent' as const, id: 'supervisor', label: '主管' }
+const CONTEXT_DIR_NAME = 'context'
+const CONTEXT_TASKS_DIR_NAME = 'tasks'
+const CONTEXT_SUMMARY_REL = `${CONTEXT_DIR_NAME}/board-summary.json`
+const SAFE_TASK_ID_RE = /^[A-Za-z0-9._-]+$/
 
 const samePath = (a: string, b: string) =>
   process.platform === 'win32' ? normalize(a).toLowerCase() === normalize(b).toLowerCase() : normalize(a) === normalize(b)
 const messageText = (error: unknown) => (error instanceof Error ? error.message.slice(0, 2000) : '主管服务操作失败。')
 const statusLabel = (status: Status) => STATUSES.find((entry) => entry.id === status)?.label ?? status
+const shortSha256 = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 8)
+const isPathInside = (parentDir: string, targetPath: string) => {
+  const rel = relative(resolve(parentDir), resolve(targetPath))
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+function safeTaskFileName(taskId: string, usedNames: Set<string>): string {
+  const normalizedKey = (name: string) => (process.platform === 'win32' ? name.toLowerCase() : name)
+  if (SAFE_TASK_ID_RE.test(taskId) && taskId !== '.' && taskId !== '..') {
+    const direct = `${taskId}.json`
+    const key = normalizedKey(direct)
+    if (!usedNames.has(key)) {
+      usedNames.add(key)
+      return direct
+    }
+  }
+  const hashed = `task-${createHash('sha256').update(taskId).digest('hex').slice(0, 16)}.json`
+  usedNames.add(normalizedKey(hashed))
+  return hashed
+}
+
+async function writeJsonAtomic(filePath: string, payload: string): Promise<void> {
+  const temporary = `${filePath}.${randomUUID()}.tmp`
+  try {
+    const file = await open(temporary, 'wx', 0o600)
+    try {
+      await file.writeFile(payload, 'utf8')
+      await file.sync()
+    } finally {
+      await file.close()
+    }
+    await rename(temporary, filePath)
+  } finally {
+    await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+  }
+}
 
 const promptShortcutSchema = z.object({
   title: z.string().trim().min(1, '请输入提示词标题。').max(MAX_SUPERVISOR_PROMPT_TITLE, `标题不能超过 ${MAX_SUPERVISOR_PROMPT_TITLE} 个字。`),
@@ -219,7 +261,15 @@ const SUPERVISOR_SYSTEM_INSTRUCTIONS = [
   '2. 你永远不能将任务标记为「已完成 (done)」，最终验收和完成归人工专属。',
   '3. 你永远不能悄悄覆写任务原始描述或验收清单；如需优化需求/验收清单或拆分新任务，请通过 proposals 给出提案，等待人工一键采纳。',
   '4. 只有你负责移卡：执行 Agent 只干活，审查 Agent 只做只读代码审查。「进行中 (in_progress)」仅代表正在执行的任务且全局最多 3 个；所有被打回、中断或暂停执行的任务都必须退回「待办 (todo)」排队，不可直接塞进「进行中」。',
-  '5. 必须且仅输出一个合法的 JSON 对象（可用 ```json 代码块包裹），不要输出多余解释；字段结构：',
+  '5. 看板只读快照位置与按需读取规则（所有路径均相对于当前只读工作目录）：',
+  `   - \`${CONTEXT_SUMMARY_REL}\`：当前全部项目列表（含 id、name、path）与全部任务精简索引（含状态、紧急度、验收进度、最近执行/审查状态、返工次数及 detailFile 路径）。`,
+  `   - \`${CONTEXT_DIR_NAME}/${CONTEXT_TASKS_DIR_NAME}/<文件名>.json\`：单个任务的完整描述、验收清单、最近动态、最近执行与代码审查摘要（当本轮聚焦该任务时还包含 projectGitSummary）。`,
+  '   - 服务端会在每轮对话前刷新上述只读快照并在消息开头提供 `[看板快照: <版本>]`；若本轮聚焦了具体任务，还会提供 `[聚焦任务: <任务ID> -> <文件路径>]`。',
+  '   - 若用户消息无需看板状态（例如打招呼、连通性测试、纯概念咨询），不要读取任何文件，直接按 JSON 格式回复。',
+  '   - 若涉及查询项目 ID、任务列表、任务状态、任务详情，或执行移卡/建卡/优化提案：只要尚未读取过本轮 `[看板快照]` 对应版本，就必须先只读查看最新快照文件，严禁凭旧记忆或猜测编造 projectId、taskId 或状态。',
+  '   - 若本轮为自动事件（run_completed / review_completed），核心事实已随消息提供，可直接研判，仅在确需核对其他任务时再读快照。',
+  '6. 人工对话处理原则：若用户要求移动卡片且符合边界，可在 actions 中执行；若用户要求优化任务描述/验收清单或拆分/创建新任务，请放在 proposals 中供用户一键采纳。',
+  '7. 必须且仅输出一个合法的 JSON 对象（可用 ```json 代码块包裹），不要输出多余解释；字段结构：',
   '{',
   '  "reply": "给用户看的简洁中文回复/播报（必填）",',
   '  "needsAttention": true/false（是否需要人工关注或拍板，可选）,',
@@ -267,6 +317,8 @@ export class SupervisorService {
   private activeReason?: string
   private closing = false
   private turnTimeoutMs: number
+  private lastSyncedSummaryHash?: string
+  private lastSyncedTaskHashes = new Map<string, string>()
 
   private constructor(
     directory: string,
@@ -728,6 +780,7 @@ export class SupervisorService {
           model: this.state.config.model,
           resumeThreadId: this.state.threadId,
           allowFallbackToNewThread: true,
+          developerInstructions: SUPERVISOR_SYSTEM_INSTRUCTIONS,
           prompt: prepared.prompt,
         })
         if (this.closing) return
@@ -805,6 +858,7 @@ export class SupervisorService {
         cwd,
         model: this.state.config.reviewerModel,
         allowFallbackToNewThread: false,
+        developerInstructions: REVIEWER_SYSTEM_INSTRUCTIONS,
         prompt,
       })
       const parsedRaw = extractJsonObject(result.output)
@@ -916,6 +970,7 @@ export class SupervisorService {
     model: string
     resumeThreadId?: string
     allowFallbackToNewThread: boolean
+    developerInstructions: string
     prompt: string
   }): Promise<{ threadId: string; effectiveModel: string; output: string }> {
     let rpc: CodexConnection | undefined
@@ -981,6 +1036,7 @@ export class SupervisorService {
         approvalPolicy: 'never',
         approvalsReviewer: 'user',
         sandbox: 'read-only',
+        developerInstructions: options.developerInstructions,
         config: {
           'sandbox_workspace_write.network_access': false,
           'sandbox_workspace_write.writable_roots': [],
@@ -1200,67 +1256,193 @@ export class SupervisorService {
     }
   }
 
-  private formatBoardDigest(): string {
+  private async syncSupervisorContext(options: {
+    focusedTaskId?: string
+    precomputedGitSummary?: { taskId: string; summary: string }
+  } = {}): Promise<{ snapshotVersion: string; focusedTaskFile?: string }> {
     const board = this.board.snapshot()
+    const boardRevision = board.revision ?? 0
     const runs = this.codex?.listAll() ?? []
     const latestRunByTask = new Map<string, CodexRun>()
     for (const run of runs) if (!latestRunByTask.has(run.taskId)) latestRunByTask.set(run.taskId, run)
     const latestReviewByTask = new Map<string, CodeReviewRun>()
     for (const review of this.state.reviews) if (!latestReviewByTask.has(review.taskId)) latestReviewByTask.set(review.taskId, review)
 
-    const projectsText = board.projects.map((project) => `- ${project.id}（${project.name}）目录：${project.path || '未设置'}`).join('\n') || '无项目'
-    const tasksText = board.tasks.map((task) => {
+    let focusedGitSummary: string | undefined
+    if (options.precomputedGitSummary) {
+      focusedGitSummary = options.precomputedGitSummary.summary
+    } else if (options.focusedTaskId) {
+      const focusedTask = board.tasks.find((entry) => entry.id === options.focusedTaskId)
+      const focusedProject = focusedTask ? taskProject(focusedTask, board.projects) : undefined
+      if (focusedTask) focusedGitSummary = await this.safeGitSummary(focusedProject?.path)
+    }
+
+    const gitSummaryTaskId = options.precomputedGitSummary?.taskId ?? options.focusedTaskId
+    const usedFileNames = new Set<string>()
+    const projects = board.projects.map((project) => ({
+      id: project.id,
+      name: project.name,
+      path: project.path || null,
+    }))
+
+    const taskSummaries: Array<Record<string, unknown>> = []
+    const taskDetailRecords: Array<{ taskId: string; fileName: string; relativePath: string; body: Record<string, unknown> }> = []
+    let focusedTaskFile: string | undefined
+
+    for (const task of board.tasks) {
+      const project = taskProject(task, board.projects)
       const run = latestRunByTask.get(task.id)
       const review = latestReviewByTask.get(task.id)
       const checked = task.checklist.filter((item) => item.checked).length
-      const rework = this.state.reworkCounts[task.id] ?? 0
-      return [
-        `- [${task.id}] ${task.title}`,
-        `项目=${task.projectId} 状态=${task.status}(${statusLabel(task.status)}) 紧急=${task.urgency} 验收=${checked}/${task.checklist.length}`,
-        run ? `最近执行=${run.status}(${run.requested.permission})` : '尚无执行记录',
-        review ? `最近审查=${review.status}${review.report ? `:${review.report.verdict}` : ''}` : '',
-        rework ? `已退回返工=${rework}次` : '',
-      ].filter(Boolean).join(' | ')
-    }).join('\n') || '暂无任务'
+      const reworkCount = this.state.reworkCounts[task.id] ?? 0
+      const fileName = safeTaskFileName(task.id, usedFileNames)
+      const relativePath = `${CONTEXT_DIR_NAME}/${CONTEXT_TASKS_DIR_NAME}/${fileName}`
+      if (options.focusedTaskId && task.id === options.focusedTaskId) focusedTaskFile = relativePath
 
-    return `【当前看板项目】\n${projectsText}\n\n【全部任务概览（共 ${board.tasks.length} 项）】\n${tasksText}`
-  }
+      taskSummaries.push({
+        id: task.id,
+        title: task.title,
+        projectId: task.projectId,
+        status: task.status,
+        statusLabel: statusLabel(task.status),
+        urgency: task.urgency,
+        modelId: task.modelId,
+        version: task.version ?? 1,
+        checklistDone: checked,
+        checklistTotal: task.checklist.length,
+        latestRun: run ? { id: run.id, status: run.status, permission: run.requested.permission, updatedAt: run.updatedAt } : null,
+        latestReview: review ? { id: review.id, status: review.status, verdict: review.report?.verdict ?? null, updatedAt: review.updatedAt } : null,
+        reworkCount,
+        detailFile: relativePath,
+      })
 
-  private async formatFocusedTask(taskId: string): Promise<string> {
-    const board = this.board.snapshot()
-    const task = board.tasks.find((entry) => entry.id === taskId)
-    if (!task) return ''
-    const project = taskProject(task, board.projects)
-    const runs = this.codex?.list(taskId) ?? []
-    const latestRun = runs[0]
-    const latestReview = this.state.reviews.find((entry) => entry.taskId === taskId)
-    const gitSummary = await this.safeGitSummary(project?.path)
-    return [
-      `【聚焦任务详情：${task.id}】`,
-      `标题：${task.title}`,
-      `项目：${project?.name ?? task.projectId}（ID=${task.projectId}，目录=${project?.path || '未设置'}）`,
-      `当前状态：${task.status}（${statusLabel(task.status)}） | 紧急程度：${task.urgency} | 模型：${task.modelId}`,
-      `描述：\n${task.description || '（未填写）'}`,
-      `验收清单：\n${task.checklist.map((item, idx) => `${idx + 1}. [${item.checked ? 'x' : ' '}] ${item.text}`).join('\n') || '（无）'}`,
-      `最近动态：\n${task.activity.slice(-8).map((ev) => `- [${ev.kind}] ${ev.text}`).join('\n') || '（无）'}`,
-      `项目 Git 现状：\n${gitSummary}`,
-      latestRun ? `最近一次执行（${latestRun.status}，权限 ${latestRun.requested.permission}）：\n${(latestRun.output || latestRun.error || '无输出').slice(0, 4000)}` : '',
-      latestReview?.report ? `最近一次代码审查（${latestReview.report.verdict}）：\n${JSON.stringify(latestReview.report, null, 2).slice(0, 4000)}` : '',
-    ].filter(Boolean).join('\n\n')
+      const detailBody: Record<string, unknown> = {
+        id: task.id,
+        title: task.title,
+        projectId: task.projectId,
+        projectName: project?.name ?? task.projectId,
+        projectPath: project?.path || null,
+        status: task.status,
+        statusLabel: statusLabel(task.status),
+        urgency: task.urgency,
+        modelId: task.modelId,
+        version: task.version ?? 1,
+        description: task.description,
+        checklist: task.checklist.map((item) => ({ text: item.text, checked: item.checked })),
+        recentActivity: task.activity.slice(-12).map((ev) => ({
+          kind: ev.kind,
+          text: ev.text.slice(0, 1000),
+          createdAt: ev.createdAt,
+          ...(ev.source ? { source: ev.source.label } : {}),
+        })),
+        reworkCount,
+        latestRun: run ? {
+          id: run.id,
+          status: run.status,
+          permission: run.requested.permission,
+          approval: run.requested.approval,
+          updatedAt: run.updatedAt,
+          ...(run.error ? { error: run.error.slice(0, 1000) } : {}),
+          outputExcerpt: (run.output || '').slice(0, 4000),
+        } : null,
+        latestReview: review ? {
+          id: review.id,
+          status: review.status,
+          updatedAt: review.updatedAt,
+          ...(review.error ? { error: review.error.slice(0, 1000) } : {}),
+          report: review.report ? {
+            verdict: review.report.verdict,
+            summary: review.report.summary.slice(0, 2000),
+            findings: review.report.findings.slice(0, 30).map((item) => ({
+              severity: item.severity,
+              ...(item.file ? { file: item.file } : {}),
+              ...(item.line ? { line: item.line } : {}),
+              issue: item.issue.slice(0, 1000),
+              suggestion: item.suggestion.slice(0, 1000),
+            })),
+            ...(review.report.verificationNotes ? { verificationNotes: review.report.verificationNotes.slice(0, 2000) } : {}),
+          } : null,
+        } : null,
+      }
+      if (gitSummaryTaskId && task.id === gitSummaryTaskId && focusedGitSummary !== undefined) {
+        detailBody.projectGitSummary = focusedGitSummary
+      }
+
+      taskDetailRecords.push({ taskId: task.id, fileName, relativePath, body: detailBody })
+    }
+
+    const fingerprintInput = JSON.stringify({
+      boardRevision,
+      projects,
+      tasks: taskSummaries,
+      details: taskDetailRecords.map((record) => ({ fileName: record.fileName, body: record.body })),
+    })
+    const snapshotVersion = `r${boardRevision}-${shortSha256(fingerprintInput)}`
+    if (this.closing) return { snapshotVersion, focusedTaskFile }
+
+    const contextDir = join(this.directory, CONTEXT_DIR_NAME)
+    const tasksDir = join(contextDir, CONTEXT_TASKS_DIR_NAME)
+    const summaryPath = join(contextDir, 'board-summary.json')
+    await mkdir(tasksDir, { recursive: true })
+
+    const summaryExists = await stat(summaryPath).then((entry) => entry.isFile()).catch(() => false)
+    const existingTaskFiles = new Set(await readdir(tasksDir).catch(() => [] as string[]))
+    if (!summaryExists) {
+      this.lastSyncedSummaryHash = undefined
+      this.lastSyncedTaskHashes.clear()
+    }
+
+    const expectedFileNames = new Set<string>()
+    for (const record of taskDetailRecords) {
+      expectedFileNames.add(record.fileName)
+      const targetPath = resolve(tasksDir, record.fileName)
+      if (!isPathInside(tasksDir, targetPath)) {
+        throw new Error(`任务快照路径越界：${record.taskId}`)
+      }
+      const serialized = JSON.stringify(record.body, null, 2)
+      const hash = shortSha256(serialized)
+      if (!existingTaskFiles.has(record.fileName) || this.lastSyncedTaskHashes.get(record.fileName) !== hash) {
+        await writeJsonAtomic(targetPath, serialized)
+        this.lastSyncedTaskHashes.set(record.fileName, hash)
+      }
+    }
+
+    for (const existing of existingTaskFiles) {
+      if (expectedFileNames.has(existing)) continue
+      const stalePath = resolve(tasksDir, existing)
+      if (!isPathInside(tasksDir, stalePath)) continue
+      await unlink(stalePath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+      })
+      this.lastSyncedTaskHashes.delete(existing)
+    }
+
+    const summarySerialized = JSON.stringify({
+      snapshotVersion,
+      boardRevision,
+      taskCount: taskSummaries.length,
+      projects,
+      tasks: taskSummaries,
+    }, null, 2)
+    const summaryHash = shortSha256(summarySerialized)
+    if (!summaryExists || this.lastSyncedSummaryHash !== summaryHash) {
+      await writeJsonAtomic(summaryPath, summarySerialized)
+      this.lastSyncedSummaryHash = summaryHash
+    }
+
+    return { snapshotVersion, focusedTaskFile }
   }
 
   private async buildChatPrompt(userMessage: string, taskId?: string): Promise<string> {
-    const focused = taskId ? await this.formatFocusedTask(taskId) : ''
-    return [
-      SUPERVISOR_SYSTEM_INSTRUCTIONS,
-      '',
-      this.formatBoardDigest(),
-      focused ? `\n${focused}` : '',
-      '',
-      `【用户发给主管的消息】\n${userMessage}`,
-      '',
-      '请根据当前全局看板情况回复用户。若用户要求移动卡片且符合边界，可在 actions 中执行；若用户要求优化任务描述/验收清单或拆分/创建新任务，请放在 proposals 中供用户一键采纳。',
-    ].filter(Boolean).join('\n')
+    const context = await this.syncSupervisorContext({ focusedTaskId: taskId })
+    const lines = [`[看板快照: ${context.snapshotVersion}]`]
+    if (taskId && context.focusedTaskFile) {
+      lines.push(`[聚焦任务: ${taskId} -> ${context.focusedTaskFile}]`)
+    } else if (taskId) {
+      lines.push(`[聚焦任务: ${taskId}（当前台账中未找到该任务）]`)
+    }
+    lines.push('', '【用户消息】', userMessage)
+    return lines.join('\n')
   }
 
   private async buildRunCompletedPrompt(run: CodexRun): Promise<string> {
@@ -1268,9 +1450,12 @@ export class SupervisorService {
     const task = board.tasks.find((entry) => entry.id === run.taskId)
     const project = task ? taskProject(task, board.projects) : undefined
     const gitSummary = await this.safeGitSummary(project?.path ?? run.cwd)
+    const context = await this.syncSupervisorContext({
+      precomputedGitSummary: { taskId: run.taskId, summary: gitSummary },
+    })
     const reworkCount = this.state.reworkCounts[run.taskId] ?? 0
     return [
-      SUPERVISOR_SYSTEM_INSTRUCTIONS,
+      `[看板快照: ${context.snapshotVersion}]`,
       '',
       `【自动事件触发：任务执行已结束（run_completed）】`,
       `任务：${run.taskId}（${task?.title ?? run.title}）`,
@@ -1325,8 +1510,6 @@ export class SupervisorService {
     }
 
     return [
-      REVIEWER_SYSTEM_INSTRUCTIONS,
-      '',
       `【待审查任务：${task.id} ${task.title}】`,
       `项目目录：${cwd}`,
       `任务需求：\n${task.description || '（未填写）'}`,
@@ -1339,6 +1522,7 @@ export class SupervisorService {
   }
 
   private async buildReviewCompletedPrompt(review: CodeReviewRun): Promise<string> {
+    const context = await this.syncSupervisorContext({})
     const board = this.board.snapshot()
     const task = board.tasks.find((entry) => entry.id === review.taskId)
     const reworkCount = this.state.reworkCounts[review.taskId] ?? 0
@@ -1346,7 +1530,7 @@ export class SupervisorService {
     const reachedLimit = nextReworkCount >= this.state.config.maxReworkCycles
 
     return [
-      SUPERVISOR_SYSTEM_INSTRUCTIONS,
+      `[看板快照: ${context.snapshotVersion}]`,
       '',
       `【自动事件触发：专职代码审查 Agent 已完成审查（review_completed）】`,
       `任务：${review.taskId}（${task?.title ?? review.title}）`,
