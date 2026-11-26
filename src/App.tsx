@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import {
   ArrowDown,
   ArrowDownWideNarrow,
@@ -15,6 +15,7 @@ import {
   Clock3,
   Code2,
   Columns3,
+  FileSearch,
   FileText,
   Folder,
   FolderOpen,
@@ -24,16 +25,20 @@ import {
   LayoutGrid,
   List,
   ListChecks,
+  Lock,
   MessageSquare,
   Monitor,
   PanelLeftClose,
   PanelLeftOpen,
+  Paperclip,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -48,6 +53,7 @@ import {
   MAX_CHECKLIST_ITEMS,
   MAX_CHECKLIST_TEXT,
   MAX_COMMENT_TEXT,
+  MAX_TASK_ATTACHMENTS,
   TASK_DECISIONS,
   taskWithActivity,
   isTaskProjectLocked,
@@ -65,9 +71,9 @@ import { AgentSettings } from './AgentSettings'
 import { BrowserSettings, OneTimeKeyPairing } from './BrowserSettings'
 import { Attachments } from './Attachments'
 import { GitDiff } from './GitDiff'
-import { CodexPanel } from './CodexPanel'
+import { CodexPanel, type CodexStatusSummary } from './CodexPanel'
 import { SupervisorDrawer, SupervisorPromptForm } from './SupervisorDrawer'
-import { ReviewPanel } from './ReviewPanel'
+import { ReviewPanel, type ReviewStatusSummary } from './ReviewPanel'
 import type { CodexModel, CodexQueueSnapshot } from './codex-types'
 import type { SupervisorState } from './supervisor-types'
 
@@ -122,6 +128,9 @@ function ProjectDot({ project }: { project?: Project }) {
 function Modal({
   children,
   title,
+  subtitle,
+  headerMeta,
+  headerActions,
   onClose,
   className = '',
   feedback,
@@ -129,6 +138,9 @@ function Modal({
 }: {
   children: ReactNode
   title: string
+  subtitle?: string
+  headerMeta?: ReactNode
+  headerActions?: ReactNode
   onClose: () => void
   className?: string
   feedback?: string
@@ -141,7 +153,10 @@ function Modal({
   useEffect(() => {
     const dialog = ref.current!
     dialog.showModal()
-    dialog.querySelector<HTMLInputElement>('input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"])')?.focus()
+    const target =
+      dialog.querySelector<HTMLElement>('[data-autofocus]') ??
+      dialog.querySelector<HTMLInputElement>('input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"]):not([type="file"])')
+    target?.focus()
     return () => dialog.close()
   }, [])
   return (
@@ -161,13 +176,17 @@ function Modal({
       }}
     >
       <header className="modal-header">
-        <div>
-          <div className="eyebrow">KANBAN WORKSPACE</div>
+        <div className="modal-header-main">
+          {headerMeta && <div className="modal-header-meta">{headerMeta}</div>}
           <h2 id={titleId}>{title}</h2>
+          {subtitle && <p className="modal-subtitle">{subtitle}</p>}
         </div>
-        <button className="icon-button close-button" aria-label="关闭弹窗" onClick={onClose} disabled={saving}>
-          <X size={20} />
-        </button>
+        <div className="modal-header-actions">
+          {headerActions}
+          <button type="button" className="icon-button close-button" aria-label="关闭弹窗" onClick={onClose} disabled={saving}>
+            <X size={18} />
+          </button>
+        </div>
       </header>
       {feedback && (
         <div className="modal-feedback" role="alert">
@@ -176,7 +195,7 @@ function Modal({
       )}
       {unavailable && (
         <div className="modal-feedback">
-          <button className="button secondary" onClick={async () => {
+          <button type="button" className="button secondary" onClick={async () => {
             const text = Array.from(ref.current?.querySelectorAll('textarea') ?? []).map((input) => input.value).filter(Boolean).join('\n\n')
             try { await navigator.clipboard.writeText(text); setCopyMessage(text ? '草稿已复制' : '没有未提交的文字草稿') }
             catch { setCopyMessage('无法写入剪贴板；请保留此窗口并使用鼠标选择草稿。') }
@@ -225,12 +244,23 @@ function TaskForm({
     checklist: task?.checklist.map((item) => ({ ...item })) ?? [],
     attachments: task?.attachments?.map((file) => ({ ...file })) ?? [],
   }))
+  const [checklistOpen, setChecklistOpen] = useState(() => (task?.checklist.length ?? 0) > 0)
+  const [attachmentsOpen, setAttachmentsOpen] = useState(() => (task?.attachments?.length ?? 0) > 0)
   const [error, setError] = useState('')
   const form = useRef<HTMLFormElement>(null)
   const lockedProject = task && isTaskProjectLocked(task) ? taskProject(task, projects) : undefined
+  const selectedProject = lockedProject ?? projects.find((p) => p.id === draft.projectId)
+  const targetStatus = STATUSES.find((s) => s.id === initialStatus)!
+  const TargetStatusIcon = STATUS_ICONS[initialStatus]
+
   const set = <K extends keyof TaskDraft>(key: K, value: TaskDraft[K]) => {
     setDraft((d) => ({ ...d, [key]: value }))
     setError('')
+  }
+  const addChecklistItem = () => {
+    if (draft.checklist.length >= MAX_CHECKLIST_ITEMS) return
+    setChecklistOpen(true)
+    set('checklist', [...draft.checklist, { id: crypto.randomUUID(), text: '', checked: false }])
   }
   const submit = (status: Status) => {
     if (!form.current?.reportValidity()) return
@@ -239,6 +269,7 @@ function TaskForm({
       return
     }
     if (draft.checklist.some((item) => !item.text.trim())) {
+      setChecklistOpen(true)
       setError('验收条件不能为空，请填写内容或移除空白项。')
       return
     }
@@ -249,15 +280,26 @@ function TaskForm({
       checklist: draft.checklist.map((item) => ({ ...item, text: item.text.trim() })),
     }, status)
   }
+
   return (
     <Modal
       title={task ? '编辑任务' : '新建任务'}
+      headerMeta={
+        <>
+          {task && <span className="task-id-chip">{task.id}</span>}
+          <span className="status-pill" style={{ color: targetStatus.color }}>
+            <TargetStatusIcon size={12} />
+            {task ? targetStatus.label : `将放入「${targetStatus.label}」`}
+          </span>
+        </>
+      }
       onClose={onClose}
       className="task-modal"
       feedback={feedback}
     >
       <form
         ref={form}
+        className="modal-form"
         onSubmit={(e) => {
           e.preventDefault()
           submit(initialStatus)
@@ -269,175 +311,267 @@ function TaskForm({
           }
         }}
       >
-        <div className="modal-body">
-          <p className="modal-intro">把想法变成清晰的下一步。</p>
-          <div className="form-grid">
-            <label className="field">
+        <div className="task-form-layout">
+          {/* 左侧：核心任务内容 + 可按需展开的补充项 */}
+          <div className="task-form-main">
+            <label className="field task-title-field">
               <span>
-                <Folder size={14} />
-                所属项目 <em>*</em>
+                任务标题 <em>*</em>
+                <small>{draft.title.length}/100</small>
               </span>
-              <div className="select-wrap">
-                <select required disabled={!!lockedProject} value={draft.projectId} onChange={(e) => set('projectId', e.target.value)}>
-                  {(lockedProject ? [lockedProject] : projects).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown size={14} />
-              </div>
-              {lockedProject && <span className="field-caption">已开始任务的项目信息已锁定。目录：{lockedProject.path || '未设置项目目录'}</span>}
+              <input
+                data-autofocus
+                autoFocus
+                required
+                maxLength={100}
+                placeholder="一句话说清要做什么，例如：实现项目筛选功能"
+                value={draft.title}
+                onChange={(e) => set('title', e.target.value)}
+              />
             </label>
-            <label className="field">
-              <span className="field-label-row">
-                <span className="field-label-main">
-                  <Sparkles size={14} />
-                  执行模型
-                </span>
+
+            <label className="field task-desc-field">
+              <span>
+                任务描述 <small>选填 · {draft.description.length.toLocaleString()}/10,000</small>
+              </span>
+              <textarea
+                maxLength={10_000}
+                rows={7}
+                placeholder={'描述背景、目标、约束条件或预期结果…\n（简单任务可先留空，稍后再补充）'}
+                value={draft.description}
+                onChange={(e) => set('description', e.target.value)}
+              />
+            </label>
+
+            {/* 按性质分组的选填补充区：默认折叠，减少新建时的表单压力 */}
+            <div className="task-form-extras">
+              <section className={`collapsible-card ${checklistOpen ? 'is-open' : ''}`}>
                 <button
                   type="button"
-                  className="text-button model-refresh-button"
-                  disabled={modelsLoading}
-                  onClick={() => onRefreshModels(draft.projectId, true)}
+                  className="collapsible-trigger"
+                  aria-expanded={checklistOpen}
+                  onClick={() => {
+                    if (!checklistOpen && draft.checklist.length === 0) {
+                      addChecklistItem()
+                    } else {
+                      setChecklistOpen((open) => !open)
+                    }
+                  }}
                 >
-                  <RefreshCw size={12} />
-                  {modelsLoading ? '读取中…' : '刷新模型'}
+                  <span className="collapsible-title">
+                    <ListChecks size={15} />
+                    <strong>验收清单</strong>
+                    <span className="collapsible-badge">
+                      {draft.checklist.length > 0 ? `${draft.checklist.length}/${MAX_CHECKLIST_ITEMS}` : '选填'}
+                    </span>
+                  </span>
+                  <span className="collapsible-action">
+                    {!checklistOpen && draft.checklist.length === 0 ? '点击添加' : checklistOpen ? '收起' : '展开'}
+                    <ChevronDown size={14} />
+                  </span>
                 </button>
-              </span>
-              <div className="select-wrap">
-                <select value={draft.modelId} onChange={(e) => set('modelId', e.target.value)}>
-                  <option value="default">
-                    跟随 Codex 默认模型{codexModels.find((m) => m.isDefault) ? `（${codexModels.find((m) => m.isDefault)!.name}）` : ''}
-                  </option>
-                  {codexModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}{m.isDefault ? '（默认）' : ''}
-                    </option>
-                  ))}
-                  {draft.modelId !== 'default' && !codexModels.some((m) => m.id === draft.modelId) && (
-                    <option value={draft.modelId}>{modelLabel(draft.modelId, codexModels)}</option>
-                  )}
-                </select>
-                <ChevronDown size={14} />
-              </div>
-              {modelsLoading && codexModels.length === 0 && (
-                <span className="field-caption">正在从本机 Codex 读取可用模型…</span>
-              )}
-              {!modelsLoading && modelsError && (
-                <span className="field-caption">未读取到 Codex 模型：{modelsError}（可先选择跟随默认模型）</span>
-              )}
-            </label>
-          </div>
-          <label className="field">
-            <span>
-              任务标题 <em>*</em>
-              <small>{draft.title.length}/100</small>
-            </span>
-            <input
-              autoFocus
-              required
-              maxLength={100}
-              placeholder="例如：实现项目筛选功能"
-              value={draft.title}
-              onChange={(e) => set('title', e.target.value)}
-            />
-          </label>
-          <fieldset className="field urgency-field">
-            <legend>紧急程度</legend>
-            <div className="urgency-options">
-              {(['relaxed', 'normal', 'urgent'] as const).map((u) => (
-                <label key={u} className={draft.urgency === u ? 'selected' : ''}>
-                  <input
-                    type="radio"
-                    name="urgency"
-                    value={u}
-                    checked={draft.urgency === u}
-                    onChange={() => set('urgency', u)}
-                  />
-                  <UrgencyMark value={u} />
-                  {draft.urgency === u && <Check size={13} />}
-                </label>
-              ))}
-            </div>
-          </fieldset>
-          <label className="field">
-            <span>
-              任务描述 <small>选填</small>
-            </span>
-            <textarea
-              maxLength={10_000}
-              rows={6}
-              placeholder={'描述任务背景、具体要求和预期结果…\n\n清晰的描述，让执行更有方向。'}
-              value={draft.description}
-              onChange={(e) => set('description', e.target.value)}
-            />
-            <span className="field-caption">
-              <FileText size={12} />
-              支持多行文本<span>{draft.description.length.toLocaleString()}/10,000</span>
-            </span>
-          </label>
-          <fieldset className="checklist-editor">
-            <legend><ListChecks size={15} />验收清单 <small>{draft.checklist.length}/{MAX_CHECKLIST_ITEMS}</small></legend>
-            <p>写下完成条件，让审查和验收有据可依。修改已勾选条件会重置该项状态。</p>
-            {draft.checklist.map((item, index) => (
-              <div className="checklist-editor-row" key={item.id}>
-                <span className="checklist-number">{index + 1}</span>
-                <input
-                  aria-label={`验收条件 ${index + 1}`}
-                  required
-                  maxLength={MAX_CHECKLIST_TEXT}
-                  placeholder="例如：筛选结果与项目选择一致"
-                  value={item.text}
-                  onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault() }}
-                  onChange={(e) => set('checklist', draft.checklist.map((entry) => entry.id === item.id
-                    ? { ...entry, text: e.target.value, checked: false } : entry))}
-                />
+                {checklistOpen && (
+                  <div className="collapsible-body">
+                    <p className="collapsible-hint">写下完成标准，让审查和验收有据可依。修改已勾选项会重置状态。</p>
+                    {draft.checklist.map((item, index) => (
+                      <div className="checklist-editor-row" key={item.id}>
+                        <span className="checklist-number">{index + 1}</span>
+                        <input
+                          aria-label={`验收条件 ${index + 1}`}
+                          required
+                          maxLength={MAX_CHECKLIST_TEXT}
+                          placeholder="例如：筛选结果与项目选择一致"
+                          value={item.text}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              if (item.text.trim() && draft.checklist.length < MAX_CHECKLIST_ITEMS) addChecklistItem()
+                            }
+                          }}
+                          onChange={(e) => set('checklist', draft.checklist.map((entry) => entry.id === item.id
+                            ? { ...entry, text: e.target.value, checked: false } : entry))}
+                        />
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={`移除验收条件 ${index + 1}`}
+                          onClick={() => set('checklist', draft.checklist.filter((entry) => entry.id !== item.id))}
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    ))}
+                    <button
+                      className="checklist-add"
+                      type="button"
+                      disabled={draft.checklist.length >= MAX_CHECKLIST_ITEMS}
+                      onClick={addChecklistItem}
+                    >
+                      <Plus size={14} />添加验收条件
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              <section className={`collapsible-card ${attachmentsOpen ? 'is-open' : ''}`}>
                 <button
                   type="button"
-                  className="icon-button"
-                  aria-label={`移除验收条件 ${index + 1}`}
-                  onClick={() => set('checklist', draft.checklist.filter((entry) => entry.id !== item.id))}
-                ><X size={15} /></button>
-              </div>
-            ))}
-            <button
-              className="checklist-add"
-              type="button"
-              disabled={draft.checklist.length >= MAX_CHECKLIST_ITEMS}
-              onClick={() => set('checklist', [...draft.checklist, { id: crypto.randomUUID(), text: '', checked: false }])}
-            ><Plus size={14} />添加验收条件</button>
-          </fieldset>
-          <Attachments value={draft.attachments ?? []} onChange={(files) => set('attachments', files)} onBusyChange={onAttachmentBusy} />
-          <div className="form-notice">
-            <Monitor size={14} />
-            <span>当前为前端预览，模型选项仅作展示，创建任务不会启动执行。</span>
+                  className="collapsible-trigger"
+                  aria-expanded={attachmentsOpen}
+                  onClick={() => setAttachmentsOpen((open) => !open)}
+                >
+                  <span className="collapsible-title">
+                    <Paperclip size={15} />
+                    <strong>参考附件</strong>
+                    <span className="collapsible-badge">
+                      {(draft.attachments?.length ?? 0) > 0 ? `${draft.attachments!.length}/${MAX_TASK_ATTACHMENTS}` : '选填'}
+                    </span>
+                  </span>
+                  <span className="collapsible-action">
+                    {!attachmentsOpen && (draft.attachments?.length ?? 0) === 0 ? '上传文件' : attachmentsOpen ? '收起' : '展开'}
+                    <ChevronDown size={14} />
+                  </span>
+                </button>
+                {attachmentsOpen && (
+                  <div className="collapsible-body">
+                    <Attachments
+                      hideHeader
+                      value={draft.attachments ?? []}
+                      onChange={(files) => set('attachments', files)}
+                      onBusyChange={onAttachmentBusy}
+                    />
+                  </div>
+                )}
+              </section>
+            </div>
+
+            {error && (
+              <p className="form-error form-error-box" role="alert">
+                {error}
+              </p>
+            )}
           </div>
-          {error && (
-            <p className="form-error" role="alert">
-              {error}
-            </p>
-          )}
+
+          {/* 右侧：基础属性与执行配置 */}
+          <aside className="task-form-sidebar" aria-label="任务属性与配置">
+            <div className="sidebar-section-block">
+              <div className="sidebar-section-title">
+                <SlidersHorizontal size={13} />
+                <span>基础属性</span>
+              </div>
+
+              <label className="field">
+                <span>
+                  <span className="project-swatch" style={{ backgroundColor: selectedProject?.color ?? '#8b929a' }} />
+                  所属项目 <em>*</em>
+                </span>
+                <div className="select-wrap">
+                  <select required disabled={!!lockedProject} value={draft.projectId} onChange={(e) => set('projectId', e.target.value)}>
+                    {(lockedProject ? [lockedProject] : projects).map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
+                {lockedProject && (
+                  <span className="field-caption locked-caption">
+                    <Lock size={11} />
+                    已开始任务锁定原项目（{lockedProject.path || '未设置目录'}）
+                  </span>
+                )}
+              </label>
+
+              <fieldset className="field urgency-field">
+                <legend>紧急程度</legend>
+                <div className="urgency-options">
+                  {(['relaxed', 'normal', 'urgent'] as const).map((u) => (
+                    <label key={u} className={`urgency-option-${u} ${draft.urgency === u ? 'selected' : ''}`}>
+                      <input
+                        type="radio"
+                        name="urgency"
+                        value={u}
+                        checked={draft.urgency === u}
+                        onChange={() => set('urgency', u)}
+                      />
+                      <UrgencyMark value={u} />
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            </div>
+
+            <div className="sidebar-section-block">
+              <div className="sidebar-section-title">
+                <Sparkles size={13} />
+                <span>执行预设</span>
+              </div>
+
+              <label className="field">
+                <span className="field-label-row">
+                  <span className="field-label-main">默认执行模型</span>
+                  <button
+                    type="button"
+                    className="text-button model-refresh-button"
+                    disabled={modelsLoading}
+                    onClick={() => onRefreshModels(draft.projectId, true)}
+                  >
+                    <RefreshCw size={11} className={modelsLoading ? 'spin-icon' : ''} />
+                    {modelsLoading ? '读取中' : '刷新'}
+                  </button>
+                </span>
+                <div className="select-wrap">
+                  <select value={draft.modelId} onChange={(e) => set('modelId', e.target.value)}>
+                    <option value="default">
+                      跟随默认{codexModels.find((m) => m.isDefault) ? `（${codexModels.find((m) => m.isDefault)!.name}）` : ''}
+                    </option>
+                    {codexModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}{m.isDefault ? '（默认）' : ''}
+                      </option>
+                    ))}
+                    {draft.modelId !== 'default' && !codexModels.some((m) => m.id === draft.modelId) && (
+                      <option value={draft.modelId}>{modelLabel(draft.modelId, codexModels)}</option>
+                    )}
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
+                {modelsLoading && codexModels.length === 0 && (
+                  <span className="field-caption">正在从本机 Codex 读取模型…</span>
+                )}
+                {!modelsLoading && modelsError && (
+                  <span className="field-caption">模型读取失败：{modelsError}</span>
+                )}
+              </label>
+
+              <p className="sidebar-note">
+                创建仅保存任务卡片，不会自动启动执行；保存后可在详情页按需启动 Codex 或代码审查。
+              </p>
+            </div>
+          </aside>
         </div>
+
         <footer className="modal-footer">
           <span className="shortcut-hint">
-            <kbd>Ctrl</kbd> + <kbd>Enter</kbd> {task ? '保存' : '创建'}
+            <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 快速{task ? '保存' : '创建'}
           </span>
           <div className="footer-actions">
-            <button
-              className="button secondary"
-              type="button"
-              onClick={task ? onClose : () => submit('saved')}
-            >
-              {task ? (
-                '取消'
-              ) : (
-                <>
-                  <Inbox size={15} />
+            {task ? (
+              <button className="button secondary" type="button" onClick={onClose}>
+                取消
+              </button>
+            ) : (
+              <>
+                <button className="text-button footer-cancel-btn" type="button" onClick={onClose}>
+                  取消
+                </button>
+                <button className="button secondary" type="button" onClick={() => submit('saved')}>
+                  <Inbox size={14} />
                   保存任务
-                </>
-              )}
-            </button>
+                </button>
+              </>
+            )}
             <button className="button primary" type="submit">
               {task ? (
                 <>
@@ -446,7 +580,7 @@ function TaskForm({
                 </>
               ) : (
                 <>
-                  <Plus size={16} />
+                  <Plus size={15} />
                   创建任务
                 </>
               )}
@@ -542,55 +676,69 @@ function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: str
   const [commentsOnly, setCommentsOnly] = useState(false)
   const events = task.activity.filter((event) => !commentsOnly || event.kind === 'comment').slice().reverse()
   return (
-    <section className="detail-section" aria-label="评论与任务动态">
-      <div className="detail-section-heading">
-        <h4><MessageSquare size={15} />评论与动态</h4>
-        <div className="activity-filters" aria-label="动态筛选">
-          <button type="button" aria-pressed={!commentsOnly} onClick={() => setCommentsOnly(false)}>全部动态</button>
-          <button type="button" aria-pressed={commentsOnly} onClick={() => setCommentsOnly(true)}>仅评论</button>
-        </div>
+    <section className="discussion-workspace" aria-label="评论与任务动态">
+      <div className="detail-card">
+        <form className="comment-composer" aria-label="发表评论" onSubmit={async (e) => {
+          e.preventDefault()
+          if (!body.trim()) { setError('评论不能为空，请填写内容。'); return }
+          if (await onComment(body.trim())) { setBody(''); setError('') }
+        }}>
+          <label className="field">
+            <span>发表评论或补充说明<small>{body.length.toLocaleString()}/{MAX_COMMENT_TEXT.toLocaleString()}</small></span>
+            <textarea
+              rows={3}
+              maxLength={MAX_COMMENT_TEXT}
+              placeholder="追加需求、记录进展，或留下交接说明…"
+              value={body}
+              onChange={(e) => { setBody(e.target.value); setError('') }}
+            />
+          </label>
+          <div className="comment-composer-footer">
+            <span>评论和操作记录随任务保存在本机台账</span>
+            <button className="button primary compact-btn" type="submit"><Send size={13} />发表评论</button>
+          </div>
+          {error && <p className="form-error" role="alert">{error}</p>}
+        </form>
       </div>
-      <form className="comment-composer" aria-label="发表评论" onSubmit={async (e) => {
-        e.preventDefault()
-        if (!body.trim()) { setError('评论不能为空，请填写内容。'); return }
-        if (await onComment(body.trim())) { setBody(''); setError('') }
-      }}>
-        <label className="field">
-          <span>补充说明<small>{body.length.toLocaleString()}/{MAX_COMMENT_TEXT.toLocaleString()}</small></span>
-          <textarea
-            rows={3}
-            maxLength={MAX_COMMENT_TEXT}
-            placeholder="追加需求、记录进展，或留下交接说明…"
-            value={body}
-            onChange={(e) => { setBody(e.target.value); setError('') }}
-          />
-        </label>
-        <div className="comment-composer-footer">
-          <span>评论和操作记录随任务保存在本机台账。</span>
-          <button className="button secondary" type="submit"><Send size={13} />发表评论</button>
+
+      <div className="detail-card">
+        <div className="detail-card-header">
+          <div className="detail-card-title">
+            <MessageSquare size={15} />
+            <h4>历史记录</h4>
+            <span className="section-count-badge">{events.length}</span>
+          </div>
+          <div className="activity-filters" aria-label="动态筛选">
+            <button type="button" aria-pressed={!commentsOnly} onClick={() => setCommentsOnly(false)}>全部动态</button>
+            <button type="button" aria-pressed={commentsOnly} onClick={() => setCommentsOnly(true)}>仅评论</button>
+          </div>
         </div>
-        {error && <p className="form-error" role="alert">{error}</p>}
-      </form>
-      <ol className="activity-list" aria-label={commentsOnly ? '任务评论' : '任务动态'}>
-        {events.map((event) => (
-          <li key={event.id} className={event.kind === 'comment' ? 'activity-comment' : ''}>
-            <span className="activity-marker">{event.kind === 'comment' ? <MessageSquare size={12} /> : <Circle size={8} />}</span>
-            <div className="activity-content">
-              <div className="activity-meta">
-                <strong>{ACTIVITY_LABELS[event.kind]}{event.source?.kind === 'agent' ? ` · Agent ${event.source.label}` : ' · 人工/历史'}</strong>
-                <time dateTime={new Date(event.createdAt).toISOString()} title={new Date(event.createdAt).toLocaleString('zh-CN')}>
-                  {relativeTime(event.createdAt)}
-                </time>
-              </div>
-              <p>{event.text}</p>
-            </div>
-          </li>
-        ))}
-      </ol>
-      {events.length === 0 && <p className="detail-empty">{commentsOnly ? '还没有评论，留下第一条补充说明。' : '暂无历史记录，后续评论与操作将在这里显示。'}</p>}
+        {events.length > 0 ? (
+          <ol className="activity-list" aria-label={commentsOnly ? '任务评论' : '任务动态'}>
+            {events.map((event) => (
+              <li key={event.id} className={event.kind === 'comment' ? 'activity-comment' : ''}>
+                <span className="activity-marker">{event.kind === 'comment' ? <MessageSquare size={12} /> : <Circle size={8} />}</span>
+                <div className="activity-content">
+                  <div className="activity-meta">
+                    <strong>{ACTIVITY_LABELS[event.kind]}{event.source?.kind === 'agent' ? ` · Agent ${event.source.label}` : ' · 人工/历史'}</strong>
+                    <time dateTime={new Date(event.createdAt).toISOString()} title={new Date(event.createdAt).toLocaleString('zh-CN')}>
+                      {relativeTime(event.createdAt)}
+                    </time>
+                  </div>
+                  <p>{event.text}</p>
+                </div>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="detail-empty compact-empty">{commentsOnly ? '还没有评论，在上方留下第一条补充说明。' : '暂无历史记录，后续评论与操作将在这里显示。'}</p>
+        )}
+      </div>
     </section>
   )
 }
+
+type DetailTab = 'overview' | 'codex' | 'review' | 'discussion'
 
 function TaskDetail({
   task,
@@ -637,168 +785,388 @@ function TaskDetail({
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
-  const [codexActions, setCodexActions] = useState<HTMLDivElement | null>(null)
+  const [activeTab, setActiveTab] = useState<DetailTab>('overview')
+  const [codexSummary, setCodexSummary] = useState<CodexStatusSummary>({ count: 0, hasPendingApproval: false })
+  const [reviewSummary, setReviewSummary] = useState<ReviewStatusSummary>({ count: 0, running: false })
+  const handleCodexSummary = useCallback((summary: CodexStatusSummary) => setCodexSummary(summary), [])
+  const handleReviewSummary = useCallback((summary: ReviewStatusSummary) => setReviewSummary(summary), [])
+
   const status = STATUSES.find((s) => s.id === task.status)!
   const StatusIcon = STATUS_ICONS[task.status]
   const checked = task.checklist.filter((item) => item.checked).length
+  const totalChecklist = task.checklist.length
+  const checklistPct = totalChecklist > 0 ? Math.round((checked / totalChecklist) * 100) : 0
   const waiting = task.status === 'in_review' || task.status === 'in_acceptance'
+
+  const codexBadge = codexSummary.hasPendingApproval
+    ? { text: '待审批', tone: 'warn' }
+    : codexSummary.liveStatus === 'running' || codexSummary.liveStatus === 'starting'
+      ? { text: '执行中', tone: 'live' }
+      : codexSummary.liveStatus === 'queued'
+        ? { text: '排队中', tone: 'warn' }
+        : codexSummary.count > 0
+          ? { text: String(codexSummary.count), tone: 'neutral' }
+          : null
+
+  const reviewBadge = reviewSummary.running
+    ? { text: '审查中', tone: 'live' }
+    : reviewSummary.latestVerdict === 'pass'
+      ? { text: '通过', tone: 'pass' }
+      : reviewSummary.latestVerdict === 'changes_requested' || reviewSummary.latestVerdict === 'failed'
+        ? { text: '需修改', tone: 'warn' }
+        : reviewSummary.count > 0
+          ? { text: String(reviewSummary.count), tone: 'neutral' }
+          : null
+
   return (
-    <Modal title="任务详情" onClose={onClose} className="detail-modal" feedback={feedback} unavailable={unavailable}>
-      <div className="modal-body detail-body">
-        <div className="detail-topline">
-          <span className="task-id">{task.id}</span>
+    <Modal
+      title={task.title}
+      headerMeta={
+        <>
+          <span className="task-id-chip">{task.id}</span>
           <span className="status-pill" style={{ color: status.color }}>
-            <StatusIcon size={13} />
+            <StatusIcon size={12} />
             {status.label}
           </span>
-          {task.status !== 'done' && (
-            <button type="button" className="text-button detail-supervisor-link" onClick={() => onOpenSupervisor(task.id)}>
-              <Bot size={13} />请主管分析/优化
-            </button>
-          )}
-        </div>
-        <h3 className="detail-title">{task.title}</h3>
-        {(waiting || task.status === 'in_progress') && (
-          <section className="workflow-panel" aria-label="审查与验收">
-            <div className="workflow-heading">
-              {task.status === 'in_progress' ? <Code2 size={16} /> : <ShieldCheck size={16} />}
-              <div>
-                <strong>{task.status === 'in_progress' ? '准备提交审查' : task.status === 'in_review' ? '等待审查' : '等待验收'}</strong>
-                <p>{task.status === 'in_progress' ? '完成实现后，提交审查并交接检查。' : task.status === 'in_review' ? '检查实现是否符合需求，通过后交由人工验收。' : '核对验收清单，确认结果或说明需要修改的内容。'}</p>
-              </div>
+          <UrgencyMark value={task.urgency} />
+        </>
+      }
+      headerActions={
+        <button type="button" className="button secondary compact-btn" onClick={onEdit}>
+          <Pencil size={13} />
+          编辑
+        </button>
+      }
+      onClose={onClose}
+      className="detail-modal"
+      feedback={feedback}
+      unavailable={unavailable}
+    >
+      {decision && (
+        <div className="detail-decision-banner">
+          <div className="workflow-heading">
+            <ShieldCheck size={16} />
+            <div>
+              <strong>{TASK_DECISIONS[decision].label}</strong>
+              <p>确认后流转至「{STATUSES.find((s) => s.id === TASK_DECISIONS[decision].to)!.label}」</p>
             </div>
-            {decision ? (
-              <TaskDecisionForm key={decision} task={task} decision={decision} onSubmit={onDecide} onCancel={onCancelDecision} />
-            ) : (
-              <div className="workflow-actions">
+          </div>
+          <TaskDecisionForm key={decision} task={task} decision={decision} onSubmit={onDecide} onCancel={onCancelDecision} />
+        </div>
+      )}
+
+      <div className="detail-workspace">
+        {/* 左侧主区：按内容性质分 Tab 展示，避免所有面板堆成一长串 */}
+        <div className="detail-main">
+          <nav className="detail-tabs" role="tablist" aria-label="任务信息分类">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'overview'}
+              className={`detail-tab ${activeTab === 'overview' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('overview')}
+            >
+              <FileText size={14} />
+              <span>需求与验收</span>
+              {totalChecklist > 0 && (
+                <span className={`tab-badge ${waiting && checked < totalChecklist ? 'tone-warn' : 'tone-neutral'}`}>
+                  {checked}/{totalChecklist}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'codex'}
+              className={`detail-tab ${activeTab === 'codex' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('codex')}
+            >
+              <Play size={14} />
+              <span>Codex 执行</span>
+              {codexBadge && <span className={`tab-badge tone-${codexBadge.tone}`}>{codexBadge.text}</span>}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'review'}
+              className={`detail-tab ${activeTab === 'review' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('review')}
+            >
+              <FileSearch size={14} />
+              <span>代码审查</span>
+              {reviewBadge && <span className={`tab-badge tone-${reviewBadge.tone}`}>{reviewBadge.text}</span>}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'discussion'}
+              className={`detail-tab ${activeTab === 'discussion' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('discussion')}
+            >
+              <MessageSquare size={14} />
+              <span>评论与动态</span>
+              {task.activity.length > 0 && <span className="tab-badge tone-neutral">{task.activity.length}</span>}
+            </button>
+          </nav>
+
+          <div className="detail-tab-scroll">
+            {/* Tab 1: 需求与验收（任务描述 + 验收清单 + 附件） */}
+            {activeTab === 'overview' && (
+              <div className="detail-tab-pane" role="tabpanel">
+                <section className="detail-card" aria-label="任务描述">
+                  <div className="detail-card-header">
+                    <div className="detail-card-title">
+                      <FileText size={15} />
+                      <h4>任务描述</h4>
+                    </div>
+                    {!task.description && (
+                      <button type="button" className="text-button inline-tool-btn" onClick={onEdit}>
+                        <Pencil size={12} />补充描述
+                      </button>
+                    )}
+                  </div>
+                  <p className={`detail-description ${task.description ? '' : 'muted'}`}>
+                    {task.description || '还没有填写任务描述，点击右上角「编辑」可补充背景与需求细节。'}
+                  </p>
+                </section>
+
+                <section className="detail-card" aria-label="任务验收清单">
+                  <div className="detail-card-header">
+                    <div className="detail-card-title">
+                      <ListChecks size={15} />
+                      <h4>验收清单</h4>
+                    </div>
+                    {totalChecklist > 0 ? (
+                      <span className={`checklist-progress ${waiting && checked < totalChecklist ? 'checklist-pending' : ''}`}>
+                        {checked}/{totalChecklist} 已完成 ({checklistPct}%)
+                      </span>
+                    ) : (
+                      <button type="button" className="text-button inline-tool-btn" onClick={onEdit}>
+                        <Plus size={12} />添加条件
+                      </button>
+                    )}
+                  </div>
+                  {totalChecklist > 0 ? (
+                    <>
+                      <div className="checklist-progress-bar" aria-hidden="true">
+                        <span style={{ width: `${checklistPct}%` }} />
+                      </div>
+                      <ul className="detail-checklist">
+                        {task.checklist.map((item) => (
+                          <li key={item.id} className={item.checked ? 'is-checked' : waiting ? 'needs-check' : ''}>
+                            <label>
+                              <input type="checkbox" checked={item.checked} onChange={() => onToggleChecklist(item.id)} />
+                              <span>{item.text}</span>
+                            </label>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : (
+                    <p className="detail-empty compact-empty">尚未添加验收条件，编辑任务可添加核对清单。</p>
+                  )}
+                </section>
+
+                <div className="detail-card">
+                  <Attachments value={task.attachments ?? []} taskId={task.id} />
+                </div>
+              </div>
+            )}
+
+            {/* Tab 2: Codex 执行（常驻挂载，切 Tab 不丢配置与实时状态） */}
+            <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'codex'}>
+              <CodexPanel
+                key={task.id}
+                task={task}
+                project={project}
+                initialModels={codexModels}
+                onModelsLoaded={onModelsLoaded}
+                onStatusSummary={handleCodexSummary}
+              />
+            </div>
+
+            {/* Tab 3: 代码审查（常驻挂载，切 Tab 保留状态与实时徽标） */}
+            <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'review'}>
+              <ReviewPanel
+                task={task}
+                project={project}
+                reworkCount={reworkCount}
+                maxReworkCycles={maxReworkCycles}
+                onOpenSupervisor={onOpenSupervisor}
+                onRefreshSupervisor={onRefreshSupervisor}
+                onStatusSummary={handleReviewSummary}
+              />
+            </div>
+
+            {/* Tab 4: 评论与动态 */}
+            {activeTab === 'discussion' && (
+              <div className="detail-tab-pane" role="tabpanel">
+                <TaskDiscussion task={task} onComment={onComment} />
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 右侧常驻侧栏：流转操作 + 任务属性 + 快捷工具 + 时间/删除 */}
+        <aside className="detail-sidebar" aria-label="任务属性与操作">
+          {(waiting || task.status === 'in_progress') && !decision && (
+            <section className="sidebar-workflow-card" aria-label="审查与验收">
+              <div className="sidebar-workflow-head">
+                {task.status === 'in_progress' ? <Code2 size={15} /> : <ShieldCheck size={15} />}
+                <strong>{task.status === 'in_progress' ? '准备提交审查' : task.status === 'in_review' ? '等待审查确认' : '等待人工验收'}</strong>
+              </div>
+              <p>
+                {task.status === 'in_progress'
+                  ? '实现完成后可提交进入审查流程。'
+                  : task.status === 'in_review'
+                    ? '确认实现符合需求后移交人工验收。'
+                    : '核对清单后可确认交付或退回修改。'}
+              </p>
+              <div className="sidebar-workflow-actions">
                 {task.status === 'in_progress' ? (
-                  <button className="button primary" onClick={() => onMove('in_review')}><Code2 size={14} />提交审查</button>
+                  <button type="button" className="button primary full-width" onClick={() => onMove('in_review')}>
+                    <Code2 size={14} />提交审查
+                  </button>
                 ) : (
                   <>
-                    <button className="button secondary" onClick={() => onRequestDecision(task.status === 'in_review' ? 'review_reject' : 'acceptance_reject')}>退回修改</button>
-                    <button className="button primary" onClick={() => onRequestDecision(task.status === 'in_review' ? 'review_pass' : 'acceptance_pass')}>
+                    <button
+                      type="button"
+                      className="button primary full-width"
+                      onClick={() => onRequestDecision(task.status === 'in_review' ? 'review_pass' : 'acceptance_pass')}
+                    >
                       <Check size={14} />{task.status === 'in_review' ? '审查通过' : '验收通过'}
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary full-width"
+                      onClick={() => onRequestDecision(task.status === 'in_review' ? 'review_reject' : 'acceptance_reject')}
+                    >
+                      退回修改
                     </button>
                   </>
                 )}
               </div>
-            )}
-          </section>
-        )}
-        <div className="detail-properties">
-          <span>所属项目</span>
-          <ProjectDot project={project} />
-          <span>执行模型</span>
-          <span className="model-detail">
-            <Sparkles size={14} />
-            {modelLabel(task.modelId, codexModels)}
-          </span>
-          <span>紧急程度</span>
-          <UrgencyMark value={task.urgency} />
-          <label htmlFor="detail-status">任务状态</label>
-          <div className="select-wrap">
-            <select id="detail-status" value={task.status} onChange={(e) => onMove(e.target.value as Status)}>
-              {STATUSES.map((s) => (
-                <option
-                  key={s.id}
-                  value={s.id}
-                  disabled={waiting && s.id !== task.status && s.id !== 'todo' && s.id !== (task.status === 'in_review' ? 'in_acceptance' : 'done')}
-                >
-                  {s.label}
-                </option>
-              ))}
-            </select>
-            <ChevronDown size={14} />
-          </div>
-        </div>
-        {project && (
-          <div className="project-path">
-            <FolderOpen size={14} />
-            <span>{project.path || '未设置项目目录'}{isTaskProjectLocked(task) && <><br />已锁定开始时的项目信息，不受项目后续修改影响。</>}</span>
-          </div>
-        )}
-        <CodexPanel key={task.id} task={task} project={project} initialModels={codexModels} onModelsLoaded={onModelsLoaded} actionContainer={codexActions} />
-        <ReviewPanel
-          task={task}
-          project={project}
-          reworkCount={reworkCount}
-          maxReworkCycles={maxReworkCycles}
-          onOpenSupervisor={onOpenSupervisor}
-          onRefreshSupervisor={onRefreshSupervisor}
-        />
-        <div className="description-heading">
-          <FileText size={15} />
-          <h4>任务描述</h4>
-        </div>
-        <p className={`detail-description ${task.description ? '' : 'muted'}`}>
-          {task.description || '还没有任务描述，点击下方编辑补充。'}
-        </p>
-        <section className="detail-section" aria-label="任务验收清单">
-          <div className="detail-section-heading">
-            <h4><ListChecks size={15} />验收清单</h4>
-            <span className={`checklist-progress ${waiting && checked < task.checklist.length ? 'checklist-pending' : ''}`}>
-              {checked}/{task.checklist.length} 已完成
-            </span>
-          </div>
-          {task.checklist.length > 0 ? (
-            <ul className="detail-checklist">
-              {task.checklist.map((item) => (
-                <li key={item.id} className={item.checked ? 'is-checked' : waiting ? 'needs-check' : ''}>
-                  <label>
-                    <input type="checkbox" checked={item.checked} onChange={() => onToggleChecklist(item.id)} />
-                    <span>{item.text}</span>
-                  </label>
-                </li>
-              ))}
-            </ul>
-          ) : <p className="detail-empty">尚未添加验收条件，可通过编辑任务补充。</p>}
-        </section>
-        <Attachments value={task.attachments ?? []} taskId={task.id} />
-        <TaskDiscussion task={task} onComment={onComment} />
-        <div className="detail-time">
-          <Clock3 size={13} />
-          创建于{' '}
-          {new Date(task.createdAt).toLocaleString('zh-CN', {
-            month: 'long',
-            day: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-          })}
-          <span>更新于 {relativeTime(task.updatedAt)}</span>
-        </div>
-      </div>
-      <footer className="modal-footer">
-        {confirmDelete ? (
-          <div className="delete-confirm">
-            <span>确定删除此任务？</span>
-            <button className="text-button" onClick={() => setConfirmDelete(false)}>
-              取消
-            </button>
-            <button className="button danger" onClick={onDelete}>
-              确认删除
-            </button>
-          </div>
-        ) : (
-          <>
-            <button
-              className="icon-button delete-button"
-              aria-label="删除任务"
-              onClick={() => setConfirmDelete(true)}
-            >
-              <Trash2 size={17} />
-            </button>
-            <div className="footer-actions detail-footer-actions">
-              <div ref={setCodexActions} />
-              {project && <button className="button secondary" disabled={!project.path} onClick={() => setShowDiff(true)}><Code2 size={14} />查看项目 Git diff</button>}
-              <button className="button primary" onClick={onEdit}>
-                <Pencil size={14} />
-                编辑任务
-              </button>
+            </section>
+          )}
+
+          <section className="sidebar-section-block" aria-label="任务属性">
+            <div className="sidebar-section-title">
+              <SlidersHorizontal size={13} />
+              <span>任务属性</span>
             </div>
-          </>
-        )}
-      </footer>
-      {showDiff && project && <Modal title="项目 Git diff" onClose={() => setShowDiff(false)} className="git-modal"><GitDiff project={project} taskId={task.id} /></Modal>}
+
+            <div className="sidebar-prop-list">
+              <div className="sidebar-prop-item">
+                <label htmlFor="detail-status" className="sidebar-prop-label">任务状态</label>
+                <div className="select-wrap sidebar-status-select">
+                  <select id="detail-status" value={task.status} onChange={(e) => onMove(e.target.value as Status)}>
+                    {STATUSES.map((s) => (
+                      <option
+                        key={s.id}
+                        value={s.id}
+                        disabled={waiting && s.id !== task.status && s.id !== 'todo' && s.id !== (task.status === 'in_review' ? 'in_acceptance' : 'done')}
+                      >
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown size={13} />
+                </div>
+              </div>
+
+              <div className="sidebar-prop-item">
+                <span className="sidebar-prop-label">所属项目</span>
+                <div className="sidebar-prop-value">
+                  <ProjectDot project={project} />
+                  {project && (
+                    <div className="sidebar-project-path" title={project.path || '未设置项目目录'}>
+                      <FolderOpen size={12} />
+                      <span>{project.path || '未设置项目目录'}</span>
+                    </div>
+                  )}
+                  {isTaskProjectLocked(task) && (
+                    <span className="sidebar-lock-note">
+                      <Lock size={11} />已锁定开始时的项目快照
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="sidebar-prop-item">
+                <span className="sidebar-prop-label">默认模型</span>
+                <span className="model-detail">
+                  <Sparkles size={13} />
+                  {modelLabel(task.modelId, codexModels)}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          <section className="sidebar-section-block" aria-label="协作与工具">
+            <div className="sidebar-section-title">
+              <Code2 size={13} />
+              <span>协作与工具</span>
+            </div>
+            <div className="sidebar-tool-actions">
+              {project && (
+                <button
+                  type="button"
+                  className="button secondary full-width"
+                  disabled={!project.path}
+                  title={!project.path ? '请先在项目中设置 Git 目录' : '查看项目工作区 Git diff'}
+                  onClick={() => setShowDiff(true)}
+                >
+                  <Code2 size={14} />查看项目 Git diff
+                </button>
+              )}
+              {task.status !== 'done' && (
+                <button type="button" className="button secondary full-width" onClick={() => onOpenSupervisor(task.id)}>
+                  <Bot size={14} />请主管分析 / 优化
+                </button>
+              )}
+            </div>
+          </section>
+
+          <div className="sidebar-bottom-meta">
+            <div className="detail-time">
+              <span>
+                <Clock3 size={12} />
+                创建于 {new Date(task.createdAt).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+              </span>
+              <span>更新于 {relativeTime(task.updatedAt)}</span>
+            </div>
+
+            {confirmDelete ? (
+              <div className="sidebar-delete-confirm">
+                <span>确定永久删除此任务？</span>
+                <div>
+                  <button type="button" className="button secondary compact-btn" onClick={() => setConfirmDelete(false)}>取消</button>
+                  <button type="button" className="button danger compact-btn" onClick={onDelete}>确认删除</button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="sidebar-delete-trigger"
+                aria-label="删除任务"
+                onClick={() => setConfirmDelete(true)}
+              >
+                <Trash2 size={13} />
+                删除此任务
+              </button>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {showDiff && project && (
+        <Modal title="项目 Git diff" onClose={() => setShowDiff(false)} className="git-modal">
+          <GitDiff project={project} taskId={task.id} />
+        </Modal>
+      )}
     </Modal>
   )
 }
@@ -827,7 +1195,7 @@ function ProjectForm({
   }
   return (
     <Modal title={project ? '编辑项目' : '新建项目'} onClose={onClose} className="project-modal" feedback={feedback}>
-      <form onSubmit={submit}>
+      <form className="modal-form" onSubmit={submit}>
         <div className="modal-body">
           <p className="modal-intro">{project ? '修改仅影响新建、已保存和待办任务；已进入进行中及后续状态的任务保留原项目信息。' : '为同一目标下的任务，留一个专属空间。'}</p>
           <label className="field">

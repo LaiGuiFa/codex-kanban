@@ -1,9 +1,15 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronDown, Play, RefreshCw, Square } from 'lucide-react'
+import { ChevronDown, Copy, Play, RefreshCw, ShieldAlert, Square, Terminal } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
-import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexRun, type CodexStart } from './codex-types'
+import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexRun, type CodexRunStatus, type CodexStart } from './codex-types'
+
+export interface CodexStatusSummary {
+  count: number
+  liveStatus?: CodexRunStatus
+  hasPendingApproval: boolean
+}
 
 const live = (run: CodexRun) => ['queued', 'starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
 const initialTaskModel = (modelId: string) => modelId && !isLegacyPlaceholderModel(modelId) ? modelId : 'default'
@@ -15,7 +21,21 @@ function formatCountdown(target?: number, now = Date.now()) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
-export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, actionContainer }: { task: Task; project?: Project; initialModels?: CodexModel[]; onModelsLoaded?: (models: CodexModel[]) => void; actionContainer: HTMLDivElement | null }) {
+export function CodexPanel({
+  task,
+  project,
+  initialModels = [],
+  onModelsLoaded,
+  actionContainer = null,
+  onStatusSummary,
+}: {
+  task: Task
+  project?: Project
+  initialModels?: CodexModel[]
+  onModelsLoaded?: (models: CodexModel[]) => void
+  actionContainer?: HTMLDivElement | null
+  onStatusSummary?: (summary: CodexStatusSummary) => void
+}) {
   const formId = useId()
   const [runs, setRuns] = useState<CodexRun[]>([])
   const [selected, setSelected] = useState('')
@@ -31,13 +51,15 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [loaded, setLoaded] = useState(false)
+  const [copiedThread, setCopiedThread] = useState(false)
   const [nowTick, setNowTick] = useState(() => Date.now())
   const writing = useRef(false)
   const mounted = useRef(true)
   const generation = useRef(0)
   const endpoint = `/api/tasks/${encodeURIComponent(task.id)}/codex/runs`
   const current = runs.find((run) => run.id === selected) ?? runs[0]
-  const hasLive = runs.some(live)
+  const activeRun = runs.find(live)
+  const hasLive = Boolean(activeRun)
   const canStart = loaded && !hasLive && ['todo', 'in_progress'].includes(task.status) && !!project?.path
   const selectedModel = models.find((entry) => model === 'default' ? entry.isDefault : entry.id === model)
   const supportedEfforts = selectedModel?.supportedReasoningEfforts ?? []
@@ -50,6 +72,13 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
     if (mounted.current && request === generation.current) { setRuns(value.runs); setLoaded(true) }
     return value.runs
   }
+  useEffect(() => {
+    onStatusSummary?.({
+      count: runs.length,
+      liveStatus: activeRun?.status,
+      hasPendingApproval: runs.some((run) => run.pendingApprovals.length > 0),
+    })
+  }, [runs, activeRun?.status, onStatusSummary])
   useEffect(() => {
     if (initialModels.length > 0 && models.length === 0) setModels(initialModels)
   }, [initialModels, models.length])
@@ -118,98 +147,269 @@ export function CodexPanel({ task, project, initialModels = [], onModelsLoaded, 
   })
   const action = (name: string, body: unknown = {}) => perform(() => serviceRequest(`/api/codex/runs/${current!.id}/${name}`, 'POST', body))
   const effectivePermission = continuing && current ? current.requested.permission : permission
+  const submitDisabled = busy || (!attempt && (!canStart || (effectivePermission === 'danger-full-access' && !fullAccess) || (continuing && !message.trim())))
+  const submitButton = (
+    <button type="submit" form={formId} className="button primary" disabled={submitDisabled}>
+      <Play size={14} />
+      {attempt ? '重试相同请求' : continuing ? '发送并继续会话' : '启动 Codex 执行'}
+    </button>
+  )
 
-  return <section className="detail-section codex-panel" aria-label="Codex 执行">
-    <div className="detail-section-heading"><h4><Play size={15} />Codex 执行</h4><button className="text-button" disabled={busy} onClick={() => void perform(async () => {})}><RefreshCw size={13} />刷新</button></div>
-    <p className="detail-empty">后台 App Server 创建持久会话，全局最多同时执行 3 个进行中任务（主管与审查会话不占名额）；超出上限或上一任务退出进行中未满 5 分钟时自动在待办排队。默认带出任务选定模型，附件正文暂不自动发送。</p>
-    {error && <p className="form-error" role="alert">{error}</p>}
-    <form id={formId} onSubmit={(event) => { event.preventDefault(); void start() }}>
-      <fieldset disabled={busy || !!attempt || !canStart} className="codex-controls">
-        {current?.threadId && !live(current) && <label className="codex-check"><input type="checkbox" checked={continuing} onChange={(event) => { setContinuing(event.target.checked); setFullAccess(false) }} />继续所选会话（沿用模型、思考强度和权限）</label>}
-        {!continuing && <div className="form-grid">
-          <label className="field">
-            <span>实际模型</span>
-            <div className="select-wrap">
-              <select value={model} onChange={(event) => { setModel(event.target.value); setReasoningEffort('') }}>
-                <option value="default">跟随 Codex 默认模型{models.find((entry) => entry.isDefault) ? `（${models.find((entry) => entry.isDefault)!.name}）` : ''}</option>
-                {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}
-                {model !== 'default' && !models.some((entry) => entry.id === model) && <option value={model}>{model}</option>}
-              </select>
-              <ChevronDown size={14} />
-            </div>
-          </label>
-          <button type="button" className="button secondary codex-refresh-models" onClick={() => void perform(async () => {
-            const value = await serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}&refresh=1`) as { models: CodexModel[] }
-            if (mounted.current) { setModels(value.models); onModelsLoaded?.(value.models) }
-          })}>刷新模型</button>
-          <label className="field codex-reasoning">
-            <span>思考强度</span>
-            <div className="select-wrap">
-              <select value={selectedEffort} disabled={supportedEfforts.length === 0} onChange={(event) => setReasoningEffort(event.target.value)}>
-                <option value="">跟随 Codex 配置</option>
-                {supportedEfforts.map((option) => <option key={option.reasoningEffort} value={option.reasoningEffort} title={option.description}>{reasoningEffortLabel(option.reasoningEffort)}</option>)}
-              </select>
-              <ChevronDown size={14} />
-            </div>
-            {supportedEfforts.length === 0 && <small>尚未获取此模型支持的思考强度，请刷新模型。</small>}
-          </label>
-          <label className="field">
-            <span>执行权限</span>
-            <div className="select-wrap">
-              <select value={permission} onChange={(event) => { setPermission(event.target.value as CodexPermission); setFullAccess(false) }}>
-                {Object.entries(CODEX_PERMISSIONS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-              </select>
-              <ChevronDown size={14} />
-            </div>
-          </label>
-          <label className="field">
-            <span>审批策略</span>
-            <div className="select-wrap">
-              <select value={approval} onChange={(event) => setApproval(event.target.value as CodexApproval)}>
-                <option value="never">禁止提权，越界操作拒绝</option>
-                <option value="on-request">按需向人工申请</option>
-              </select>
-              <ChevronDown size={14} />
-            </div>
-          </label>
-        </div>}
-        {continuing && current && <p className="detail-empty">沿用思考强度：{reasoningEffortLabel(current.requested.reasoningEffort)}</p>}
-        <p className="detail-empty">只读与工作区写入均请求禁用网络；工作区写入只授权当前项目。按需审批可能请求扩大访问，请逐项核对。全权限可访问项目外文件和网络。</p>
-        {effectivePermission === 'danger-full-access' && <label className="codex-check codex-warning"><input required type="checkbox" checked={fullAccess} onChange={(event) => setFullAccess(event.target.checked)} />我明确允许本次全权限执行，理解其可修改项目外文件并访问网络。</label>}
-        {continuing && <label className="field"><span>补充消息</span><textarea required maxLength={10_000} rows={3} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="说明本轮需要继续处理的内容" /></label>}
-      </fieldset>
-      {actionContainer && createPortal(<button type="submit" form={formId} className="button primary" disabled={busy || (!attempt && (!canStart || effectivePermission === 'danger-full-access' && !fullAccess || continuing && !message.trim()))}><Play size={14} />{attempt ? '重试相同请求' : continuing ? '发送并继续会话' : '启动 Codex 执行'}</button>, actionContainer)}
-      {!canStart && !attempt && <p className="detail-empty">{hasLive ? '该任务已有排队、执行中或结果未知的会话，请先取消排队、停止或同步历史。' : '需连接服务、填写真实项目目录，并将任务置于待办或进行中。'}</p>}
-    </form>
-    {runs.length > 0 && <div className="codex-record">
-      <label className="field"><span>执行记录</span><select value={current?.id ?? ''} disabled={busy} onChange={(event) => { setSelected(event.target.value); setContinuing(false); setFullAccess(false) }}>{runs.map((run) => <option key={run.id} value={run.id}>{new Date(run.createdAt).toLocaleString('zh-CN')} · {CODEX_RUN_LABELS[run.status]}</option>)}</select></label>
-      {current && <>
-        <div className="codex-summary">
-          <strong>{CODEX_RUN_LABELS[current.status]}</strong>
-          <span>需求版本 v{current.taskVersion}</span>
-          {current.status === 'queued' && current.queuePosition && <span className="queue-pill">排队第 {current.queuePosition} 位</span>}
-        </div>
-        {current.status === 'queued' && (
-          <div className="codex-queue-notice">
-            <p>{current.queueReason ?? '等待前序任务退出进行中并完成 5 分钟冷却后自动开始。'}</p>
-            {current.earliestStartAt && <p>预计冷却倒计时：<strong>{formatCountdown(current.earliestStartAt, nowTick)}</strong></p>}
+  return (
+    <section className="codex-workspace" aria-label="Codex 执行">
+      {error && <p className="form-error codex-error-banner" role="alert">{error}</p>}
+
+      {/* 1. 执行配置卡片 */}
+      <div className="detail-card codex-config-card">
+        <div className="detail-card-header">
+          <div className="detail-card-title">
+            <Play size={15} />
+            <h4>执行参数配置</h4>
           </div>
-        )}
-        <p>请求：{current.requested.model} · 思考强度：{reasoningEffortLabel(current.requested.reasoningEffort)} · {CODEX_PERMISSIONS[current.requested.permission]} · {current.requested.approval}</p>
-        <p>服务已确认：{current.effective ? `${current.effective.model} · ${current.effective.sandbox.type} · ${current.effective.approval} · 审批交由 ${current.effective.reviewer}` : '尚未确认，不代表已生效'}</p>
-        <code className="codex-path">{current.cwd}</code>
-        {current.threadId && <div className="codex-thread"><code>{current.threadId}</code><button className="text-button" onClick={() => void perform(() => navigator.clipboard.writeText(current.threadId!))}>复制会话 ID</button></div>}
-        <details><summary>查看需求快照与权限详情</summary><pre>{current.prompt}</pre><p>线程返回权限：</p><pre>{JSON.stringify(current.effective ?? null, null, 2)}</pre><p>本轮显式请求权限（非操作系统隔离实测）：</p><pre>{JSON.stringify(current.turnPolicy ?? null, null, 2)}</pre></details>
-        {current.error && <p className="form-error">{current.error}</p>}
-        <div className="workflow-actions">
-          {current.status === 'queued' && <button className="button secondary" disabled={busy} onClick={() => void action('stop')}><Square size={13} />取消排队</button>}
-          {['running', 'waiting_approval'].includes(current.status) && <button className="button secondary" disabled={busy || !current.turnId} onClick={() => void action('stop')}><Square size={13} />停止本轮</button>}
-          {current.threadId && ['disconnected', 'failed', 'interrupted', 'completed'].includes(current.status) && <button className="button secondary" disabled={busy} onClick={() => void action('refresh')}><RefreshCw size={13} />同步会话历史</button>}
+          <div className="detail-card-tools">
+            <button
+              type="button"
+              className="text-button inline-tool-btn"
+              disabled={busy || !project?.path}
+              onClick={() => void perform(async () => {
+                const value = await serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}&refresh=1`) as { models: CodexModel[] }
+                if (mounted.current) { setModels(value.models); onModelsLoaded?.(value.models) }
+              })}
+            >
+              <RefreshCw size={12} />刷新模型
+            </button>
+            <button type="button" className="text-button inline-tool-btn" disabled={busy} onClick={() => void perform(async () => {})}>
+              <RefreshCw size={12} />刷新记录
+            </button>
+          </div>
         </div>
-        {current.pendingApprovals.map((entry) => <div key={entry.id} className="codex-warning"><strong>等待人工审批 · {entry.method}</strong><pre>{entry.details}</pre><p>允许仅作用于本次请求，可能扩大当前访问范围。</p><div className="workflow-actions"><button className="button secondary" disabled={busy} onClick={() => void action('approval', { approvalId: entry.id, approved: false })}>拒绝</button><button className="button danger" disabled={busy} onClick={() => void action('approval', { approvalId: entry.id, approved: true })}>允许本次</button></div></div>)}
-        <div className="codex-output" aria-label="Codex 回复"><pre>{current.output || '尚无回复。执行完成不等于任务已通过审查或验收。'}</pre>{current.truncated && <p className="detail-empty">网页输出已截断，请到桌面版查看完整历史。</p>}</div>
-        <details><summary>执行事件（最多 100 条）</summary><ol className="codex-events">{current.events.map((event, index) => <li key={index}><time>{new Date(event.time).toLocaleTimeString('zh-CN')}</time><pre>{event.text}</pre></li>)}</ol></details>
-      </>}
-    </div>}
-  </section>
+
+        <form id={formId} onSubmit={(event) => { event.preventDefault(); void start() }}>
+          <fieldset disabled={busy || !!attempt || !canStart} className="codex-controls">
+            {current?.threadId && !live(current) && (
+              <label className="codex-continue-toggle">
+                <input
+                  type="checkbox"
+                  checked={continuing}
+                  onChange={(event) => { setContinuing(event.target.checked); setFullAccess(false) }}
+                />
+                <div>
+                  <strong>继续当前选中的历史会话</strong>
+                  <span>沿用模型（{current.requested.model}）、思考强度（{reasoningEffortLabel(current.requested.reasoningEffort)}）与权限设置</span>
+                </div>
+              </label>
+            )}
+
+            {!continuing && (
+              <div className="codex-param-grid">
+                <label className="field">
+                  <span>实际模型</span>
+                  <div className="select-wrap">
+                    <select value={model} onChange={(event) => { setModel(event.target.value); setReasoningEffort('') }}>
+                      <option value="default">跟随 Codex 默认模型{models.find((entry) => entry.isDefault) ? `（${models.find((entry) => entry.isDefault)!.name}）` : ''}</option>
+                      {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}
+                      {model !== 'default' && !models.some((entry) => entry.id === model) && <option value={model}>{model}</option>}
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                </label>
+
+                <label className="field">
+                  <span>思考强度</span>
+                  <div className="select-wrap">
+                    <select value={selectedEffort} disabled={supportedEfforts.length === 0} onChange={(event) => setReasoningEffort(event.target.value)}>
+                      <option value="">跟随 Codex 配置</option>
+                      {supportedEfforts.map((option) => <option key={option.reasoningEffort} value={option.reasoningEffort} title={option.description}>{reasoningEffortLabel(option.reasoningEffort)}</option>)}
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                  {supportedEfforts.length === 0 && <span className="field-caption">点右上角「刷新模型」加载可用档位</span>}
+                </label>
+
+                <label className="field">
+                  <span>执行权限</span>
+                  <div className="select-wrap">
+                    <select value={permission} onChange={(event) => { setPermission(event.target.value as CodexPermission); setFullAccess(false) }}>
+                      {Object.entries(CODEX_PERMISSIONS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                </label>
+
+                <label className="field">
+                  <span>审批策略</span>
+                  <div className="select-wrap">
+                    <select value={approval} onChange={(event) => setApproval(event.target.value as CodexApproval)}>
+                      <option value="never">禁止提权（越界操作自动拒绝）</option>
+                      <option value="on-request">按需向人工申请审批</option>
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                </label>
+              </div>
+            )}
+
+            {effectivePermission === 'danger-full-access' && (
+              <label className="codex-check codex-warning">
+                <input required type="checkbox" checked={fullAccess} onChange={(event) => setFullAccess(event.target.checked)} />
+                <span>我明确允许本次全权限执行，理解其可修改项目外文件并访问网络。</span>
+              </label>
+            )}
+
+            {continuing && (
+              <label className="field codex-followup-field">
+                <span>补充消息</span>
+                <textarea
+                  required
+                  maxLength={10_000}
+                  rows={3}
+                  value={message}
+                  onChange={(event) => setMessage(event.target.value)}
+                  placeholder="说明本轮需要继续处理的内容…"
+                />
+              </label>
+            )}
+          </fieldset>
+
+          <div className="codex-launch-bar">
+            <div className="codex-launch-hint">
+              {!canStart && !attempt ? (
+                <span className="hint-warn">
+                  {hasLive ? '已有进行中或排队中的会话，请先在下方操作。' : '需设置项目目录，且任务处于「待办」或「进行中」。'}
+                </span>
+              ) : (
+                <span>全局最多 3 个并发进行中任务（超出或冷却中自动排队）；只读与工作区写入默认禁用网络。</span>
+              )}
+            </div>
+            {actionContainer ? createPortal(submitButton, actionContainer) : submitButton}
+          </div>
+        </form>
+      </div>
+
+      {/* 2. 执行记录与输出卡片 */}
+      {runs.length > 0 && current && (
+        <div className="detail-card codex-record-card">
+          <div className="codex-record-topbar">
+            <div className="codex-record-select-wrap">
+              <Terminal size={14} />
+              <div className="select-wrap">
+                <select
+                  aria-label="选择执行记录"
+                  value={current.id}
+                  disabled={busy}
+                  onChange={(event) => { setSelected(event.target.value); setContinuing(false); setFullAccess(false) }}
+                >
+                  {runs.map((run) => (
+                    <option key={run.id} value={run.id}>
+                      {new Date(run.createdAt).toLocaleString('zh-CN')} · {CODEX_RUN_LABELS[run.status]}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={13} />
+              </div>
+            </div>
+
+            <div className="codex-record-badges">
+              <span className={`codex-status-pill status-${current.status}`}>{CODEX_RUN_LABELS[current.status]}</span>
+              <span className="codex-meta-chip">需求 v{current.taskVersion}</span>
+              {current.status === 'queued' && current.queuePosition && (
+                <span className="queue-pill">排队第 {current.queuePosition} 位</span>
+              )}
+            </div>
+
+            <div className="codex-record-actions">
+              {current.status === 'queued' && (
+                <button type="button" className="button secondary compact-btn" disabled={busy} onClick={() => void action('stop')}>
+                  <Square size={12} />取消排队
+                </button>
+              )}
+              {['running', 'waiting_approval'].includes(current.status) && (
+                <button type="button" className="button secondary compact-btn" disabled={busy || !current.turnId} onClick={() => void action('stop')}>
+                  <Square size={12} />停止本轮
+                </button>
+              )}
+              {current.threadId && ['disconnected', 'failed', 'interrupted', 'completed'].includes(current.status) && (
+                <button type="button" className="button secondary compact-btn" disabled={busy} onClick={() => void action('refresh')}>
+                  <RefreshCw size={12} />同步历史
+                </button>
+              )}
+            </div>
+          </div>
+
+          {current.status === 'queued' && (
+            <div className="codex-queue-notice">
+              <p>{current.queueReason ?? '等待前序任务退出进行中并完成 5 分钟冷却后自动开始。'}</p>
+              {current.earliestStartAt && <p>预计冷却倒计时：<strong>{formatCountdown(current.earliestStartAt, nowTick)}</strong></p>}
+            </div>
+          )}
+
+          {current.pendingApprovals.map((entry) => (
+            <div key={entry.id} className="codex-warning codex-approval-box">
+              <div className="codex-approval-head">
+                <ShieldAlert size={15} />
+                <strong>等待人工审批 · {entry.method}</strong>
+              </div>
+              <pre>{entry.details}</pre>
+              <p>允许仅作用于本次请求，可能扩大当前访问范围。</p>
+              <div className="workflow-actions">
+                <button type="button" className="button secondary" disabled={busy} onClick={() => void action('approval', { approvalId: entry.id, approved: false })}>拒绝</button>
+                <button type="button" className="button danger" disabled={busy} onClick={() => void action('approval', { approvalId: entry.id, approved: true })}>允许本次</button>
+              </div>
+            </div>
+          ))}
+
+          {current.error && <p className="form-error">{current.error}</p>}
+
+          <div className="codex-meta-strip">
+            <span><strong>请求</strong> {current.requested.model} · {reasoningEffortLabel(current.requested.reasoningEffort)} · {CODEX_PERMISSIONS[current.requested.permission]}</span>
+            <span><strong>实效</strong> {current.effective ? `${current.effective.model} · ${current.effective.sandbox.type} · ${current.effective.approval}` : '尚未确认'}</span>
+            {current.threadId && (
+              <span className="codex-thread-chip">
+                <code>{current.threadId.slice(0, 14)}…</code>
+                <button
+                  type="button"
+                  className="text-button inline-tool-btn"
+                  onClick={() => void perform(async () => {
+                    await navigator.clipboard.writeText(current.threadId!)
+                    setCopiedThread(true)
+                    setTimeout(() => setCopiedThread(false), 1800)
+                  })}
+                >
+                  <Copy size={11} />{copiedThread ? '已复制' : '复制会话 ID'}
+                </button>
+              </span>
+            )}
+          </div>
+
+          <div className="codex-output" aria-label="Codex 回复">
+            <pre>{current.output || '尚无回复。执行完成不等于任务已通过审查或验收。'}</pre>
+            {current.truncated && <p className="detail-empty">网页输出已截断，请到桌面版查看完整历史。</p>}
+          </div>
+
+          <div className="codex-details-row">
+            <details>
+              <summary>需求快照与权限详情</summary>
+              <code className="codex-path">{current.cwd}</code>
+              <pre>{current.prompt}</pre>
+              <p>线程返回权限：</p>
+              <pre>{JSON.stringify(current.effective ?? null, null, 2)}</pre>
+              <p>本轮显式请求权限（非操作系统隔离实测）：</p>
+              <pre>{JSON.stringify(current.turnPolicy ?? null, null, 2)}</pre>
+            </details>
+            <details>
+              <summary>执行事件（{current.events.length} 条）</summary>
+              <ol className="codex-events">
+                {current.events.map((event, index) => (
+                  <li key={index}>
+                    <time>{new Date(event.time).toLocaleTimeString('zh-CN')}</time>
+                    <pre>{event.text}</pre>
+                  </li>
+                ))}
+              </ol>
+            </details>
+          </div>
+        </div>
+      )}
+    </section>
+  )
 }
