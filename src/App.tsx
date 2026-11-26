@@ -27,7 +27,6 @@ import {
   ListChecks,
   Lock,
   MessageSquare,
-  Monitor,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
@@ -1252,6 +1251,7 @@ function TaskCard({
   codexModels,
   queueInfo,
   nowTick,
+  isDragging = false,
   onOpen,
   onDrag,
 }: {
@@ -1260,13 +1260,21 @@ function TaskCard({
   codexModels: CodexModel[]
   queueInfo?: CodexQueueSnapshot['queuedRuns'][number]
   nowTick: number
+  isDragging?: boolean
   onOpen: () => void
   onDrag: (id: string | null) => void
 }) {
   const checked = task.checklist.filter((item) => item.checked).length
+  const totalChecklist = task.checklist.length
+  const attachmentCount = task.attachments?.length ?? 0
+  const commentCount = task.activity.filter((event) => event.kind === 'comment').length
+  const summaryLine = task.description.trim()
+  const checklistPending = (task.status === 'in_review' || task.status === 'in_acceptance') && checked < totalChecklist
+  const checklistDone = totalChecklist > 0 && checked === totalChecklist
+
   return (
     <article
-      className={`task-card ${task.status === 'done' ? 'completed-card' : ''}`}
+      className={`task-card ${task.status === 'done' ? 'completed-card' : ''} ${task.urgency === 'urgent' && task.status !== 'done' ? 'urgent-card' : ''} ${isDragging ? 'is-dragging' : ''}`}
       tabIndex={0}
       role="button"
       aria-label={`查看任务 ${task.id} ${task.title}`}
@@ -1290,26 +1298,46 @@ function TaskCard({
         <UrgencyMark value={task.urgency} />
         <GripVertical className="drag-handle" size={14} />
       </div>
+
       <h3>{task.title}</h3>
-      <p className="card-description">{task.description.split('\n')[0]}</p>
-      <ProjectDot project={project} />
+
+      {summaryLine && <p className="card-description">{summaryLine}</p>}
+
+      <div className="card-meta-row">
+        <ProjectDot project={project} />
+        {totalChecklist > 0 && (
+          <span className={`card-chip ${checklistPending ? 'is-warn' : checklistDone ? 'is-done' : ''}`} title="验收清单进度">
+            <ListChecks size={11} />
+            {checked}/{totalChecklist}
+          </span>
+        )}
+        {attachmentCount > 0 && (
+          <span className="card-chip" title={`${attachmentCount} 个附件`}>
+            <Paperclip size={11} />
+            {attachmentCount}
+          </span>
+        )}
+        {commentCount > 0 && (
+          <span className="card-chip" title={`${commentCount} 条评论`}>
+            <MessageSquare size={11} />
+            {commentCount}
+          </span>
+        )}
+      </div>
+
       {queueInfo && (
         <span className="card-queue-badge" title={queueInfo.reason}>
-          <Clock3 size={12} />排队第 {queueInfo.position} 位{queueInfo.earliestStartAt ? ` · ${formatCooldown(queueInfo.earliestStartAt, nowTick)}` : ''}
+          <Clock3 size={11} />排队第 {queueInfo.position} 位{queueInfo.earliestStartAt ? ` · ${formatCooldown(queueInfo.earliestStartAt, nowTick)}` : ''}
         </span>
       )}
-      {task.checklist.length > 0 && (
-        <span className={`card-checklist ${(task.status === 'in_review' || task.status === 'in_acceptance') && checked < task.checklist.length ? 'checklist-pending' : ''}`}>
-          <ListChecks size={13} />验收 {checked}/{task.checklist.length}
-        </span>
-      )}
+
       <div className="card-footer">
-        <span className="card-model">
-          <Sparkles size={12} />
-          {modelLabel(task.modelId, codexModels)}
+        <span className="card-model" title={modelLabel(task.modelId, codexModels)}>
+          <Sparkles size={11} />
+          <span>{modelLabel(task.modelId, codexModels)}</span>
         </span>
         <span className="card-age">
-          {task.status === 'done' ? <CheckCheck size={13} /> : <Clock3 size={11} />}
+          {task.status === 'done' ? <CheckCheck size={12} /> : <Clock3 size={11} />}
           {relativeTime(task.updatedAt)}
         </span>
       </div>
@@ -1682,6 +1710,9 @@ export function App() {
     setQuery('')
     setUrgency('all')
   }
+  const hasFilters = Boolean(needle || urgency !== 'all')
+  const completionPct = projectTasks.length ? Math.round((done / projectTasks.length) * 100) : 0
+
   return (
     <SavingContext.Provider value={saving}>
     <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -1689,91 +1720,97 @@ export function App() {
         <button className="sidebar-scrim" aria-label="关闭导航" onClick={() => setSidebarOpen(false)} />
       )}
       <aside id="workspace-sidebar" className={`sidebar ${sidebarOpen ? 'sidebar-open' : ''}`}>
-        <a
-          className="brand"
-          href="#"
-          onClick={(e) => {
-            e.preventDefault()
-            selectProject('all')
-            resetFilters()
-          }}
-        >
-          <span className="brand-mark">
-            <i />
-            <i />
-            <i />
-          </span>
-          <span>
-            kanban<span className="brand-period">.</span>
-          </span>
-        </a>
-        <div className="workspace-label">
-          <span className="workspace-avatar">
-            <Columns3 size={16} />
-          </span>
-          <div>
-            <strong>我的工作空间</strong>
-            <span>PERSONAL WORKSPACE</span>
-          </div>
-          <span className="workspace-local" title="本地工作空间">
-            <Monitor size={13} />
-          </span>
-        </div>
-        <div className="sidebar-section-label">工作台</div>
-        <nav aria-label="工作台导航">
-          <button
-            className={`nav-item ${projectId === 'all' ? 'active' : ''}`}
-            onClick={() => selectProject('all')}
+        <div className="sidebar-brand-row">
+          <a
+            className="brand"
+            href="#"
+            onClick={(e) => {
+              e.preventDefault()
+              selectProject('all')
+              resetFilters()
+            }}
           >
-            <LayoutGrid size={17} />
-            <span>全部任务</span>
-            <span className="nav-count">{data.tasks.length}</span>
-          </button>
-        </nav>
-        <div className="sidebar-section-label project-section-label">
-          项目{' '}
-          <button className="icon-button" aria-label="新建项目" onClick={() => setProjectForm({})}>
-            <Plus size={15} />
+            <span className="brand-mark">
+              <i />
+              <i />
+              <i />
+            </span>
+            <span>
+              kanban<span className="brand-period">.</span>
+            </span>
+          </a>
+          <button
+            type="button"
+            className="icon-button mobile-close-nav"
+            aria-label="关闭导航"
+            onClick={() => setSidebarOpen(false)}
+          >
+            <X size={16} />
           </button>
         </div>
-        <nav className="project-nav" aria-label="项目列表">
-          {data.projects.map((p) => (
+
+        <div className="sidebar-scroll">
+          <div className="sidebar-section-label">视图</div>
+          <nav aria-label="工作台导航">
             <button
-              key={p.id}
-              className={`nav-item project-nav-item ${p.id === projectId ? 'active' : ''}`}
-              onClick={() => selectProject(p.id)}
+              className={`nav-item ${projectId === 'all' ? 'active' : ''}`}
+              onClick={() => selectProject('all')}
             >
-              <span className="project-symbol" style={{ color: p.color }}>
-                <Folder size={16} />
-              </span>
-              <span className="nav-project-name">{p.name}</span>
-              <span className="nav-count">{data.tasks.filter((t) => t.projectId === p.id).length}</span>
+              <LayoutGrid size={15} />
+              <span>全部任务</span>
+              <span className="nav-count">{data.tasks.length}</span>
             </button>
-          ))}
-          <button className="nav-item add-project" onClick={() => setProjectForm({})}>
-            <Plus size={16} />
-            <span>新建项目</span>
-          </button>
-        </nav>
-        <div className="sidebar-bottom">
-          <div className="local-card">
-            <span className="local-card-icon">
-              <HardDrive size={17} />
-            </span>
-            <strong>专注当下，自在推进</strong>
-            <p>从一个想法，到一件完成的事。</p>
-            <span>
-              <i />
-              数据保存在本机台账
-            </span>
+          </nav>
+
+          <div className="sidebar-section-label project-section-label">
+            <span>项目</span>
+            <button className="icon-button" aria-label="新建项目" title="新建项目" onClick={() => setProjectForm({})}>
+              <Plus size={14} />
+            </button>
           </div>
-          <div className="sidebar-profile">
-            <span className="profile-avatar">我</span>
-            <div>
-              <strong>本地工作空间</strong>
-              <span>前端预览版 · v0.1</span>
+          <nav className="project-nav" aria-label="项目列表">
+            {data.projects.map((p) => {
+              const count = data.tasks.filter((t) => t.projectId === p.id).length
+              return (
+                <div key={p.id} className={`project-nav-row ${p.id === projectId ? 'active' : ''}`}>
+                  <button
+                    className={`nav-item project-nav-item ${p.id === projectId ? 'active' : ''}`}
+                    onClick={() => selectProject(p.id)}
+                  >
+                    <span className="project-dot-mark" style={{ backgroundColor: p.color }} />
+                    <span className="nav-project-name" title={p.name}>{p.name}</span>
+                    <span className="nav-count">{count}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button project-edit-trigger"
+                    aria-label={`编辑项目 ${p.name}`}
+                    title={`编辑项目 ${p.name}`}
+                    disabled={!connected || saving}
+                    onClick={() => setProjectForm({ project: p })}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                </div>
+              )
+            })}
+            <button className="nav-item add-project" onClick={() => setProjectForm({})}>
+              <Plus size={15} />
+              <span>新建项目</span>
+            </button>
+          </nav>
+        </div>
+
+        <div className="sidebar-bottom">
+          <div className={`sidebar-sync-card ${connected ? 'is-connected' : 'is-offline'}`}>
+            <div className="sidebar-sync-row">
+              <span className="sync-dot" />
+              <strong>{connected ? '本机台账已同步' : '等待本地服务连接'}</strong>
             </div>
-            <span className="profile-dot" />
+            <div className="sidebar-sync-meta">
+              <span><HardDrive size={11} />每 2 秒自动同步</span>
+              <span>并发 {active}/{MAX_IN_PROGRESS_TASKS}</span>
+            </div>
           </div>
         </div>
       </aside>
@@ -1789,7 +1826,7 @@ export function App() {
               aria-controls="workspace-sidebar"
               onClick={() => setSidebarCollapsed((current) => !current)}
             >
-              {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+              {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>
             <button
               className="icon-button mobile-menu"
@@ -1798,415 +1835,446 @@ export function App() {
               aria-controls="workspace-sidebar"
               onClick={() => setSidebarOpen(true)}
             >
-              <Columns3 size={18} />
+              <Columns3 size={17} />
             </button>
-            <span className="breadcrumb-home">
-              <FolderOpen size={15} />
+            <button
+              type="button"
+              className="breadcrumb-home"
+              onClick={() => {
+                selectProject('all')
+                resetFilters()
+              }}
+            >
               工作空间
-            </span>
+            </button>
             <ChevronRight size={13} />
-            <span>{activeProject?.name ?? '全部任务'}</span>
+            <span className="breadcrumb-current">
+              {activeProject && <i className="breadcrumb-dot" style={{ backgroundColor: activeProject.color }} />}
+              {activeProject?.name ?? '全部任务'}
+            </span>
           </div>
+
           <div className="topbar-right">
             <button
-              className={`button secondary supervisor-trigger ${supervisorState?.busy ? 'is-busy' : ''}`}
+              className={`button supervisor-trigger ${supervisorState?.busy ? 'is-busy' : ''}`}
               disabled={!connected}
               onClick={() => openSupervisorForTask(undefined)}
             >
               <Bot size={14} />
-              主管助手
+              <span>主管助手</span>
               {supervisorState?.busy && <span className="supervisor-live-dot" title={supervisorState.activeReason ?? '主管处理中'} />}
               {(supervisorState?.unreadCount ?? 0) > 0 && (
                 <span className="supervisor-unread-badge">{supervisorState!.unreadCount > 99 ? '99+' : supervisorState!.unreadCount}</span>
               )}
             </button>
-            <button className="button secondary" disabled={!connected || saving} onClick={() => void restart()}>{restarting ? '正在重启…' : '重启'}</button>
-            <button className="button secondary" onClick={() => setAgentSettings(true)}><Code2 size={14} />Agent 工具</button>
-            <button className="local-indicator browser-auth-button" onClick={() => setBrowserSettings(true)}>
-              <i />
-              浏览器认证
-            </button>
-            <span className="topbar-divider" />
-            <span className="topbar-avatar">我</span>
+
+            <div className="topbar-utility-group">
+              <button className="topbar-ghost-btn" onClick={() => setAgentSettings(true)}>
+                <Code2 size={14} />
+                <span>Agent 工具</span>
+              </button>
+              <button className="topbar-ghost-btn browser-auth-button" onClick={() => setBrowserSettings(true)}>
+                <span className={`status-tiny-dot ${connected ? 'is-online' : ''}`} />
+                <span>浏览器认证</span>
+              </button>
+              <button
+                className="topbar-ghost-btn"
+                disabled={!connected || saving}
+                title="重启本地服务"
+                onClick={() => void restart()}
+              >
+                <RefreshCw size={13} className={restarting ? 'spin-icon' : ''} />
+                <span>{restarting ? '重启中…' : '重启'}</span>
+              </button>
+            </div>
           </div>
         </header>
-        <div className="page-header">
-          <section className="page-heading">
-            <div className="heading-eyebrow">YOUR IDEAS, IN MOTION</div>
-            <h1>
-              {activeProject?.name ?? '任务看板'}
-              <span className="title-badge">{projectTasks.length}</span>
-            </h1>
-            <p>
-              {activeProject
-                ? '把项目拆成清晰的小步，让进展看得见。'
-                : '理清思路，专注执行。让每一个想法，都走向完成。'}
-            </p>
-            {activeProject && <div className="project-info">
-              <div className="project-directory"><FolderOpen size={14} /><span>{activeProject.path || '未设置项目目录'}</span></div>
-              <button className="button secondary" disabled={!connected || saving} onClick={() => setProjectForm({ project: activeProject })}><Pencil size={14} />编辑项目</button>
-            </div>}
-          </section>
 
-          <section className="overview" aria-label="任务概览">
-            <div className="overview-item">
-              <span className="overview-icon total-icon">
-                <LayersIcon />
-              </span>
-              <div>
-                <span>全部任务</span>
-                <strong>
-                  {projectTasks.length}
-                  <small>项任务</small>
-                </strong>
-              </div>
-            </div>
-            <div className="overview-item">
-              <span className="overview-icon progress-icon">
-                <Clock3 size={19} />
-              </span>
-              <div>
-                <span>正在进行</span>
-                <strong>
-                  {active}
-                  <small>保持专注</small>
-                </strong>
-              </div>
-            </div>
-            <div className="overview-item">
-              <span className="overview-icon review-icon">
-                <ShieldCheck size={19} />
-              </span>
-              <div>
-                <span>等待审查与验收</span>
-                <strong>
-                  {reviewing}
-                  <small>即将交付</small>
-                </strong>
-              </div>
-            </div>
-            <div className="overview-item completion-overview">
-              <span className="overview-icon done-icon">
-                <CircleCheck size={19} />
-              </span>
-              <div>
-                <span>已完成</span>
-                <strong>
-                  {done}
-                  <small>继续向前</small>
-                </strong>
-              </div>
-              <div
-                className="completion-ring"
-                style={{
-                  background: `conic-gradient(#338b6d ${projectTasks.length ? (done / projectTasks.length) * 100 : 0}%, #eaf1ed 0)`,
-                }}
-              >
-                <span>{projectTasks.length ? Math.round((done / projectTasks.length) * 100) : 0}%</span>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <section className="board-panel" aria-label="任务管理">
-          <div className="board-toolbar">
-            <div className="view-switch" aria-label="视图切换">
-              <button
-                aria-pressed={view === 'board'}
-                className={view === 'board' ? 'selected' : ''}
-                onClick={() => setView('board')}
-              >
-                <Columns3 size={15} />
-                看板视图
-              </button>
-              <button
-                aria-pressed={view === 'list'}
-                className={view === 'list' ? 'selected' : ''}
-                onClick={() => setView('list')}
-              >
-                <List size={16} />
-                列表视图
-              </button>
-            </div>
-            <button className="button primary new-task-button" onClick={() => setForm({ status: 'todo' })}>
-              <Plus size={17} />
-              新建任务<kbd>N</kbd>
-            </button>
-            <div className="toolbar-actions">
-              <div className="search-box">
-                <Search size={15} />
-                <input
-                  ref={searchRef}
-                  aria-label="搜索任务"
-                  placeholder="搜索任务…"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                />
-                {query ? (
-                  <button className="icon-button" aria-label="清空搜索" onClick={() => setQuery('')}>
-                    <X size={13} />
+        <div className="workspace-content">
+          {/* 紧凑一体式工作区标题与核心指标条 */}
+          <section className="workspace-header" aria-label="工作区概览">
+            <div className="workspace-title-group">
+              <div className="workspace-title-line">
+                {activeProject && <span className="workspace-project-dot" style={{ backgroundColor: activeProject.color }} />}
+                <h1>{activeProject?.name ?? '全部任务'}</h1>
+                <span className="title-badge">{projectTasks.length}</span>
+                {activeProject && (
+                  <button
+                    type="button"
+                    className="text-button workspace-edit-project"
+                    disabled={!connected || saving}
+                    onClick={() => setProjectForm({ project: activeProject })}
+                  >
+                    <Pencil size={12} />编辑项目
                   </button>
-                ) : (
-                  <kbd>Ctrl K</kbd>
                 )}
               </div>
-              <label className="toolbar-select">
-                <Folder size={14} />
-                <select
-                  aria-label="筛选项目"
-                  value={projectId}
-                  onChange={(e) => setProjectId(e.target.value)}
-                >
-                  <option value="all">全部项目</option>
-                  {data.projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown size={12} />
-              </label>
-              <label className="toolbar-select">
-                <span className="filter-bars">
-                  <i />
-                  <i />
-                  <i />
-                </span>
-                <select
-                  aria-label="筛选紧急程度"
-                  value={urgency}
-                  onChange={(e) => setUrgency(e.target.value as 'all' | Urgency)}
-                >
-                  <option value="all">紧急程度</option>
-                  {Object.entries(URGENCIES).map(([id, label]) => (
-                    <option key={id} value={id}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown size={12} />
-              </label>
-              <label className="toolbar-select sort-select">
-                <ArrowDownWideNarrow size={15} />
-                <select aria-label="任务排序" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
-                  <option value="created">创建时间</option>
-                  <option value="updated">最近更新</option>
-                  <option value="urgency">紧急优先</option>
-                </select>
-                <ChevronDown size={12} />
-              </label>
-            </div>
-          </div>
-          <div className="board-caption">
-            <span>
-              <i />
-              {query || urgency !== 'all' ? `找到 ${filtered.length} 项任务` : '一览全局，从容推进'}
-            </span>
-            <span>
-              <GripVertical size={12} />
-              拖动卡片可调整状态 · 进行中上限 {MAX_IN_PROGRESS_TASKS} 个（主管/审查不占名额）
-            </span>
-          </div>
-          {queueStatus && (queueStatus.queuedRuns.length > 0 || queueStatus.coolingSlots.length > 0) && (
-            <div className="execution-queue-bar" role="status">
-              <span className="queue-bar-stat">
-                <Clock3 size={13} />
-                进行中并发：{queueStatus.inProgressCount}/{queueStatus.maxConcurrent}
-              </span>
-              {queueStatus.coolingSlots.length > 0 && queueStatus.nextReadyAt && (
-                <span className="queue-bar-cooldown">
-                  间隔冷却中（{queueStatus.coolingSlots.length} 个空位）：预计 <strong>{formatCooldown(queueStatus.nextReadyAt, nowTick)}</strong> 后可启动下一任务
-                </span>
+              {activeProject && (
+                <div className="workspace-project-path" title={activeProject.path || '未设置项目目录'}>
+                  <FolderOpen size={12} />
+                  <span>{activeProject.path || '未设置项目目录（可在编辑项目中配置 Git 根目录）'}</span>
+                </div>
               )}
-              {queueStatus.queuedRuns.length > 0 && (
-                <span className="queue-bar-list">
-                  排队中（{queueStatus.queuedRuns.length}）：
-                  {queueStatus.queuedRuns.map((entry) => (
-                    <button key={entry.runId} type="button" className="supervisor-task-link" onClick={() => setDetailId(entry.taskId)}>
-                      #{entry.position} {entry.taskId}
+            </div>
+
+            <div className="workspace-header-right">
+              <div className="workspace-stats" aria-label="任务统计">
+                <div className="stat-pill">
+                  <span className="stat-dot stat-progress" />
+                  <span className="stat-label">进行中</span>
+                  <strong>{active}/{MAX_IN_PROGRESS_TASKS}</strong>
+                </div>
+                <div className="stat-pill">
+                  <span className="stat-dot stat-review" />
+                  <span className="stat-label">待审/验收</span>
+                  <strong>{reviewing}</strong>
+                </div>
+                <div className="stat-pill stat-pill-done">
+                  <span className="stat-dot stat-done" />
+                  <span className="stat-label">已完成</span>
+                  <strong>{done}</strong>
+                  <span className="stat-pct">{completionPct}%</span>
+                </div>
+              </div>
+
+              <button className="button primary new-task-button" onClick={() => setForm({ status: 'todo' })}>
+                <Plus size={16} />
+                <span>新建任务</span>
+                <kbd>N</kbd>
+              </button>
+            </div>
+          </section>
+
+          <section className="board-panel" aria-label="任务管理">
+            <div className="board-toolbar">
+              <div className="toolbar-left">
+                <div className="view-switch" aria-label="视图切换">
+                  <button
+                    aria-pressed={view === 'board'}
+                    className={view === 'board' ? 'selected' : ''}
+                    onClick={() => setView('board')}
+                  >
+                    <Columns3 size={14} />
+                    看板
+                  </button>
+                  <button
+                    aria-pressed={view === 'list'}
+                    className={view === 'list' ? 'selected' : ''}
+                    onClick={() => setView('list')}
+                  >
+                    <List size={15} />
+                    列表
+                  </button>
+                </div>
+
+                <div className="urgency-filter-pills" role="group" aria-label="按紧急程度筛选">
+                  <button
+                    type="button"
+                    aria-pressed={urgency === 'all'}
+                    className={urgency === 'all' ? 'is-active' : ''}
+                    onClick={() => setUrgency('all')}
+                  >
+                    全部
+                  </button>
+                  {(['urgent', 'normal', 'relaxed'] as const).map((level) => (
+                    <button
+                      key={level}
+                      type="button"
+                      aria-pressed={urgency === level}
+                      className={`pill-${level} ${urgency === level ? 'is-active' : ''}`}
+                      onClick={() => setUrgency(urgency === level ? 'all' : level)}
+                    >
+                      {URGENCIES[level]}
                     </button>
                   ))}
-                </span>
-              )}
-            </div>
-          )}
-          {serviceError && !pairingModalOpen && (
-            <div className="storage-warning" role="alert">
-              {serviceError}
-              {!connected && pairingPrompt && (
-                <div className="pairing-recovery">
-                  <button
-                    className="button primary"
-                    onClick={() => setPairingPrompt((current) => current ? { ...current, dismissed: false } : { status: 'available', dismissed: false })}
-                  >
-                    输入配对码
-                  </button>
                 </div>
-              )}
-            </div>
-          )}
-          {connected && data.revision === 0 && hasLegacyData && (
-            <div className="storage-warning" role="status">
-              {initial.error ? '浏览器旧数据无法读取，原始数据已保留。' : `发现 ${initial.data.tasks.length} 项旧浏览器任务，可导入到本机台账，原数据仍保留。`}
-              {!initial.error && <button className="button secondary" onClick={() => { void commit(initial.data, '旧任务已导入，浏览器原数据仍保留', true) }}>导入旧任务</button>}
-            </div>
-          )}
-          {view === 'board' ? (
-            <div className="board-scroll">
-              <div className="kanban-board">
-                {STATUSES.map((status) => {
-                  const tasks = filtered.filter((t) => t.status === status.id)
-                  const Icon = STATUS_ICONS[status.id]
-                  return (
-                    <section
-                      key={status.id}
-                      className={`kanban-column ${dragId && dropStatus === status.id ? 'drop-active' : ''}`}
-                      style={{ '--column-color': status.color } as CSSProperties}
-                      aria-label={`${status.label}队列`}
-                      onDragOver={(e) => {
-                        if (e.dataTransfer.types.includes(DRAG_TYPE)) {
-                          e.preventDefault()
-                          e.dataTransfer.dropEffect = 'move'
-                          setDropStatus(status.id)
-                        }
-                      }}
-                      onDragLeave={(e) => {
-                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropStatus(null)
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault()
-                        const id = e.dataTransfer.getData(DRAG_TYPE)
-                        if (id) moveTask(id, status.id)
-                        setDragId(null)
-                        setDropStatus(null)
-                      }}
-                    >
-                      <header className="column-header">
-                        <span className="column-status-icon">
-                          <Icon size={15} />
-                        </span>
-                        <h2>{status.label}</h2>
-                        <span className="column-count">{status.id === 'in_progress' ? `${tasks.length}/${MAX_IN_PROGRESS_TASKS}` : tasks.length}</span>
-                        {(status.id === 'saved' || status.id === 'todo') && (
-                          <button
-                            className="icon-button column-plus"
-                            aria-label={`在${status.label}中新建任务`}
-                            onClick={() => setForm({ status: status.id })}
-                          >
-                            <Plus size={15} />
-                          </button>
-                        )}
-                      </header>
-                      <p className="column-hint">{status.hint}</p>
-                      <div className="column-tasks">
-                        {tasks.map((task) => (
-                          <TaskCard
-                            key={task.id}
-                            task={task}
-                            project={taskProject(task, data.projects)}
-                            codexModels={codexModels}
-                            queueInfo={queueStatus?.queuedRuns.find((entry) => entry.taskId === task.id)}
-                            nowTick={nowTick}
-                            onOpen={() => setDetailId(task.id)}
-                            onDrag={(id) => {
-                              setDragId(id)
-                              if (!id) setDropStatus(null)
-                            }}
-                          />
-                        ))}
-                        {tasks.length === 0 && (
-                          <div className="column-empty">
-                            <Icon size={23} strokeWidth={1.3} />
-                            <span>{needle || urgency !== 'all' ? '暂无匹配任务' : '还没有任务'}</span>
-                            {needle || urgency !== 'all' ? (
-                              <button onClick={resetFilters}>清除筛选</button>
-                            ) : (
-                              <small>将任务拖到这里</small>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                      {(status.id === 'saved' || status.id === 'todo') && (
-                        <button className="column-add" onClick={() => setForm({ status: status.id })}>
-                          <Plus size={14} />
-                          添加任务
-                        </button>
-                      )}
-                    </section>
-                  )
-                })}
+
+                {hasFilters && (
+                  <div className="filter-summary">
+                    <span>匹配 {filtered.length} 项</span>
+                    <button type="button" className="text-button filter-reset-btn" onClick={resetFilters}>
+                      <X size={12} />重置
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="toolbar-actions">
+                <div className="search-box">
+                  <Search size={14} />
+                  <input
+                    ref={searchRef}
+                    aria-label="搜索任务"
+                    placeholder="搜索任务…"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                  {query ? (
+                    <button className="icon-button" aria-label="清空搜索" onClick={() => setQuery('')}>
+                      <X size={13} />
+                    </button>
+                  ) : (
+                    <kbd>Ctrl K</kbd>
+                  )}
+                </div>
+
+                <label className="toolbar-select project-filter-select">
+                  <Folder size={13} />
+                  <select
+                    aria-label="筛选项目"
+                    value={projectId}
+                    onChange={(e) => setProjectId(e.target.value)}
+                  >
+                    <option value="all">全部项目</option>
+                    {data.projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown size={12} />
+                </label>
+
+                <label className="toolbar-select sort-select">
+                  <ArrowDownWideNarrow size={14} />
+                  <select aria-label="任务排序" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+                    <option value="created">创建时间</option>
+                    <option value="updated">最近更新</option>
+                    <option value="urgency">紧急优先</option>
+                  </select>
+                  <ChevronDown size={12} />
+                </label>
               </div>
             </div>
-          ) : (
-            <div className="task-table-wrap">
-              <table className="task-table">
-                <thead>
-                  <tr>
-                    <th>任务</th>
-                    <th>状态</th>
-                    <th>所属项目</th>
-                    <th>紧急程度</th>
-                    <th>模型</th>
-                    <th>最近更新</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filtered.map((task) => {
-                    const s = STATUSES.find((s) => s.id === task.status)!
-                    const Icon = STATUS_ICONS[task.status]
+
+            {queueStatus && (queueStatus.queuedRuns.length > 0 || queueStatus.coolingSlots.length > 0) && (
+              <div className="execution-queue-bar" role="status">
+                <span className="queue-bar-stat">
+                  <Clock3 size={13} />
+                  进行中并发：{queueStatus.inProgressCount}/{queueStatus.maxConcurrent}
+                </span>
+                {queueStatus.coolingSlots.length > 0 && queueStatus.nextReadyAt && (
+                  <span className="queue-bar-cooldown">
+                    间隔冷却中（{queueStatus.coolingSlots.length} 个空位）：预计 <strong>{formatCooldown(queueStatus.nextReadyAt, nowTick)}</strong> 后可启动下一任务
+                  </span>
+                )}
+                {queueStatus.queuedRuns.length > 0 && (
+                  <span className="queue-bar-list">
+                    排队中（{queueStatus.queuedRuns.length}）：
+                    {queueStatus.queuedRuns.map((entry) => (
+                      <button key={entry.runId} type="button" className="supervisor-task-link" onClick={() => setDetailId(entry.taskId)}>
+                        #{entry.position} {entry.taskId}
+                      </button>
+                    ))}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {serviceError && !pairingModalOpen && (
+              <div className="storage-warning" role="alert">
+                <span>{serviceError}</span>
+                {!connected && pairingPrompt && (
+                  <div className="pairing-recovery">
+                    <button
+                      className="button primary compact-btn"
+                      onClick={() => setPairingPrompt((current) => current ? { ...current, dismissed: false } : { status: 'available', dismissed: false })}
+                    >
+                      输入配对码
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {connected && data.revision === 0 && hasLegacyData && (
+              <div className="storage-warning" role="status">
+                <span>{initial.error ? '浏览器旧数据无法读取，原始数据已保留。' : `发现 ${initial.data.tasks.length} 项旧浏览器任务，可导入到本机台账，原数据仍保留。`}</span>
+                {!initial.error && <button className="button secondary compact-btn" onClick={() => { void commit(initial.data, '旧任务已导入，浏览器原数据仍保留', true) }}>导入旧任务</button>}
+              </div>
+            )}
+
+            {view === 'board' ? (
+              <div className="board-scroll">
+                <div className="kanban-board">
+                  {STATUSES.map((status) => {
+                    const tasks = filtered.filter((t) => t.status === status.id)
+                    const Icon = STATUS_ICONS[status.id]
+                    const canQuickAdd = status.id === 'saved' || status.id === 'todo'
                     return (
-                      <tr key={task.id}>
-                        <td>
-                          <button className="table-task" onClick={() => setDetailId(task.id)}>
-                            <span className="task-id">{task.id}</span>
-                            <strong>{task.title}</strong>
-                          </button>
-                        </td>
-                        <td>
-                          <span className="status-pill" style={{ color: s.color }}>
-                            <Icon size={13} />
-                            {s.label}
+                      <section
+                        key={status.id}
+                        className={`kanban-column ${dragId && dropStatus === status.id ? 'drop-active' : ''}`}
+                        style={{ '--column-color': status.color } as CSSProperties}
+                        aria-label={`${status.label}队列`}
+                        onDragOver={(e) => {
+                          if (e.dataTransfer.types.includes(DRAG_TYPE)) {
+                            e.preventDefault()
+                            e.dataTransfer.dropEffect = 'move'
+                            setDropStatus(status.id)
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropStatus(null)
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault()
+                          const id = e.dataTransfer.getData(DRAG_TYPE)
+                          if (id) moveTask(id, status.id)
+                          setDragId(null)
+                          setDropStatus(null)
+                        }}
+                      >
+                        <header className="column-header">
+                          <span className="column-status-icon">
+                            <Icon size={14} />
                           </span>
-                        </td>
-                        <td>
-                          <ProjectDot project={taskProject(task, data.projects)} />
-                        </td>
-                        <td>
-                          <UrgencyMark value={task.urgency} />
-                        </td>
-                        <td className="muted">{modelLabel(task.modelId, codexModels)}</td>
-                        <td className="muted">{relativeTime(task.updatedAt)}</td>
-                      </tr>
+                          <h2>{status.label}</h2>
+                          <span className="column-count">{status.id === 'in_progress' ? `${tasks.length}/${MAX_IN_PROGRESS_TASKS}` : tasks.length}</span>
+                          {canQuickAdd && (
+                            <button
+                              className="icon-button column-plus"
+                              aria-label={`在${status.label}中新建任务`}
+                              title={`在「${status.label}」新建任务`}
+                              onClick={() => setForm({ status: status.id })}
+                            >
+                              <Plus size={14} />
+                            </button>
+                          )}
+                        </header>
+                        <p className="column-hint">{status.hint}</p>
+                        <div className="column-tasks">
+                          {tasks.map((task) => (
+                            <TaskCard
+                              key={task.id}
+                              task={task}
+                              project={taskProject(task, data.projects)}
+                              codexModels={codexModels}
+                              queueInfo={queueStatus?.queuedRuns.find((entry) => entry.taskId === task.id)}
+                              nowTick={nowTick}
+                              isDragging={dragId === task.id}
+                              onOpen={() => setDetailId(task.id)}
+                              onDrag={(id) => {
+                                setDragId(id)
+                                if (!id) setDropStatus(null)
+                              }}
+                            />
+                          ))}
+                          {tasks.length === 0 && (
+                            <div className="column-empty">
+                              <span>{hasFilters ? '无匹配任务' : '暂无任务'}</span>
+                              {hasFilters ? (
+                                <button type="button" onClick={resetFilters}>清除筛选</button>
+                              ) : (
+                                <small>{dragId ? '松手放入此列' : '拖动卡片到这里'}</small>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        {canQuickAdd && (
+                          <button className="column-add" onClick={() => setForm({ status: status.id })}>
+                            <Plus size={14} />
+                            <span>添加任务</span>
+                          </button>
+                        )}
+                      </section>
                     )
                   })}
-                </tbody>
-              </table>
-              {!filtered.length && (
-                <div className="table-empty">
-                  <Search size={25} />
-                  <strong>没有找到匹配的任务</strong>
-                  <button className="button secondary" onClick={resetFilters}>
-                    清除筛选
-                  </button>
                 </div>
-              )}
-            </div>
-          )}
-          <footer className="board-footer">
-            <span>
-              <span className="tiny-logo">
-                <Columns3 size={12} />
+              </div>
+            ) : (
+              <div className="task-table-wrap">
+                <table className="task-table">
+                  <thead>
+                    <tr>
+                      <th>任务</th>
+                      <th>状态</th>
+                      <th>所属项目</th>
+                      <th>紧急程度</th>
+                      <th>验收</th>
+                      <th>模型</th>
+                      <th>最近更新</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.map((task) => {
+                      const s = STATUSES.find((s) => s.id === task.status)!
+                      const Icon = STATUS_ICONS[task.status]
+                      const checkedCount = task.checklist.filter((item) => item.checked).length
+                      return (
+                        <tr key={task.id} className="table-row-interactive" onClick={() => setDetailId(task.id)}>
+                          <td>
+                            <button
+                              type="button"
+                              className="table-task"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setDetailId(task.id)
+                              }}
+                            >
+                              <span className="task-id">{task.id}</span>
+                              <strong>{task.title}</strong>
+                            </button>
+                          </td>
+                          <td>
+                            <span className="status-pill" style={{ color: s.color }}>
+                              <Icon size={12} />
+                              {s.label}
+                            </span>
+                          </td>
+                          <td>
+                            <ProjectDot project={taskProject(task, data.projects)} />
+                          </td>
+                          <td>
+                            <UrgencyMark value={task.urgency} />
+                          </td>
+                          <td>
+                            {task.checklist.length > 0 ? (
+                              <span className={`card-chip ${checkedCount === task.checklist.length ? 'is-done' : ''}`}>
+                                <ListChecks size={11} />
+                                {checkedCount}/{task.checklist.length}
+                              </span>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                          </td>
+                          <td className="muted">{modelLabel(task.modelId, codexModels)}</td>
+                          <td className="muted">{relativeTime(task.updatedAt)}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+                {!filtered.length && (
+                  <div className="table-empty">
+                    <Search size={24} />
+                    <strong>{hasFilters ? '没有找到匹配的任务' : '当前还没有任务'}</strong>
+                    {hasFilters ? (
+                      <button className="button secondary compact-btn" onClick={resetFilters}>
+                        清除筛选
+                      </button>
+                    ) : (
+                      <button className="button primary compact-btn" onClick={() => setForm({ status: 'todo' })}>
+                        <Plus size={14} />新建第一条任务
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <footer className="board-footer">
+              <span>
+                <GripVertical size={12} />
+                {view === 'board'
+                  ? `拖动卡片可流转状态 · 进行中并发上限 ${MAX_IN_PROGRESS_TASKS} 个（主管与代码审查不占名额）`
+                  : `点击任务行可查看详情 · 进行中并发上限 ${MAX_IN_PROGRESS_TASKS} 个（主管与代码审查不占名额）`}
               </span>
-              小步向前，也是一种了不起的进展。
-            </span>
-            <span>
-              {filtered.length} 项任务<span className="footer-dot">·</span>6 个队列
-            </span>
-          </footer>
-        </section>
-        <div className="page-footnote">
-          <HardDrive size={12} />
-          保存在本机台账 · 每两秒同步 · 尚未连接执行工具
+              <span>
+                共 {filtered.length} 项任务<span className="footer-dot">·</span>按 <kbd>N</kbd> 新建，<kbd>Ctrl K</kbd> 搜索
+              </span>
+            </footer>
+          </section>
         </div>
       </main>
 
@@ -2354,8 +2422,4 @@ export function App() {
     </div>
     </SavingContext.Provider>
   )
-}
-
-function LayersIcon() {
-  return <LayoutGrid size={19} />
 }
