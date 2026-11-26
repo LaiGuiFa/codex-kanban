@@ -21,7 +21,8 @@ export function json(response: ServerResponse, status: number, value: unknown) {
 }
 
 export async function readJson(request: IncomingMessage, limit = 5_000_000): Promise<Record<string, unknown>> {
-  if (!request.headers['content-type']?.startsWith('application/json')) throw new BoardError(415, 'content_type', '请使用 JSON 请求。')
+  const mediaType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase()
+  if (mediaType !== 'application/json') throw new BoardError(415, 'content_type', '请使用 JSON 请求。')
   let size = 0
   const chunks: Buffer[] = []
   for await (const chunk of request) {
@@ -55,7 +56,12 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         const authorization = request.headers.authorization
         if (!authorization?.startsWith('Bearer ')) throw new BoardError(401, 'agent_auth', '需要 Agent Bearer 凭证。')
         const actor = options.agents.authenticate(authorization.slice(7))
-        if (request.method !== 'POST') { response.writeHead(405, { Allow: 'POST' }); response.end(); return }
+        if (request.method !== 'POST') {
+          response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+          response.end()
+          return
+        }
+        if (restarting) throw new BoardError(503, 'restarting', '服务正在重启，请稍候再操作。')
         await handleMcp(request, response, await readJson(request, 1_000_000), store, actor, options.attachments)
         return
       }
@@ -125,7 +131,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         json(response, 200, { csrf }); return
       }
       if (!session || session.expires < Date.now() || !browsers.has(session.browserId)) throw new BoardError(401, 'session', '网页会话已失效，正在尝试恢复浏览器认证；若已撤销，请重新配对。')
-      if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers' || url.pathname === '/api/supervisor') {
+      if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers' || url.pathname === '/api/supervisor' || url.pathname === '/api/agents') {
         const csrf = request.headers['x-kanban-csrf']
         if (typeof csrf !== 'string' || Buffer.byteLength(csrf) !== Buffer.byteLength(session.csrf) || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
@@ -270,16 +276,22 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (download && !store.snapshot().tasks.find((task) => task.id === decodeURIComponent(download[1]))?.attachments?.some((attachment) => attachment.id === download[2])) throw new BoardError(404, 'attachment', '任务附件不存在。')
         await options.attachments.download(preview ? preview[1] : download![2], url.searchParams.get('inline') === '1', request, response); return
       }
-      if (url.pathname === '/api/agents' && options.agents) {
+      if (url.pathname === '/api/agents') {
+        if (!options.agents) throw new BoardError(503, 'mcp_disabled', 'Agent 工具尚未配置。')
         if (request.method === 'GET') { json(response, 200, { agents: options.agents.list() }); return }
         if (request.method === 'POST') {
-          const parsed = z.object({ label: z.string().trim().min(1).max(60), projectIds: z.array(z.string().min(1)).min(1).max(100) }).strict().safeParse(await readJson(request))
+          const parsed = z.object({ label: z.string().trim().min(1).max(60), projectIds: z.array(z.string().min(1).max(100)).min(1).max(100) }).strict().safeParse(await readJson(request, 10_000))
           if (!parsed.success || parsed.data.projectIds.some((id) => !store.snapshot().projects.some((project) => project.id === id))) throw new BoardError(400, 'scope', '请填写名称并选择已有项目。')
           json(response, 201, await options.agents.issue(parsed.data.label, parsed.data.projectIds)); return
         }
+        throw new BoardError(405, 'method', '请求方法不支持。')
       }
-      if (url.pathname.startsWith('/api/agents/') && request.method === 'DELETE' && options.agents) {
-        await options.agents.revoke(url.pathname.slice('/api/agents/'.length))
+      const agentRevoke = /^\/api\/agents\/([a-f0-9-]{36})$/.exec(url.pathname)
+      if (agentRevoke) {
+        if (!options.agents) throw new BoardError(503, 'mcp_disabled', 'Agent 工具尚未配置。')
+        if (request.method !== 'DELETE') throw new BoardError(405, 'method', '请求方法不支持。')
+        const revoked = await options.agents.revoke(agentRevoke[1])
+        if (!revoked) throw new BoardError(404, 'agent_not_found', '凭证不存在或已撤销。')
         json(response, 200, { revoked: true }); return
       }
       if ((url.pathname === '/api/board' && request.method === 'PUT') || (url.pathname === '/api/import' && request.method === 'POST')) {

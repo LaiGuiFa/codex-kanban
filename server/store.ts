@@ -3,6 +3,9 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createDemoBoard, isTaskProjectLocked, MAX_IN_PROGRESS_TASKS, taskProject, validateBoard, type BoardData } from '../src/data.ts'
 
+export const HUMAN_BOARD_REQUEST_LIMIT = 5_000_000
+const HUMAN_SAVE_ENVELOPE_RESERVE = 64
+
 export class BoardError extends Error {
   status: number
   code: string
@@ -87,7 +90,7 @@ export class BoardStore {
   snapshot(): BoardData { return structuredClone(this.data) }
 
   // 版本检查与修改放在同一个串行队列，先落盘成功，再替换内存快照。
-  mutate(expectedRevision: number | undefined, update: (draft: BoardData) => void, operationId?: string, options: { allowInProgressOverflow?: boolean } = {}): Promise<BoardData> {
+  mutate(expectedRevision: number | undefined, update: (draft: BoardData) => void, operationId?: string, options: { allowInProgressOverflow?: boolean; enforceHumanSaveBudget?: boolean } = {}): Promise<BoardData> {
     const result = this.queue.then(async () => {
       if (this.closed) throw new BoardError(503, 'closed', '台账服务已关闭。')
       if (operationId && this.data.operations?.includes(operationId)) return this.snapshot()
@@ -128,6 +131,16 @@ export class BoardStore {
         const previous = this.data.tasks.find((entry) => entry.id === task.id)
         const same = previous && JSON.stringify({ ...previous, version: 0 }) === JSON.stringify({ ...task, version: 0 })
         task.version = previous ? (previous.version ?? 1) + (same ? 0 : 1) : 1
+      }
+      if (options.enforceHumanSaveBudget) {
+        const humanSaveBytes = Buffer.byteLength(JSON.stringify({
+          board: next,
+          expectedRevision: next.revision,
+          operationId: '00000000-0000-0000-0000-000000000000',
+        }))
+        if (humanSaveBytes >= HUMAN_BOARD_REQUEST_LIMIT - HUMAN_SAVE_ENVELOPE_RESERVE) {
+          throw new BoardError(413, 'board_capacity', '台账容量已接近人工保存上限，已拒绝本次写入；请先清理或归档旧任务后再试。')
+        }
       }
       const temporary = join(this.directory, `board-${randomUUID()}.tmp`)
       try {

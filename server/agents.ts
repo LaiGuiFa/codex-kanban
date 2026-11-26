@@ -1,5 +1,5 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { open, readFile, rename, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
@@ -8,45 +8,118 @@ import type { AttachmentStore } from './attachments.ts'
 
 export interface AgentIdentity { id: string; label: string; projectIds: string[] }
 interface Credential extends AgentIdentity { hash: string; createdAt: number }
+
+const TOKEN_HEX_RE = /^[a-f0-9]{64}$/
+const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const digest = (token: string) => createHash('sha256').update(token).digest('hex')
+
+function scopedOperationKey(actorId: string, toolName: string, scopeTarget: string, operationId: string): string {
+  const hex = createHash('sha256')
+    .update(`agent-op:${actorId}:${toolName}:${scopeTarget}:${operationId}`)
+    .digest('hex')
+    .slice(0, 32)
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+const persistedAgentsSchema = z.array(z.object({
+  id: z.uuid(),
+  label: z.string().trim().min(1).max(60),
+  projectIds: z.array(z.string().min(1).max(100)).min(1).max(100),
+  hash: z.string().regex(TOKEN_HEX_RE),
+  createdAt: z.number().finite(),
+}).strict()).max(100)
 
 export class AgentRegistry {
   private entries: Credential[] = []
   private file: string
   private queue: Promise<unknown> = Promise.resolve()
   private constructor(directory: string) { this.file = join(directory, 'agents.json') }
+
   static async open(directory: string) {
     const registry = new AgentRegistry(directory)
     try {
-      registry.entries = z.array(z.object({ id: z.uuid(), label: z.string().min(1).max(60), projectIds: z.array(z.string().min(1)).min(1), hash: z.string().regex(/^[a-f0-9]{64}$/), createdAt: z.number() }).strict()).parse(JSON.parse(await readFile(registry.file, 'utf8')))
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Agent 凭证文件损坏，已停止启动。', { cause: error }) }
+      registry.entries = persistedAgentsSchema.parse(JSON.parse(await readFile(registry.file, 'utf8')))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error('Agent 凭证文件损坏，已停止启动。', { cause: error })
+      }
+    }
     return registry
   }
+
   list() { return this.entries.map(({ hash: _hash, ...entry }) => structuredClone(entry)) }
+
   authenticate(token: string): AgentIdentity {
-    const entry = this.entries.find((item) => item.hash === digest(token))
-    if (!entry) throw new BoardError(401, 'agent_auth', 'Agent 凭证无效或已撤销。')
-    return { id: entry.id, label: entry.label, projectIds: [...entry.projectIds] }
+    if (!TOKEN_HEX_RE.test(token)) throw new BoardError(401, 'agent_auth', 'Agent 凭证无效或已撤销。')
+    const candidate = createHash('sha256').update(token).digest()
+    let matched: Credential | undefined
+    for (const item of this.entries) {
+      const stored = Buffer.from(item.hash, 'hex')
+      if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) {
+        matched = item
+      }
+    }
+    if (!matched) throw new BoardError(401, 'agent_auth', 'Agent 凭证无效或已撤销。')
+    return { id: matched.id, label: matched.label, projectIds: [...matched.projectIds] }
   }
-  private save(change: (entries: Credential[]) => void) {
+
+  private save(change: (entries: Credential[]) => boolean | void) {
     const result = this.queue.then(async () => {
       const next = structuredClone(this.entries)
-      change(next)
+      const changed = change(next)
+      if (changed === false) return false
       const temporary = `${this.file}.${randomUUID()}.tmp`
-      await writeFile(temporary, JSON.stringify(next, null, 2), { flag: 'wx', mode: 0o600 })
-      await rename(temporary, this.file)
+      try {
+        const file = await open(temporary, 'wx', 0o600)
+        try {
+          await file.writeFile(JSON.stringify(next, null, 2), 'utf8')
+          await file.sync()
+        } finally {
+          await file.close()
+        }
+        await rename(temporary, this.file)
+      } finally {
+        await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error
+        })
+      }
       this.entries = next
+      return true
     })
     this.queue = result.catch(() => undefined)
     return result
   }
+
   async issue(label: string, projectIds: string[]) {
+    const normalizedLabel = label.trim()
+    const normalizedProjectIds = [...new Set(projectIds.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 100))]
+    if (!normalizedLabel || normalizedLabel.length > 60 || normalizedProjectIds.length === 0 || normalizedProjectIds.length > 100) {
+      throw new BoardError(400, 'scope', '请填写有效凭证名称并选择至少一个项目。')
+    }
     const token = randomBytes(32).toString('hex')
-    const entry = { id: randomUUID(), label, projectIds: [...new Set(projectIds)], hash: digest(token), createdAt: Date.now() }
-    await this.save((entries) => { if (entries.length >= 100) throw new BoardError(400, 'agent_limit', '最多保留 100 个凭证，请先撤销不用的凭证。'); entries.push(entry) })
+    const entry: Credential = {
+      id: randomUUID(),
+      label: normalizedLabel,
+      projectIds: normalizedProjectIds,
+      hash: digest(token),
+      createdAt: Date.now(),
+    }
+    await this.save((entries) => {
+      if (entries.length >= 100) throw new BoardError(400, 'agent_limit', '最多保留 100 个凭证，请先撤销不用的凭证。')
+      entries.push(entry)
+    })
     return { ...this.list().find((item) => item.id === entry.id)!, token }
   }
-  async revoke(id: string) { await this.save((entries) => { const index = entries.findIndex((entry) => entry.id === id); if (index >= 0) entries.splice(index, 1) }) }
+
+  async revoke(id: string): Promise<boolean> {
+    if (!UUID_RE.test(id)) return false
+    return await this.save((entries) => {
+      const index = entries.findIndex((entry) => entry.id === id)
+      if (index < 0) return false
+      entries.splice(index, 1)
+      return true
+    })
+  }
 }
 
 const text = (maximum: number) => z.string().trim().min(1).max(maximum)
@@ -100,11 +173,31 @@ export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, 
     const events = task.activity.filter((event) => event.kind === 'comment' || event.kind === 'report')
     return { taskId: task.id, version: task.version, total: events.length, events: events.slice(value.offset, value.offset + value.limit) }
   }
-  const mutation = args as { taskId?: string; expectedVersion?: number; operationId: string }
+
+  const mutation = args as { taskId?: string; projectId?: string; expectedVersion?: number; operationId: string }
+  // 先校验项目/任务范围，防止未授权请求探测或命中去重回执。
+  if (name === 'taskboard_create') {
+    const createArgs = args as z.infer<typeof AGENT_SCHEMAS.taskboard_create>
+    if (!actor.projectIds.includes(createArgs.projectId) || !board.projects.some((project) => project.id === createArgs.projectId)) {
+      throw new BoardError(403, 'project_scope', '项目不在授权范围内。')
+    }
+  } else {
+    scopedTask(board, mutation.taskId!, actor)
+  }
+
+  const scopeTarget = name === 'taskboard_create' ? mutation.projectId! : mutation.taskId!
+  const dedupOperationId = scopedOperationKey(actor.id, name, scopeTarget, mutation.operationId)
   let resultId = mutation.taskId
   const saved = await store.mutate(undefined, (draft) => {
     const now = Date.now()
-    const event = (kind: TaskActivity['kind'], body: string, extra: Partial<TaskActivity> = {}): TaskActivity => ({ id: mutation.operationId, kind, text: body, createdAt: now, source: { kind: 'agent', id: actor.id, label: actor.label }, ...extra })
+    const event = (kind: TaskActivity['kind'], body: string, extra: Partial<TaskActivity> = {}): TaskActivity => ({
+      id: mutation.operationId,
+      kind,
+      text: body,
+      createdAt: now,
+      source: { kind: 'agent', id: actor.id, label: actor.label },
+      ...extra,
+    })
     if (name === 'taskboard_create') {
       const value = args as z.infer<typeof AGENT_SCHEMAS.taskboard_create>
       if (!actor.projectIds.includes(value.projectId) || !draft.projects.some((project) => project.id === value.projectId)) throw new BoardError(403, 'project_scope', '项目不在授权范围内。')
@@ -118,6 +211,9 @@ export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, 
     }
     const task = scopedTask(draft, mutation.taskId!, actor)
     if (task.version !== mutation.expectedVersion) throw new BoardError(409, 'task_version', '任务版本已变化，请重新读取后操作。')
+    if (task.activity.some((entry) => entry.id === mutation.operationId)) {
+      throw new BoardError(409, 'duplicate_operation', '该 operationId 已在当前任务记录中使用，请生成新的 UUID。')
+    }
     if (name === 'taskboard_update_title') {
       if (task.status === 'done') throw new BoardError(403, 'human_only', '已完成任务的标题由人工维护。')
       task.title = (args as z.infer<typeof AGENT_SCHEMAS.taskboard_update_title>).title
@@ -135,7 +231,7 @@ export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, 
       task.activity.push(event('report', body, { report }))
     }
     task.updatedAt = now
-  }, mutation.operationId)
+  }, dedupOperationId, { enforceHumanSaveBudget: true })
   // 创建重试时回调不会再次执行，用固定活动 ID 找回原任务。
   const task = resultId ? saved.tasks.find((task) => task.id === resultId) : saved.tasks.find((task) => task.activity.some((event) => event.id === mutation.operationId && event.source?.id === actor.id))
   return { applied: true, task: task && actor.projectIds.includes(task.projectId) ? task : null }

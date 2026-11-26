@@ -119,3 +119,111 @@ test('Agent 累积写入不能超过人工全板请求预算，拒绝保持原�
     assert.equal((await store.replace(current.revision!, current, false, randomUUID())).tasks.length, current.tasks.length)
   } finally { await store.close(); await rm(directory, { recursive: true }) }
 })
+
+test('Agent 管理接口 CSRF/UUID 校验、operationId 跨任务/跨凭证隔离与重启门禁', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-agent-sec-'))
+  const store = await BoardStore.open(directory)
+  await store.replace(0, createDemoBoard())
+  const agents = await AgentRegistry.open(directory)
+  let restartRequested = false
+  const server = createBoardServer(store, undefined, { uiKey: 'PAIR-1234-ABCD', agents, onRestart: () => { restartRequested = true } })
+  server.listen(0, '127.0.0.1'); await once(server, 'listening')
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  try {
+    // 1. 配对拿到人工会话 Cookie + CSRF
+    const pair = await fetch(`${origin}/api/pairing`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: 'PAIR-1234-ABCD' }),
+    })
+    assert.equal(pair.status, 200)
+    const { csrf } = await pair.json() as { csrf: string }
+    const cookie = pair.headers.get('set-cookie')!.split(';')[0]
+
+    // 2. GET /api/agents 缺少 CSRF 时拒绝，带 CSRF 时允许
+    assert.equal((await fetch(`${origin}/api/agents`, { headers: { Cookie: cookie } })).status, 403)
+    const listRes = await fetch(`${origin}/api/agents`, { headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf } })
+    assert.equal(listRes.status, 200)
+
+    // 3. 签发凭证、非法 Content-Type 拒绝、非法 ID 撤销拒绝、不存在 UUID 返回 404
+    assert.equal((await fetch(`${origin}/api/agents`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json-evil' },
+      body: JSON.stringify({ label: 'bad', projectIds: ['kanban'] }),
+    })).status, 415)
+
+    const issueRes = await fetch(`${origin}/api/agents`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ label: '  安全测试 Agent  ', projectIds: ['kanban'] }),
+    })
+    assert.equal(issueRes.status, 201)
+    const issued = await issueRes.json() as { id: string; label: string; token: string }
+    assert.equal(issued.label, '安全测试 Agent')
+
+    assert.equal((await fetch(`${origin}/api/agents/not-a-uuid`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf },
+    })).status, 404)
+    assert.equal((await fetch(`${origin}/api/agents/${randomUUID()}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf },
+    })).status, 404)
+
+    // 4. 非法格式/超长 Bearer Token 被拒绝
+    assert.equal((await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${'z'.repeat(10_000)}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    })).status, 401)
+
+    // 5. operationId 跨任务 / 跨工具 / 跨凭证隔离，且不能复现已存在的活动 ID
+    const actorA = agents.authenticate(issued.token)
+    const credB = await agents.issue('Agent B', ['design'])
+    const actorB = agents.authenticate(credB.token)
+    const sharedOp = randomUUID()
+    const kanbanTasks = store.snapshot().tasks.filter((t) => t.projectId === 'kanban' && t.status === 'todo')
+    assert.ok(kanbanTasks.length >= 2)
+    const [task1, task2] = kanbanTasks
+    const commentRes = await executeAgentTool(store, actorA, 'taskboard_comment_add', {
+      taskId: task1.id, expectedVersion: task1.version, text: '第一条评论', operationId: sharedOp,
+    })
+    assert.equal(commentRes.applied, true)
+    // 用同一个 sharedOp 尝试操作另一个任务（错误 version）不得命中去重绕过检查
+    await assert.rejects(executeAgentTool(store, actorA, 'taskboard_update_title', {
+      taskId: task2.id, expectedVersion: 999, title: '不应命中去重', operationId: sharedOp,
+    }), { code: 'task_version' })
+    // 另一个 Agent 用同一 sharedOp 操作另一项目不应被 Agent A 的操作短接
+    const designTask = store.snapshot().tasks.find((t) => t.projectId === 'design' && t.status !== 'done')!
+    const commentB = await executeAgentTool(store, actorB, 'taskboard_comment_add', {
+      taskId: designTask.id, expectedVersion: designTask.version, text: 'B 项目评论', operationId: sharedOp,
+    })
+    assert.equal(commentB.task?.activity.at(-1)?.text, 'B 项目评论')
+    // 同一任务用已记录的活动 ID 调用不同工具（绕过 dedupKey）返回清晰的 duplicate_operation 错误，而非 500
+    const latestTask1 = store.snapshot().tasks.find((t) => t.id === task1.id)!
+    await assert.rejects(executeAgentTool(store, actorA, 'taskboard_update_title', {
+      taskId: latestTask1.id, expectedVersion: latestTask1.version, title: '重复活动ID', operationId: sharedOp,
+    }), { code: 'duplicate_operation' })
+
+    // 6. 服务重启期间拒绝 /mcp 请求
+    const restartRes = await fetch(`${origin}/api/restart`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(restartRes.status, 202)
+    assert.equal((await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${issued.token}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    })).status, 503)
+    assert.equal(restartRequested, true)
+
+    // 7. 正常撤销
+    assert.equal(await agents.revoke(issued.id), true)
+    assert.equal(await agents.revoke(issued.id), false)
+  } finally {
+    server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done()))
+    await store.close(); await rm(directory, { recursive: true })
+  }
+})
