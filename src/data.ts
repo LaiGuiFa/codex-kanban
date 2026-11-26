@@ -104,15 +104,23 @@ export interface Task {
   attachments?: Attachment[]
 }
 export interface Attachment { id: string; name: string; size: number; mimeType: string; createdAt: number }
+export interface TrashedTask extends Task {
+  trashedAt: number
+}
 export interface BoardData {
   version: 1
   revision?: number
   operations?: string[]
   tasks: Task[]
+  trashedTasks?: TrashedTask[]
   projects: Project[]
   nextNumber: number
 }
 export type TaskDraft = Pick<Task, 'title' | 'description' | 'projectId' | 'modelId' | 'urgency' | 'checklist' | 'attachments'>
+
+export function hasTaskId(board: Pick<BoardData, 'tasks' | 'trashedTasks'>, id: string): boolean {
+  return board.tasks.some((task) => task.id === id) || (board.trashedTasks ?? []).some((task) => task.id === id)
+}
 
 export function isTaskProjectLocked(task: Task): boolean {
   if (task.projectSnapshot || (task.status !== 'saved' && task.status !== 'todo')) return true
@@ -297,9 +305,10 @@ export function validateBoard(value: unknown): BoardData {
     if (!validProject(p) || projects.has(p.id)) throw new Error('invalid project')
     projects.add(p.id)
   }
+  if (data.trashedTasks !== undefined && !Array.isArray(data.trashedTasks)) throw new Error('invalid trashed tasks')
   const ids = new Set<string>()
   const attachmentIds = new Set<string>()
-  const tasks = data.tasks.map((t) => {
+  const validateTaskEntry = <T extends Task>(t: T): T => {
     if (!t || typeof t.id !== 'string' || !t.id || ids.has(t.id) ||
       typeof t.title !== 'string' || !t.title.trim() || t.title.length > 100 ||
       typeof t.description !== 'string' || t.description.length > 10_000 || !projects.has(t.projectId) ||
@@ -342,8 +351,15 @@ export function validateBoard(value: unknown): BoardData {
     }
     ids.add(t.id)
     return { ...t, checklist, activity, attachments }
-  })
-  return { ...data, tasks }
+  }
+  const tasks = data.tasks.map((t) => validateTaskEntry(t))
+  const trashedTasks = data.trashedTasks === undefined
+    ? undefined
+    : data.trashedTasks.map((t) => {
+      if (!t || !Number.isFinite(t.trashedAt) || !Number.isFinite(new Date(t.trashedAt).getTime())) throw new Error('invalid trashed task')
+      return validateTaskEntry(t)
+    })
+  return trashedTasks === undefined ? { ...data, tasks } : { ...data, tasks, trashedTasks }
 }
 
 // 数据集中保存，读取时校验引用与状态，避免损坏数据使页面无法打开。

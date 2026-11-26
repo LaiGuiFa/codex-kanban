@@ -8,6 +8,7 @@ import type { CodexService } from './codex.ts'
 import { projectGitOverview, projectGitPatch } from './git.ts'
 import type { CodexRun } from '../src/codex-types.ts'
 import {
+  hasTaskId,
   isValidModelId,
   MAX_CHECKLIST_ITEMS,
   MAX_CHECKLIST_TEXT,
@@ -647,7 +648,7 @@ export class SupervisorService {
           const project = draft.projects.find((entry) => entry.id === found.projectId)
           if (!project) throw new BoardError(404, 'project', '目标项目已不存在，无法创建任务。')
           let number = draft.nextNumber
-          while (draft.tasks.some((entry) => entry.id === `KB-${String(number).padStart(3, '0')}`)) number++
+          while (hasTaskId(draft, `KB-${String(number).padStart(3, '0')}`)) number++
           const id = `KB-${String(number).padStart(3, '0')}`
           const targetStatus = found.targetStatus === 'saved' ? 'saved' : 'todo'
           const modelId = found.modelId && isValidModelId(found.modelId) ? found.modelId : 'default'

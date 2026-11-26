@@ -3,7 +3,7 @@ import { open, readFile, rename, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
-import { isValidModelId, taskProject, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
+import { hasTaskId, isValidModelId, taskProject, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
 import type { AttachmentStore } from './attachments.ts'
 
 export interface AgentIdentity { id: string; label: string; projectIds: string[] }
@@ -202,7 +202,7 @@ export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, 
       const value = args as z.infer<typeof AGENT_SCHEMAS.taskboard_create>
       if (!actor.projectIds.includes(value.projectId) || !draft.projects.some((project) => project.id === value.projectId)) throw new BoardError(403, 'project_scope', '项目不在授权范围内。')
       let number = draft.nextNumber
-      while (draft.tasks.some((task) => task.id === `KB-${String(number).padStart(3, '0')}`)) number++
+      while (hasTaskId(draft, `KB-${String(number).padStart(3, '0')}`)) number++
       const id = `KB-${String(number).padStart(3, '0')}`
       draft.tasks.unshift({ id, title: value.title, description: value.description, projectId: value.projectId, modelId: value.modelId, urgency: value.urgency, status: value.status, createdAt: now, updatedAt: now, checklist: [], activity: [event('created', 'Agent 创建任务。')] })
       draft.nextNumber = number + 1

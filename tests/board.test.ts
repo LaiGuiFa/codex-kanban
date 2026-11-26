@@ -7,7 +7,7 @@ import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { BoardStore } from '../server/store.ts'
 import { createBoardServer } from '../server/http.ts'
-import { createDemoBoard } from '../src/data.ts'
+import { createDemoBoard, hasTaskId, validateBoard } from '../src/data.ts'
 
 test('旧台账导入、重启恢复、任务版本和并发冲突', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'kanban-test-'))
@@ -131,6 +131,86 @@ test('网页 API 的会话、来源、CSRF、导入与版本检查', async () =>
   } finally {
     server.closeAllConnections()
     await new Promise<void>((done) => server.close(() => done()))
+    await store.close()
+    await rm(directory, { recursive: true })
+  }
+})
+
+test('垃圾箱支持移入、持久化恢复、项目锁定保护、ID 防碰撞与并发名额释放', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-trash-'))
+  let store = await BoardStore.open(directory)
+  try {
+    const demo = createDemoBoard()
+    const imported = await store.replace(0, demo, true)
+    const inProgress = imported.tasks.find((task) => task.status === 'in_progress')!
+    assert.ok(inProgress.projectSnapshot)
+
+    // 1. 移入垃圾箱并落盘持久化
+    const trashedAt = Date.now()
+    const afterTrash = await store.replace(imported.revision!, {
+      ...imported,
+      tasks: imported.tasks.filter((task) => task.id !== inProgress.id),
+      trashedTasks: [{ ...inProgress, trashedAt }],
+    }, false, randomUUID())
+    assert.equal(afterTrash.trashedTasks?.length, 1)
+    assert.equal(afterTrash.tasks.some((task) => task.id === inProgress.id), false)
+    assert.equal(hasTaskId(afterTrash, inProgress.id), true)
+
+    // 2. 重启后垃圾箱数据完整保留
+    await store.close()
+    store = await BoardStore.open(directory)
+    const reopened = store.snapshot()
+    assert.equal(reopened.trashedTasks?.length, 1)
+    assert.equal(reopened.trashedTasks![0].id, inProgress.id)
+
+    // 3. 校验：垃圾箱任务与活跃任务 ID 重复或无效 trashedAt 会被拒绝
+    assert.throws(() => validateBoard({
+      ...reopened,
+      tasks: [inProgress, ...reopened.tasks],
+    }), /invalid task/)
+    assert.throws(() => validateBoard({
+      ...reopened,
+      trashedTasks: [{ ...reopened.trashedTasks![0], trashedAt: Number.NaN }],
+    }), /invalid trashed task/)
+
+    // 4. 已锁定项目的任务即使先入垃圾箱再还原，也不能篡改所属项目
+    const otherProject = reopened.projects.find((project) => project.id !== inProgress.projectId)!
+    await assert.rejects(
+      store.replace(reopened.revision!, {
+        ...reopened,
+        tasks: [{ ...inProgress, projectId: otherProject.id, projectSnapshot: otherProject }, ...reopened.tasks],
+        trashedTasks: [],
+      }, false, randomUUID()),
+      /不能修改其所属项目/,
+    )
+
+    // 5. 移入垃圾箱后释放并发名额；当进行中已满 3 项时，无法直接以 in_progress 还原，降级至 todo 可正常还原
+    const todos = reopened.tasks.filter((task) => task.status === 'todo').slice(0, 2)
+    const filled = await store.replace(reopened.revision!, {
+      ...reopened,
+      tasks: reopened.tasks.map((task) => todos.some((entry) => entry.id === task.id) ? { ...task, status: 'in_progress' } : task),
+    }, false, randomUUID())
+    assert.equal(filled.tasks.filter((task) => task.status === 'in_progress').length, 3)
+
+    const { trashedAt: _removedAt, ...restoredRaw } = filled.trashedTasks![0]
+    await assert.rejects(
+      store.replace(filled.revision!, {
+        ...filled,
+        tasks: [restoredRaw, ...filled.tasks],
+        trashedTasks: [],
+      }, false, randomUUID()),
+      /进行中队列最多只能同时执行/,
+    )
+
+    const restoredAsTodo = await store.replace(filled.revision!, {
+      ...filled,
+      tasks: [{ ...restoredRaw, status: 'todo' }, ...filled.tasks],
+      trashedTasks: [],
+    }, false, randomUUID())
+    assert.equal(restoredAsTodo.trashedTasks?.length, 0)
+    assert.equal(restoredAsTodo.tasks.find((task) => task.id === inProgress.id)?.status, 'todo')
+    assert.equal(restoredAsTodo.tasks.find((task) => task.id === inProgress.id)?.projectSnapshot?.id, inProgress.projectId)
+  } finally {
     await store.close()
     await rm(directory, { recursive: true })
   }

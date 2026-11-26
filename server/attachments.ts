@@ -70,7 +70,7 @@ export class AttachmentStore {
     } catch { throw new BoardError(404, 'attachment', '附件文件不存在或元信息无效。') }
   }
   async verify(board: BoardData) {
-    for (const task of board.tasks) for (const attachment of task.attachments ?? []) {
+    for (const task of [...board.tasks, ...(board.trashedTasks ?? [])]) for (const attachment of task.attachments ?? []) {
       const metadata = await this.metadata(attachment.id)
       if ((['id', 'name', 'size', 'mimeType', 'createdAt'] as const).some((key) => metadata[key] !== attachment[key]) || Object.keys(attachment).length !== 5) throw new BoardError(400, 'attachment_metadata', '附件元信息不可修改，请重新上传。')
     }

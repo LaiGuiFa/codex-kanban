@@ -77,7 +77,7 @@ export class BoardStore {
         data = { ...createDemoBoard(), tasks: [], nextNumber: 1, revision: 0 }
       }
       // 旧台账尚无快照，已开始的任务以升级时的项目信息锁定。
-      for (const task of data.tasks) {
+      for (const task of [...data.tasks, ...(data.trashedTasks ?? [])]) {
         if (isTaskProjectLocked(task) && !task.projectSnapshot) task.projectSnapshot = { ...taskProject(task, data.projects)! }
       }
       return new BoardStore(directory, { ...data, revision: data.revision ?? 0 }, lock)
@@ -105,15 +105,16 @@ export class BoardStore {
           throw new BoardError(409, 'in_progress_limit', `进行中队列最多只能同时执行 ${MAX_IN_PROGRESS_TASKS} 个任务；请先完成当前任务，或在待办任务中启动执行加入排队。`)
         }
       }
-      for (const task of draft.tasks) {
-        const previous = this.data.tasks.find((entry) => entry.id === task.id)
+      const previousById = new Map([...this.data.tasks, ...(this.data.trashedTasks ?? [])].map((entry) => [entry.id, entry]))
+      for (const task of [...draft.tasks, ...(draft.trashedTasks ?? [])]) {
+        const previous = previousById.get(task.id)
         if (previous && isTaskProjectLocked(previous)) {
           const project = taskProject(previous, this.data.projects)!
           if (task.projectId !== previous.projectId || task.projectSnapshot &&
             (['id', 'name', 'path', 'color'] as const).some((key) => task.projectSnapshot![key] !== project[key])) {
             throw new BoardError(409, 'task_project_locked', '任务已进入进行中或后续状态，不能修改其所属项目或项目信息。')
           }
-          // 即使退回已保存/待办或旧客户端省略快照，也不能解除锁定。
+          // 即使退回已保存/待办、移入垃圾箱或旧客户端省略快照，也不能解除锁定。
           task.projectSnapshot = { ...project }
         } else if (isTaskProjectLocked(task)) {
           const project = draft.projects.find((entry) => entry.id === task.projectId)
@@ -127,8 +128,8 @@ export class BoardStore {
       const next = validateBoard(draft)
       next.revision = this.data.revision! + 1
       next.operations = [...(this.data.operations ?? []), ...(operationId ? [operationId] : [])].slice(-100)
-      for (const task of next.tasks) {
-        const previous = this.data.tasks.find((entry) => entry.id === task.id)
+      for (const task of [...next.tasks, ...(next.trashedTasks ?? [])]) {
+        const previous = previousById.get(task.id)
         const same = previous && JSON.stringify({ ...previous, version: 0 }) === JSON.stringify({ ...task, version: 0 })
         task.version = previous ? (previous.version ?? 1) + (same ? 0 : 1) : 1
       }

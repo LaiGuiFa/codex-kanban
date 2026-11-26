@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useRef, useSt
 import {
   ArrowDown,
   ArrowDownWideNarrow,
+  ArrowLeft,
   ArrowRight,
   ArrowUp,
   Bot,
@@ -34,6 +35,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Send,
@@ -55,6 +57,7 @@ import {
   MAX_TASK_ATTACHMENTS,
   TASK_DECISIONS,
   taskWithActivity,
+  hasTaskId,
   isTaskProjectLocked,
   taskProject,
   type BoardData,
@@ -63,6 +66,7 @@ import {
   type Task,
   type TaskDraft,
   type TaskDecision,
+  type TrashedTask,
   type Urgency,
 } from './data'
 import { boardRequest, BoardRequestError, restartService, serviceRequest, type PairingKeyStatus } from './api'
@@ -782,7 +786,6 @@ function TaskDetail({
   onOpenSupervisor: (taskId: string) => void
   onRefreshSupervisor: () => Promise<void>
 }) {
-  const [confirmDelete, setConfirmDelete] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
   const [activeTab, setActiveTab] = useState<DetailTab>('overview')
   const [codexSummary, setCodexSummary] = useState<CodexStatusSummary>({ count: 0, hasPendingApproval: false })
@@ -831,10 +834,23 @@ function TaskDetail({
         </>
       }
       headerActions={
-        <button type="button" className="button secondary compact-btn" onClick={onEdit}>
-          <Pencil size={13} />
-          编辑
-        </button>
+        <>
+          <button type="button" className="button secondary compact-btn" disabled={unavailable} onClick={onEdit}>
+            <Pencil size={13} />
+            编辑
+          </button>
+          <button
+            type="button"
+            className="button secondary compact-btn detail-trash-header-btn"
+            aria-label="移入垃圾箱"
+            title="移入垃圾箱（可随时还原）"
+            disabled={unavailable}
+            onClick={onDelete}
+          >
+            <Trash2 size={13} />
+            移入垃圾箱
+          </button>
+        </>
       }
       onClose={onClose}
       className="detail-modal"
@@ -1138,25 +1154,16 @@ function TaskDetail({
               <span>更新于 {relativeTime(task.updatedAt)}</span>
             </div>
 
-            {confirmDelete ? (
-              <div className="sidebar-delete-confirm">
-                <span>确定永久删除此任务？</span>
-                <div>
-                  <button type="button" className="button secondary compact-btn" onClick={() => setConfirmDelete(false)}>取消</button>
-                  <button type="button" className="button danger compact-btn" onClick={onDelete}>确认删除</button>
-                </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="sidebar-delete-trigger"
-                aria-label="删除任务"
-                onClick={() => setConfirmDelete(true)}
-              >
-                <Trash2 size={13} />
-                删除此任务
-              </button>
-            )}
+            <button
+              type="button"
+              className="sidebar-delete-trigger"
+              aria-label="移入垃圾箱"
+              title="移入垃圾箱，可随时还原"
+              onClick={onDelete}
+            >
+              <Trash2 size={13} />
+              移入垃圾箱
+            </button>
           </div>
         </aside>
       </div>
@@ -1254,6 +1261,7 @@ function TaskCard({
   isDragging = false,
   onOpen,
   onDrag,
+  onTrash,
 }: {
   task: Task
   project?: Project
@@ -1263,6 +1271,7 @@ function TaskCard({
   isDragging?: boolean
   onOpen: () => void
   onDrag: (id: string | null) => void
+  onTrash: () => void
 }) {
   const checked = task.checklist.filter((item) => item.checked).length
   const totalChecklist = task.checklist.length
@@ -1281,6 +1290,7 @@ function TaskCard({
       draggable
       onClick={onOpen}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
           onOpen()
@@ -1296,6 +1306,20 @@ function TaskCard({
       <div className="card-top">
         <span className="task-id">{task.id}</span>
         <UrgencyMark value={task.urgency} />
+        <button
+          type="button"
+          className="icon-button card-trash-btn"
+          aria-label={`将 ${task.id} 移入垃圾箱`}
+          title="移入垃圾箱（可随时还原）"
+          draggable={false}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation()
+            onTrash()
+          }}
+        >
+          <Trash2 size={13} />
+        </button>
         <GripVertical className="drag-handle" size={14} />
       </div>
 
@@ -1345,9 +1369,284 @@ function TaskCard({
   )
 }
 
+function TrashView({
+  tasks,
+  projects,
+  codexModels,
+  disabled,
+  onBack,
+  onRestore,
+  onPurge,
+  onEmpty,
+}: {
+  tasks: TrashedTask[]
+  projects: Project[]
+  codexModels: CodexModel[]
+  disabled: boolean
+  onBack: () => void
+  onRestore: (id: string) => void
+  onPurge: (id: string) => void
+  onEmpty: () => void
+}) {
+  const [trashQuery, setTrashQuery] = useState('')
+  const [trashProject, setTrashProject] = useState('all')
+  const [confirmPurgeId, setConfirmPurgeId] = useState<string | null>(null)
+  const [confirmEmpty, setConfirmEmpty] = useState(false)
+
+  useEffect(() => {
+    if (confirmPurgeId && !tasks.some((t) => t.id === confirmPurgeId)) setConfirmPurgeId(null)
+    if (tasks.length === 0) setConfirmEmpty(false)
+  }, [tasks, confirmPurgeId])
+
+  const needle = trashQuery.trim().toLowerCase()
+  const visible = tasks
+    .filter((t) =>
+      (trashProject === 'all' || t.projectId === trashProject) &&
+      (!needle || `${t.id} ${t.title} ${t.description}`.toLowerCase().includes(needle)),
+    )
+    .slice()
+    .sort((a, b) => b.trashedAt - a.trashedAt)
+  const hasFilters = Boolean(needle || trashProject !== 'all')
+
+  return (
+    <div className="trash-workspace">
+      <section className="workspace-header trash-header" aria-label="垃圾箱概览">
+        <div className="workspace-title-group">
+          <div className="workspace-title-line">
+            <span className="trash-title-icon"><Trash2 size={17} /></span>
+            <h1>垃圾箱</h1>
+            <span className="title-badge">{tasks.length}</span>
+          </div>
+          <p className="trash-subtitle">
+            移入垃圾箱的任务不计入看板统计与并发名额，也不会被主管助手或 Agent 操作；需要时可随时还原，或彻底删除释放空间。
+          </p>
+        </div>
+
+        <div className="workspace-header-right trash-header-actions">
+          <button type="button" className="button secondary compact-btn" onClick={onBack}>
+            <ArrowLeft size={14} />
+            返回看板
+          </button>
+          {tasks.length > 0 && (
+            confirmEmpty ? (
+              <div className="trash-inline-confirm" role="alert">
+                <span>永久清空全部 {tasks.length} 项？</span>
+                <button type="button" className="button secondary compact-btn" onClick={() => setConfirmEmpty(false)}>取消</button>
+                <button
+                  type="button"
+                  className="button danger compact-btn"
+                  disabled={disabled}
+                  onClick={() => {
+                    setConfirmEmpty(false)
+                    onEmpty()
+                  }}
+                >
+                  确认清空
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="button danger-soft compact-btn"
+                disabled={disabled}
+                onClick={() => {
+                  setConfirmPurgeId(null)
+                  setConfirmEmpty(true)
+                }}
+              >
+                <Trash2 size={14} />
+                清空垃圾箱
+              </button>
+            )
+          )}
+        </div>
+      </section>
+
+      <section className="board-panel trash-panel" aria-label="垃圾箱任务列表">
+        {tasks.length > 0 && (
+          <div className="board-toolbar trash-toolbar">
+            <div className="toolbar-left">
+              <div className="search-box">
+                <Search size={14} />
+                <input
+                  aria-label="搜索垃圾箱任务"
+                  placeholder="搜索已删除的任务…"
+                  value={trashQuery}
+                  onChange={(e) => setTrashQuery(e.target.value)}
+                />
+                {trashQuery && (
+                  <button type="button" className="icon-button" aria-label="清空搜索" onClick={() => setTrashQuery('')}>
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+              {hasFilters && (
+                <div className="filter-summary">
+                  <span>匹配 {visible.length} 项</span>
+                  <button
+                    type="button"
+                    className="text-button filter-reset-btn"
+                    onClick={() => { setTrashQuery(''); setTrashProject('all') }}
+                  >
+                    <X size={12} />重置
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="toolbar-actions">
+              <label className="toolbar-select project-filter-select">
+                <Folder size={13} />
+                <select
+                  aria-label="按项目筛选垃圾箱"
+                  value={trashProject}
+                  onChange={(e) => setTrashProject(e.target.value)}
+                >
+                  <option value="all">全部项目</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+                <ChevronDown size={12} />
+              </label>
+            </div>
+          </div>
+        )}
+
+        {visible.length > 0 ? (
+          <ul className="trash-list">
+            {visible.map((task) => {
+              const status = STATUSES.find((s) => s.id === task.status)!
+              const StatusIcon = STATUS_ICONS[task.status]
+              const project = taskProject(task, projects)
+              const checked = task.checklist.filter((item) => item.checked).length
+              const attachmentCount = task.attachments?.length ?? 0
+              const confirming = confirmPurgeId === task.id
+
+              return (
+                <li key={task.id} className="trash-item">
+                  <div className="trash-item-main">
+                    <div className="trash-item-head">
+                      <span className="task-id-chip">{task.id}</span>
+                      <span className="status-pill" style={{ color: status.color }} title={`原所在队列：${status.label}`}>
+                        <StatusIcon size={12} />
+                        原状态 · {status.label}
+                      </span>
+                      <UrgencyMark value={task.urgency} />
+                      <ProjectDot project={project} />
+                    </div>
+                    <h3 className="trash-item-title">{task.title}</h3>
+                    {task.description.trim() && (
+                      <p className="trash-item-desc">{task.description.trim()}</p>
+                    )}
+                    <div className="trash-item-meta">
+                      <span title={new Date(task.trashedAt).toLocaleString('zh-CN')}>
+                        <Trash2 size={11} />
+                        移入于 {relativeTime(task.trashedAt)}
+                      </span>
+                      <span>
+                        <Sparkles size={11} />
+                        {modelLabel(task.modelId, codexModels)}
+                      </span>
+                      {task.checklist.length > 0 && (
+                        <span>
+                          <ListChecks size={11} />
+                          验收 {checked}/{task.checklist.length}
+                        </span>
+                      )}
+                      {attachmentCount > 0 && (
+                        <span>
+                          <Paperclip size={11} />
+                          {attachmentCount} 个附件
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="trash-item-actions">
+                    {confirming ? (
+                      <div className="trash-inline-confirm" role="alert">
+                        <span>永久删除后无法恢复</span>
+                        <button type="button" className="button secondary compact-btn" onClick={() => setConfirmPurgeId(null)}>取消</button>
+                        <button
+                          type="button"
+                          className="button danger compact-btn"
+                          disabled={disabled}
+                          onClick={() => {
+                            setConfirmPurgeId(null)
+                            onPurge(task.id)
+                          }}
+                        >
+                          确认删除
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="button secondary compact-btn trash-restore-btn"
+                          disabled={disabled}
+                          onClick={() => onRestore(task.id)}
+                        >
+                          <RotateCcw size={13} />
+                          还原任务
+                        </button>
+                        <button
+                          type="button"
+                          className="button danger-ghost compact-btn"
+                          disabled={disabled}
+                          onClick={() => {
+                            setConfirmEmpty(false)
+                            setConfirmPurgeId(task.id)
+                          }}
+                        >
+                          <Trash2 size={13} />
+                          彻底删除
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        ) : (
+          <div className="trash-empty">
+            <div className="trash-empty-icon">
+              <Trash2 size={28} />
+            </div>
+            <strong>{hasFilters ? '没有找到匹配的已删任务' : '垃圾箱是空的'}</strong>
+            <p>
+              {hasFilters
+                ? '尝试调整搜索关键词或项目筛选条件。'
+                : '想移除不需要的任务时，可以直接拖动卡片到底部悬浮垃圾箱，或点击卡片/列表右侧的垃圾箱按钮。'}
+            </p>
+            {hasFilters ? (
+              <button
+                type="button"
+                className="button secondary compact-btn"
+                onClick={() => { setTrashQuery(''); setTrashProject('all') }}
+              >
+                清除筛选
+              </button>
+            ) : (
+              <button type="button" className="button primary compact-btn" onClick={onBack}>
+                <ArrowLeft size={14} />
+                回到任务看板
+              </button>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
 export function App() {
   const [initial] = useState(loadBoard)
   const [data, setData] = useState<BoardData>(() => ({ ...initial.data, tasks: [], nextNumber: 1 }))
+  const dataRef = useRef(data)
+  dataRef.current = data
   const [connected, setConnected] = useState(false)
   const [serviceError, setServiceError] = useState('正在连接本地台账…')
   const [hasLegacyData] = useState(() => {
@@ -1357,6 +1656,7 @@ export function App() {
   const uncertainWrite = useRef(false)
   const [saving, setSaving] = useState(false)
   const [restarting, setRestarting] = useState(false)
+  const [section, setSection] = useState<'tasks' | 'trash'>('tasks')
   const [projectId, setProjectId] = useState('all')
   const [urgency, setUrgency] = useState<'all' | Urgency>('all')
   const [query, setQuery] = useState('')
@@ -1384,10 +1684,12 @@ export function App() {
   const syncNowRef = useRef<() => Promise<void>>(async () => {})
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropStatus, setDropStatus] = useState<Status | null>(null)
-  const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null)
+  const [dropTrash, setDropTrash] = useState(false)
+  const [toast, setToast] = useState<{ text: string; error?: boolean; action?: { label: string; onClick: () => void } } | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
+  const trashedTasks = data.trashedTasks ?? []
   const activeProject = data.projects.find((p) => p.id === projectId)
   const liveDetail = data.tasks.find((t) => t.id === detailId)
   const detailSnapshot = useRef<Task | undefined>(undefined)
@@ -1517,7 +1819,7 @@ export function App() {
   }, [queueStatus])
   useEffect(() => {
     if (!toast || toast.error) return
-    const timer = setTimeout(() => setToast(null), 3_500)
+    const timer = setTimeout(() => setToast(null), toast.action ? 7_000 : 3_500)
     return () => clearTimeout(timer)
   }, [toast])
 
@@ -1553,7 +1855,12 @@ export function App() {
     finally { writing.current = false; setSaving(false); setRestarting(false) }
   }
 
-  const commit = async (next: BoardData, message: string, importing = false): Promise<boolean> => {
+  const commit = async (
+    next: BoardData,
+    message: string,
+    importing = false,
+    toastAction?: { label: string; onClick: () => void },
+  ): Promise<boolean> => {
     if (!connected || writing.current) {
       setToast({ text: writing.current ? '正在保存，请稍候。' : '本地服务未连接，修改尚未保存。', error: true })
       return false
@@ -1562,16 +1869,18 @@ export function App() {
     setSaving(true)
     const operationId = crypto.randomUUID()
     try {
-      const saved = await boardRequest(importing ? '/api/import' : '/api/board', { expectedRevision: data.revision ?? 0, board: next, operationId })
+      const saved = await boardRequest(importing ? '/api/import' : '/api/board', { expectedRevision: dataRef.current.revision ?? 0, board: next, operationId })
+      dataRef.current = saved
       setData(saved)
-      setToast({ text: message })
+      setToast({ text: message, action: toastAction })
       return true
     } catch (error) {
       try {
         const current = await boardRequest()
+        dataRef.current = current
         setData(current)
         if (current.operations?.includes(operationId)) {
-          setToast({ text: message })
+          setToast({ text: message, action: toastAction })
           return true
         }
       } catch { /* 回执未知时保留草稿，暂停写入，防止重复建卡或追加评论。 */ }
@@ -1677,9 +1986,9 @@ export function App() {
       }
       if (await commit(next, '任务修改已保存')) setForm(null)
     } else {
-      // ID 分配时避开已有记录，确保删除与重新创建不会误关联任务。
+      // ID 分配时避开已有记录与垃圾箱任务，确保删除、还原与重新创建不会误关联任务。
       let number = data.nextNumber
-      while (data.tasks.some((t) => t.id === `KB-${String(number).padStart(3, '0')}`)) number++
+      while (hasTaskId(data, `KB-${String(number).padStart(3, '0')}`)) number++
       const task = taskWithActivity({
         ...draft,
         id: `KB-${String(number).padStart(3, '0')}`,
@@ -1695,6 +2004,7 @@ export function App() {
         )
       ) {
         setForm(null)
+        setSection('tasks')
         setQuery('')
         setUrgency('all')
         if (projectId !== 'all' && projectId !== task.projectId) setProjectId(task.projectId)
@@ -1702,8 +2012,91 @@ export function App() {
     }
   }
 
+  const restoreTask = async (id: string): Promise<boolean> => {
+    const current = dataRef.current
+    const target = (current.trashedTasks ?? []).find((t) => t.id === id)
+    if (!target) {
+      setToast({ text: '该任务已不在垃圾箱中。', error: true })
+      return false
+    }
+    const now = Date.now()
+    const currentInProgress = current.tasks.filter((t) => t.status === 'in_progress').length
+    const fallbackToTodo = target.status === 'in_progress' && currentInProgress >= MAX_IN_PROGRESS_TASKS
+    const restoredStatus: Status = fallbackToTodo ? 'todo' : target.status
+    const statusLabel = STATUSES.find((s) => s.id === restoredStatus)!.label
+    const { trashedAt: _trashedAt, ...baseTask } = target
+    const restored = taskWithActivity(
+      { ...baseTask, status: restoredStatus },
+      'status',
+      fallbackToTodo
+        ? `从垃圾箱还原（进行中并发已满，已恢复至「${statusLabel}」）。`
+        : `从垃圾箱还原，恢复至「${statusLabel}」。`,
+      now,
+    )
+    const remainingTrash = (current.trashedTasks ?? []).filter((t) => t.id !== id)
+    return commit(
+      { ...current, tasks: [restored, ...current.tasks], trashedTasks: remainingTrash },
+      fallbackToTodo
+        ? `已还原 ${target.id} 至「${statusLabel}」（进行中并发已满）`
+        : `已还原 ${target.id} 至「${statusLabel}」`,
+    )
+  }
+
+  const trashTask = async (id: string): Promise<boolean> => {
+    const current = dataRef.current
+    const task = current.tasks.find((t) => t.id === id)
+    if (!task) return false
+    const now = Date.now()
+    const trashed: TrashedTask = {
+      ...taskWithActivity(task, 'status', '任务已移入垃圾箱。', now),
+      trashedAt: now,
+    }
+    const ok = await commit(
+      {
+        ...current,
+        tasks: current.tasks.filter((t) => t.id !== id),
+        trashedTasks: [trashed, ...(current.trashedTasks ?? [])],
+      },
+      `已将 ${task.id} 移入垃圾箱`,
+      false,
+      { label: '撤销', onClick: () => { void restoreTask(id) } },
+    )
+    if (ok) {
+      if (detailId === id) {
+        setDetailId(null)
+        setDecision(null)
+      }
+      if (form?.task?.id === id) setForm(null)
+    }
+    return ok
+  }
+
+  const purgeTask = async (id: string): Promise<boolean> => {
+    const current = dataRef.current
+    if (!(current.trashedTasks ?? []).some((t) => t.id === id)) return false
+    return commit(
+      { ...current, trashedTasks: (current.trashedTasks ?? []).filter((t) => t.id !== id) },
+      `已永久删除 ${id}`,
+    )
+  }
+
+  const emptyTrash = async (): Promise<boolean> => {
+    const current = dataRef.current
+    const count = current.trashedTasks?.length ?? 0
+    if (count === 0) return false
+    return commit(
+      { ...current, trashedTasks: [] },
+      `已清空垃圾箱（永久删除 ${count} 项任务）`,
+    )
+  }
+
   const selectProject = (id: string) => {
+    setSection('tasks')
     setProjectId(id)
+    setSidebarOpen(false)
+  }
+  const openTrash = () => {
+    setSection('trash')
     setSidebarOpen(false)
   }
   const resetFilters = () => {
@@ -1753,12 +2146,39 @@ export function App() {
           <div className="sidebar-section-label">视图</div>
           <nav aria-label="工作台导航">
             <button
-              className={`nav-item ${projectId === 'all' ? 'active' : ''}`}
+              className={`nav-item ${section === 'tasks' && projectId === 'all' ? 'active' : ''}`}
               onClick={() => selectProject('all')}
             >
               <LayoutGrid size={15} />
               <span>全部任务</span>
               <span className="nav-count">{data.tasks.length}</span>
+            </button>
+            <button
+              className={`nav-item trash-nav-item ${section === 'trash' ? 'active' : ''} ${dragId && dropTrash ? 'drop-active' : ''}`}
+              onClick={openTrash}
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes(DRAG_TYPE)) {
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  setDropStatus(null)
+                  setDropTrash(true)
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropTrash(false)
+              }}
+              onDrop={(e) => {
+                e.preventDefault()
+                const id = e.dataTransfer.getData(DRAG_TYPE)
+                setDragId(null)
+                setDropStatus(null)
+                setDropTrash(false)
+                if (id) void trashTask(id)
+              }}
+            >
+              <Trash2 size={15} />
+              <span>垃圾箱</span>
+              <span className={`nav-count ${trashedTasks.length > 0 ? 'has-trash' : ''}`}>{trashedTasks.length}</span>
             </button>
           </nav>
 
@@ -1772,9 +2192,9 @@ export function App() {
             {data.projects.map((p) => {
               const count = data.tasks.filter((t) => t.projectId === p.id).length
               return (
-                <div key={p.id} className={`project-nav-row ${p.id === projectId ? 'active' : ''}`}>
+                <div key={p.id} className={`project-nav-row ${section === 'tasks' && p.id === projectId ? 'active' : ''}`}>
                   <button
-                    className={`nav-item project-nav-item ${p.id === projectId ? 'active' : ''}`}
+                    className={`nav-item project-nav-item ${section === 'tasks' && p.id === projectId ? 'active' : ''}`}
                     onClick={() => selectProject(p.id)}
                   >
                     <span className="project-dot-mark" style={{ backgroundColor: p.color }} />
@@ -1849,8 +2269,17 @@ export function App() {
             </button>
             <ChevronRight size={13} />
             <span className="breadcrumb-current">
-              {activeProject && <i className="breadcrumb-dot" style={{ backgroundColor: activeProject.color }} />}
-              {activeProject?.name ?? '全部任务'}
+              {section === 'trash' ? (
+                <>
+                  <Trash2 size={13} className="breadcrumb-trash-icon" />
+                  垃圾箱
+                </>
+              ) : (
+                <>
+                  {activeProject && <i className="breadcrumb-dot" style={{ backgroundColor: activeProject.color }} />}
+                  {activeProject?.name ?? '全部任务'}
+                </>
+              )}
             </span>
           </div>
 
@@ -1891,6 +2320,19 @@ export function App() {
         </header>
 
         <div className="workspace-content">
+          {section === 'trash' ? (
+            <TrashView
+              tasks={trashedTasks}
+              projects={data.projects}
+              codexModels={codexModels}
+              disabled={!connected || saving}
+              onBack={() => setSection('tasks')}
+              onRestore={(id) => { void restoreTask(id) }}
+              onPurge={(id) => { void purgeTask(id) }}
+              onEmpty={() => { void emptyTrash() }}
+            />
+          ) : (
+          <>
           {/* 紧凑一体式工作区标题与核心指标条 */}
           <section className="workspace-header" aria-label="工作区概览">
             <div className="workspace-title-group">
@@ -2044,6 +2486,18 @@ export function App() {
                   </select>
                   <ChevronDown size={12} />
                 </label>
+
+                <button
+                  type="button"
+                  className={`toolbar-trash-btn ${trashedTasks.length > 0 ? 'has-items' : ''}`}
+                  aria-label={`打开垃圾箱（${trashedTasks.length} 项任务）`}
+                  title="打开垃圾箱"
+                  onClick={openTrash}
+                >
+                  <Trash2 size={13} />
+                  <span>垃圾箱</span>
+                  {trashedTasks.length > 0 && <span className="toolbar-trash-badge">{trashedTasks.length}</span>}
+                </button>
               </div>
             </div>
 
@@ -2156,8 +2610,12 @@ export function App() {
                               onOpen={() => setDetailId(task.id)}
                               onDrag={(id) => {
                                 setDragId(id)
-                                if (!id) setDropStatus(null)
+                                if (!id) {
+                                  setDropStatus(null)
+                                  setDropTrash(false)
+                                }
                               }}
+                              onTrash={() => { void trashTask(task.id) }}
                             />
                           ))}
                           {tasks.length === 0 && (
@@ -2194,6 +2652,7 @@ export function App() {
                       <th>验收</th>
                       <th>模型</th>
                       <th>最近更新</th>
+                      <th className="table-action-col" aria-label="快捷操作" />
                     </tr>
                   </thead>
                   <tbody>
@@ -2240,6 +2699,20 @@ export function App() {
                           </td>
                           <td className="muted">{modelLabel(task.modelId, codexModels)}</td>
                           <td className="muted">{relativeTime(task.updatedAt)}</td>
+                          <td className="table-action-cell">
+                            <button
+                              type="button"
+                              className="icon-button table-trash-btn"
+                              aria-label={`将 ${task.id} 移入垃圾箱`}
+                              title="移入垃圾箱（可随时还原）"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void trashTask(task.id)
+                              }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </td>
                         </tr>
                       )
                     })}
@@ -2267,16 +2740,53 @@ export function App() {
               <span>
                 <GripVertical size={12} />
                 {view === 'board'
-                  ? `拖动卡片可流转状态 · 进行中并发上限 ${MAX_IN_PROGRESS_TASKS} 个（主管与代码审查不占名额）`
-                  : `点击任务行可查看详情 · 进行中并发上限 ${MAX_IN_PROGRESS_TASKS} 个（主管与代码审查不占名额）`}
+                  ? `拖动卡片可流转状态或拖至底部垃圾箱 · 进行中并发上限 ${MAX_IN_PROGRESS_TASKS} 个（主管与代码审查不占名额）`
+                  : `点击任务行可查看详情，点击右侧图标可移入垃圾箱 · 进行中并发上限 ${MAX_IN_PROGRESS_TASKS} 个`}
               </span>
               <span>
                 共 {filtered.length} 项任务<span className="footer-dot">·</span>按 <kbd>N</kbd> 新建，<kbd>Ctrl K</kbd> 搜索
               </span>
             </footer>
           </section>
+          </>
+          )}
         </div>
       </main>
+
+      {dragId && section === 'tasks' && (
+        <div
+          className={`trash-drop-dock ${dropTrash ? 'is-over' : ''}`}
+          role="region"
+          aria-label="拖放到这里移入垃圾箱"
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes(DRAG_TYPE)) {
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'move'
+              setDropStatus(null)
+              setDropTrash(true)
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropTrash(false)
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            const id = e.dataTransfer.getData(DRAG_TYPE)
+            setDragId(null)
+            setDropStatus(null)
+            setDropTrash(false)
+            if (id) void trashTask(id)
+          }}
+        >
+          <span className="trash-drop-icon">
+            <Trash2 size={18} />
+          </span>
+          <div className="trash-drop-text">
+            <strong>{dropTrash ? '松手移入垃圾箱' : '拖放到这里移入垃圾箱'}</strong>
+            <span>移入后可随时在垃圾箱中还原</span>
+          </div>
+        </div>
+      )}
 
       {form && (
         <TaskForm
@@ -2322,12 +2832,7 @@ export function App() {
           onOpenSupervisor={(taskId) => openSupervisorForTask(taskId)}
           onRefreshSupervisor={refreshSupervisor}
           feedback={!liveDetail ? '任务已在其他页面删除。当前草稿仍保留，请复制需要的内容后关闭。' : toast?.error ? toast.text : undefined}
-          onDelete={async () => {
-            if (await commit({ ...data, tasks: data.tasks.filter((t) => t.id !== detail.id) }, '任务已删除')) {
-              setDetailId(null)
-              setDecision(null)
-            }
-          }}
+          onDelete={() => { void trashTask(detail.id) }}
         />
       )}
       {projectForm && (
@@ -2414,6 +2919,20 @@ export function App() {
         <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
           {toast.error ? <Circle size={16} /> : <CircleCheck size={16} />}
           <span>{toast.text}</span>
+          {toast.action && (
+            <button
+              type="button"
+              className="toast-action-btn"
+              onClick={() => {
+                const action = toast.action!
+                setToast(null)
+                action.onClick()
+              }}
+            >
+              <RotateCcw size={12} />
+              {toast.action.label}
+            </button>
+          )}
           <button className="icon-button" aria-label="关闭提示" onClick={() => setToast(null)}>
             <X size={14} />
           </button>
