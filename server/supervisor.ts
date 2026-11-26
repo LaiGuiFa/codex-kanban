@@ -457,11 +457,19 @@ export class SupervisorService {
     const parsed = supervisorResetSchema.safeParse(input)
     if (!parsed.success) throw new BoardError(400, 'supervisor_reset', '重置参数无效。')
     if (this.busy) throw new BoardError(409, 'supervisor_busy', '主管正在处理当前轮次，请稍后再重置会话。')
+    const hadThread = Boolean(this.state.threadId)
     this.state.threadId = undefined
     this.state.effectiveModel = undefined
     if (parsed.data.clearMessages) {
       this.state.messages = []
       this.state.unreadCount = 0
+    } else if (hadThread) {
+      this.pushMessage({
+        id: randomUUID(),
+        role: 'system',
+        text: '已开启新对话，后续消息将建立新的主管会话线程（历史记录已保留在上方）。',
+        createdAt: Date.now(),
+      }, false)
     }
     await this.persist()
     return this.snapshot()

@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Loader2,
+  MessageSquarePlus,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -117,6 +118,7 @@ export function SupervisorDrawer({
   const [selectedTaskId, setSelectedTaskId] = useState(focusTaskId ?? '')
   const [input, setInput] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [resetting, setResetting] = useState(false)
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null)
   const [removingPromptId, setRemovingPromptId] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -215,13 +217,18 @@ export function SupervisorDrawer({
   }
 
   const resetSession = async (clearMessages: boolean) => {
+    if (resetting || submitting || state?.busy) return
+    setResetting(true)
     setError('')
     try {
       const next = await serviceRequest('/api/supervisor/reset', 'POST', { clearMessages }) as SupervisorState
       onStateChange(next)
-      onNotify(clearMessages ? '主管会话与记录已清空' : '已重置主管会话线程，下一轮将建立新会话')
+      onNotify(clearMessages ? '主管会话与记录已清空' : '已开启新对话，下一条消息将建立新的主管会话')
+      if (!clearMessages) inputRef.current?.focus()
     } catch (err) {
       setError(err instanceof Error ? err.message : '重置会话失败。')
+    } finally {
+      setResetting(false)
     }
   }
 
@@ -367,10 +374,10 @@ export function SupervisorDrawer({
                 {state?.threadId ? `持久会话：${state.threadId.slice(0, 14)}…（${state.effectiveModel ?? config.model}）` : '尚未建立主管会话，发送消息或等待事件自动建立'}
               </span>
               <div className="supervisor-session-actions">
-                <button type="button" className="text-button" disabled={state?.busy} onClick={() => void resetSession(false)}>
+                <button type="button" className="text-button" disabled={state?.busy || resetting || !state?.threadId} onClick={() => void resetSession(false)}>
                   <RotateCcw size={12} />重置线程
                 </button>
-                <button type="button" className="text-button" disabled={state?.busy} onClick={() => void resetSession(true)}>
+                <button type="button" className="text-button" disabled={state?.busy || resetting} onClick={() => void resetSession(true)}>
                   清空记录
                 </button>
               </div>
@@ -408,7 +415,16 @@ export function SupervisorDrawer({
             </div>
           )}
 
-          {state?.messages.map((msg) => (
+          {state?.messages.map((msg) => {
+            if (msg.role === 'system' && !msg.error && !msg.trigger && !msg.needsAttention) {
+              return (
+                <div key={msg.id} className="supervisor-session-divider" role="status">
+                  <span>{msg.text}</span>
+                  <time>{formatTime(msg.createdAt)}</time>
+                </div>
+              )
+            }
+            return (
             <article
               key={msg.id}
               className={`supervisor-msg role-${msg.role} ${msg.needsAttention ? 'needs-attention' : ''} ${msg.error ? 'has-error' : ''}`}
@@ -507,7 +523,8 @@ export function SupervisorDrawer({
                 </div>
               )}
             </article>
-          ))}
+            )
+          })}
 
           {state?.busy && (
             <div className="supervisor-thinking">
@@ -567,9 +584,21 @@ export function SupervisorDrawer({
             />
             <div className="supervisor-composer-actions">
               <span>Enter 发送 · Shift + Enter 换行</span>
-              <button type="submit" className="button primary" disabled={submitting || !input.trim()}>
-                <Send size={14} />发送
-              </button>
+              <div className="supervisor-composer-buttons">
+                <button
+                  type="button"
+                  className="button secondary supervisor-new-chat-btn"
+                  disabled={resetting || submitting || state?.busy || !state?.threadId}
+                  title={!state?.threadId ? '当前已是新对话，发送消息后将建立新会话' : '断开当前主管会话，下一条消息开启新对话'}
+                  onClick={() => void resetSession(false)}
+                >
+                  {resetting ? <Loader2 size={14} className="spin-icon" /> : <MessageSquarePlus size={14} />}
+                  <span>{state?.threadId ? '新开对话' : '已是新对话'}</span>
+                </button>
+                <button type="submit" className="button primary" disabled={submitting || resetting || !input.trim()}>
+                  <Send size={14} />发送
+                </button>
+              </div>
             </div>
           </div>
         </form>

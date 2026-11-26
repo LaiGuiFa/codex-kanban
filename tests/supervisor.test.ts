@@ -1377,5 +1377,44 @@ test('快照边界保护：异常任务 ID 无法越出 context/tasks 目录，�
   }
 })
 
+test('主管主动新开对话：清空当前线程、保留历史并写入分隔提示，下一轮建立全新线程', async () => {
+  const seenMethods: string[] = []
+  const env = await setupEnv((ctx) => {
+    seenMethods.push(ctx.method)
+    return JSON.stringify({ reply: `收到：${ctx.prompt.split('\n').at(-1)}`, actions: [], proposals: [] })
+  })
+  try {
+    await env.supervisor.chat({ message: '第一轮消息' })
+    await env.supervisor.waitIdle()
+    const firstState = env.supervisor.snapshot()
+    assert.ok(firstState.threadId)
+    const firstThreadId = firstState.threadId
+
+    // 主动新开对话（clearMessages=false）：清空线程但保留上方消息，并插入系统分隔提示
+    const afterNewChat = await env.supervisor.reset({ clearMessages: false })
+    assert.equal(afterNewChat.threadId, undefined)
+    assert.equal(afterNewChat.effectiveModel, undefined)
+    assert.equal(afterNewChat.messages.length, firstState.messages.length + 1)
+    const divider = afterNewChat.messages.at(-1)!
+    assert.equal(divider.role, 'system')
+    assert.match(divider.text, /已开启新对话/)
+    assert.equal(afterNewChat.unreadCount, 0)
+
+    // 已是新对话状态再次调用 reset(false) 保持幂等，不重复堆叠分隔提示
+    const repeated = await env.supervisor.reset({ clearMessages: false })
+    assert.equal(repeated.messages.length, afterNewChat.messages.length)
+
+    // 下一轮消息重新走 thread/start，建立全新线程 ID
+    await env.supervisor.chat({ message: '新对话第一句' })
+    await env.supervisor.waitIdle()
+    const secondState = env.supervisor.snapshot()
+    assert.ok(secondState.threadId)
+    assert.notEqual(secondState.threadId, firstThreadId)
+    assert.deepEqual(seenMethods, ['thread/start', 'thread/start'])
+  } finally {
+    await env.close()
+  }
+})
+
 
 
