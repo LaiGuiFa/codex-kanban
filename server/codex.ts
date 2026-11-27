@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, realpath, stat } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, stat, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
@@ -16,9 +16,17 @@ export const codexStartSchema = z.object({
   reasoningEffort: reasoningEffortSchema.optional(),
 }).strict()
 const active = (run: CodexRun) => ['starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
+const terminal = (run: CodexRun) => ['completed', 'failed', 'interrupted'].includes(run.status)
 const messageText = (error: unknown) => error instanceof Error ? error.message.slice(0, 2000) : 'Codex 操作失败。'
 const MAX_OUTPUT = 64_000
 const MODEL_CACHE_TTL = 5 * 60_000
+const DEFAULT_MAX_STORED_RUNS = 200
+const storedRunSchema = z.object({
+  id: z.uuid(), taskId: z.string(), projectId: z.string(), taskVersion: z.number().int().positive(), title: z.string(), cwd: z.string(), fingerprint: z.string(),
+  createdAt: z.number(), updatedAt: z.number(), requested: z.object({ model: z.string(), permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']), approval: z.enum(['never', 'on-request']), reasoningEffort: reasoningEffortSchema.optional() }),
+  prompt: z.string(), output: z.string(), truncated: z.boolean(), events: z.array(z.object({ time: z.number(), text: z.string() })), pendingApprovals: z.array(z.object({ id: z.uuid(), method: z.string(), details: z.string() })),
+  status: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'completed', 'failed', 'interrupted', 'disconnected']), priorTurnIds: z.array(z.string()).optional(), threadId: z.string().optional(), turnId: z.string().optional(),
+}).passthrough()
 type StoredRun = CodexRun & { fingerprint: string; priorTurnIds?: string[]; queuedArgs?: CodexStart }
 interface SlotCooldown { id: string; taskId: string; cwd: string; exitedAt: number; readyAt: number }
 
@@ -35,17 +43,21 @@ export class CodexService {
   private unsubscribeBoard?: () => void
   private closing = false
   private directory: string
+  private runsDirectory: string
   private board: BoardStore
   private connect: CodexConnector
   private maxConcurrent: number
   private cooldownMs: number
+  private maxStoredRuns: number
   private onRunFinished?: (run: CodexRun) => void
-  private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number) {
+  private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number, maxStoredRuns: number) {
     this.directory = directory
+    this.runsDirectory = join(directory, 'runs')
     this.board = board
     this.connect = connect
     this.maxConcurrent = maxConcurrent
     this.cooldownMs = cooldownMs
+    this.maxStoredRuns = maxStoredRuns
   }
 
   setOnRunFinished(handler?: (run: CodexRun) => void) {
@@ -63,7 +75,7 @@ export class CodexService {
     directory: string,
     board: BoardStore,
     connect: CodexConnector = CodexRpc.connect,
-    options: { maxConcurrent?: number; cooldownMs?: number } = {},
+    options: { maxConcurrent?: number; cooldownMs?: number; maxStoredRuns?: number } = {},
   ) {
     const service = new CodexService(
       join(directory, 'codex-runs'),
@@ -71,45 +83,111 @@ export class CodexService {
       connect,
       options.maxConcurrent ?? MAX_IN_PROGRESS_TASKS,
       options.cooldownMs ?? EXECUTION_COOLDOWN_MS,
+      Math.max(1, options.maxStoredRuns ?? DEFAULT_MAX_STORED_RUNS),
     )
-    await mkdir(service.directory, { recursive: true })
-    let records: StoredRun[] = []
+    await mkdir(service.runsDirectory, { recursive: true })
+    const loaded = new Map<string, StoredRun>()
+    const shardNames = (await readdir(service.runsDirectory)).filter((name) => name.endsWith('.json'))
+    for (const name of shardNames) {
+      let parsed: StoredRun
+      try {
+        const raw = JSON.parse(await readFile(join(service.runsDirectory, name), 'utf8'))
+        const result = storedRunSchema.safeParse(raw)
+        if (!result.success || `${result.data.id}.json` !== name || loaded.has(result.data.id)) throw new Error('invalid shard')
+        parsed = raw as StoredRun
+      } catch (error) {
+        throw new Error('Codex 执行记录损坏，已停止启动以避免覆盖。', { cause: error })
+      }
+      loaded.set(parsed.id, parsed)
+    }
+
+    // 兼容旧版单一 runs.json：完整校验后按条迁移至 runs/<id>.json，损坏时拒绝启动且保留原文件。
+    const legacyFile = join(service.directory, 'runs.json')
+    let legacyRecords: StoredRun[] | undefined
     try {
-      const raw = JSON.parse(await readFile(join(service.directory, 'runs.json'), 'utf8'))
-      const schema = z.object({ id: z.uuid(), taskId: z.string(), projectId: z.string(), taskVersion: z.number().int().positive(), title: z.string(), cwd: z.string(), fingerprint: z.string(),
-        createdAt: z.number(), updatedAt: z.number(), requested: z.object({ model: z.string(), permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']), approval: z.enum(['never', 'on-request']), reasoningEffort: reasoningEffortSchema.optional() }),
-        prompt: z.string(), output: z.string(), truncated: z.boolean(), events: z.array(z.object({ time: z.number(), text: z.string() })), pendingApprovals: z.array(z.object({ id: z.uuid(), method: z.string(), details: z.string() })),
-        status: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'completed', 'failed', 'interrupted', 'disconnected']), priorTurnIds: z.array(z.string()).optional(), threadId: z.string().optional(), turnId: z.string().optional(),
-      }).passthrough()
-      if (!z.array(schema).safeParse(raw).success || new Set(raw.map((run: StoredRun) => run.id)).size !== raw.length) throw new Error('invalid records')
-      records = raw
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Codex 执行记录损坏，已停止启动以避免覆盖。', { cause: error }) }
-    let recovered = false
-    for (const run of records) {
+      const raw = JSON.parse(await readFile(legacyFile, 'utf8'))
+      if (!z.array(storedRunSchema).safeParse(raw).success || new Set(raw.map((run: StoredRun) => run.id)).size !== raw.length) {
+        throw new Error('invalid records')
+      }
+      legacyRecords = raw as StoredRun[]
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error('Codex 执行记录损坏，已停止启动以避免覆盖。', { cause: error })
+      }
+    }
+
+    const dirtyIds = new Set<string>()
+    if (legacyRecords) {
+      for (const run of legacyRecords) {
+        if (!loaded.has(run.id)) {
+          loaded.set(run.id, run)
+          dirtyIds.add(run.id)
+        }
+      }
+    }
+
+    for (const run of loaded.values()) {
       if (run.status === 'queued') {
         run.status = 'interrupted'
         run.pendingApprovals = []
         delete run.queuedArgs
         run.error = '服务已重启，之前的排队等待已取消；请确认需求后重新加入排队。'
-        recovered = true
-      } else if (run.status === 'starting') { run.status = 'failed'; run.pendingApprovals = []; delete run.queuedArgs; run.error = '服务在启动阶段关闭，任务消息未发送；可以重新启动。'; recovered = true }
-      else if (active(run)) { run.status = 'disconnected'; run.pendingApprovals = []; run.error = '服务已重启。请同步历史；不会自动恢复或重发消息。'; recovered = true }
+        dirtyIds.add(run.id)
+      } else if (run.status === 'starting') {
+        run.status = 'failed'
+        run.pendingApprovals = []
+        delete run.queuedArgs
+        run.error = '服务在启动阶段关闭，任务消息未发送；可以重新启动。'
+        dirtyIds.add(run.id)
+      } else if (active(run)) {
+        run.status = 'disconnected'
+        run.pendingApprovals = []
+        run.error = '服务已重启。请同步历史；不会自动恢复或重发消息。'
+        dirtyIds.add(run.id)
+      }
       service.runs.set(run.id, run)
     }
-    if (recovered && records[0]) await service.save(records[0])
+    for (const id of dirtyIds) {
+      await service.writeShard(service.runs.get(id)!)
+    }
+    if (legacyRecords) {
+      await unlink(legacyFile).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+      })
+    }
+    await service.pruneExcessRuns()
     service.unsubscribeBoard = board.onMutated((previous, next) => service.handleBoardMutated(previous, next))
     return service
   }
 
+  private runFile(id: string) {
+    return join(this.runsDirectory, `${id}.json`)
+  }
+  private async writeShard(run: StoredRun) {
+    await writeJsonAtomic(this.runFile(run.id), run, { pretty: false })
+  }
+  private async pruneExcessRuns(protectId?: string) {
+    if (this.runs.size <= this.maxStoredRuns) return
+    const candidates = [...this.runs.values()]
+      .filter((entry) => entry.id !== protectId && terminal(entry))
+      .sort((a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt)
+    const overflow = this.runs.size - this.maxStoredRuns
+    for (const entry of candidates.slice(0, overflow)) {
+      await unlink(this.runFile(entry.id)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+      })
+      this.runs.delete(entry.id)
+    }
+  }
   private serial<T>(action: () => Promise<T>): Promise<T> {
     const result = this.queue.then(action)
     this.queue = result.catch(() => undefined)
     return result
   }
   private async save(run: StoredRun) {
-    const records = [...this.runs.values()].filter((entry) => entry.id !== run.id).concat(run)
-    await writeJsonAtomic(join(this.directory, 'runs.json'), records, { pretty: false })
+    await this.writeShard(run)
     this.runs.set(run.id, run)
+    await this.pruneExcessRuns(run.id)
   }
   private get(id: string) {
     const run = this.runs.get(id)

@@ -69,10 +69,29 @@ export class AttachmentStore {
       return value
     } catch { throw new BoardError(404, 'attachment', '附件文件不存在或元信息无效。') }
   }
-  async verify(board: BoardData) {
-    for (const task of [...board.tasks, ...(board.trashedTasks ?? [])]) for (const attachment of task.attachments ?? []) {
-      const metadata = await this.metadata(attachment.id)
-      if ((['id', 'name', 'size', 'mimeType', 'createdAt'] as const).some((key) => metadata[key] !== attachment[key]) || Object.keys(attachment).length !== 5) throw new BoardError(400, 'attachment_metadata', '附件元信息不可修改，请重新上传。')
+  async verify(board: BoardData, previousBoard?: BoardData) {
+    const trusted = new Map<string, Attachment>()
+    if (previousBoard) {
+      for (const task of [...previousBoard.tasks, ...(previousBoard.trashedTasks ?? [])]) {
+        for (const attachment of task.attachments ?? []) {
+          trusted.set(attachment.id, attachment)
+        }
+      }
+    }
+    for (const task of [...board.tasks, ...(board.trashedTasks ?? [])]) {
+      for (const attachment of task.attachments ?? []) {
+        if (Object.keys(attachment).length !== 5) {
+          throw new BoardError(400, 'attachment_metadata', '附件元信息不可修改，请重新上传。')
+        }
+        const existing = trusted.get(attachment.id)
+        if (existing && (['id', 'name', 'size', 'mimeType', 'createdAt'] as const).every((key) => existing[key] === attachment[key])) {
+          continue
+        }
+        const metadata = await this.metadata(attachment.id)
+        if ((['id', 'name', 'size', 'mimeType', 'createdAt'] as const).some((key) => metadata[key] !== attachment[key])) {
+          throw new BoardError(400, 'attachment_metadata', '附件元信息不可修改，请重新上传。')
+        }
+      }
     }
   }
   async read(id: string, offset = 0, maximum = 64 * 1024) {

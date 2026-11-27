@@ -298,12 +298,12 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         const body = await readJson(request)
         if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0) throw new BoardError(400, 'revision', '缺少有效台账版本。')
         if (typeof body.operationId !== 'string' || !/^[\da-f-]{36}$/i.test(body.operationId)) throw new BoardError(400, 'operation', '缺少有效操作标识。')
+        const isImport = url.pathname === '/api/import'
         if (options.attachments) {
           let input
           try { input = validateBoard(body.board) } catch { throw new BoardError(400, 'invalid_board', '台账格式无效，修改未保存。') }
-          await options.attachments.verify(input)
+          await options.attachments.verify(input, isImport ? undefined : store.snapshot())
         }
-        const isImport = url.pathname === '/api/import'
         const enteredReview: string[] = []
         const board = await store.replace(Number(body.expectedRevision), body.board, isImport, body.operationId, (current, next) => {
           options.codex?.assertBoardMutation(current, next)

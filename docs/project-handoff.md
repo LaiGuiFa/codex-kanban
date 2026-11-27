@@ -102,7 +102,7 @@ npm run dev
 
 ## 6. 数据、接口与保护机制
 
-- 默认数据目录 `.kanban/`：`board.json` 保存项目/活跃任务/垃圾箱任务（`trashedTasks`）/版本/操作回执；`agents.json` 保存 agent 凭证摘要和授权项目；`browsers.json` 保存浏览器凭证摘要、名称与创建时间；`uploads/` 保存附件；`codex-runs/runs.json` 保存执行/排队记录、需求快照、输出和权限核对信息；`supervisor/state.json` 保存主管配置、线程、消息/提案、审查报告、未读数和返工计数。冷却计时仅在内存，重启不恢复。备份前停止对应服务，再复制整个数据目录。浏览器明文凭证保存在对应来源 localStorage，清除后须重新配对。
+- 默认数据目录 `.kanban/`：`board.json` 保存项目/活跃任务/垃圾箱任务（`trashedTasks`）/版本/操作回执；`agents.json` 保存 agent 凭证摘要和授权项目；`browsers.json` 保存浏览器凭证摘要、名称与创建时间；`uploads/` 保存附件；`codex-runs/runs/<runId>.json` 按单次运行分片保存执行/排队记录、需求快照、输出和权限核对信息（兼容旧版 `runs.json` 自动迁移，默认留存最近 200 条终结记录）；`supervisor/state.json` 保存主管配置、线程、消息/提案、审查报告、未读数和返工计数。冷却计时仅在内存，重启不恢复。备份前停止对应服务，再复制整个数据目录。浏览器明文凭证保存在对应来源 localStorage，清除后须重新配对。
 - 垃圾箱隔离与保护：`trashedTasks` 独立于活跃 `tasks`，移入后立即释放进行中并发名额，且对 MCP Agent 和内置主管不可见；有排队/执行/待审批/结果未知 Codex 会话的任务禁止移入垃圾箱（409 `codex_active_task`）；已锁定项目的任务移入垃圾箱再还原仍不可篡改项目快照；新建任务编号（人工/Agent/主管）自动避开垃圾箱中的既有 ID，附件元信息校验同步覆盖 `trashedTasks`。
 - 台账串行写入，临时文件落盘后原子替换；网页检查看板 `revision`，agent 检查任务 `version`；最近 100 个操作保留去重回执。Agent 写入受人工保存 5,000,000 字节请求预算约束（超限原子返回 413 `board_capacity`）。
 - 网页每两秒同步。保存失败不更新成功状态；未知结果先核对落盘回执，仍不能确认则暂停本页写入；其他页面删除任务时保留详情草稿供复制。

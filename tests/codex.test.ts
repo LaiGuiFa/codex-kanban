@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -137,8 +137,10 @@ test('模拟 App Server：配置、需求快照、幂等和继续会话，结束
     assert.equal(f.mock.calls.filter((call) => call.method === 'thread/start').length, 1)
     assert.equal(f.mock.calls.filter((call) => call.method === 'thread/resume').length, 1)
     assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 2)
-    const persisted = JSON.parse(await readFile(join(f.directory, 'codex-runs/runs.json'), 'utf8'))
-    assert.equal(persisted.length, 2)
+    const shards = (await readdir(join(f.directory, 'codex-runs/runs'))).filter((name) => name.endsWith('.json'))
+    assert.equal(shards.length, 2)
+    const persisted = JSON.parse(await readFile(join(f.directory, 'codex-runs/runs', `${first.id}.json`), 'utf8'))
+    assert.equal(persisted.id, first.id)
   } finally { await f.close() }
 })
 
@@ -391,36 +393,75 @@ test('发送结果未知时阻止重复执行，可同步真实历史，重启�
 test('重启将运行记录标记断线；损坏执行记录禁止覆盖', async () => {
   const f = await fixture({ hold: true })
   try {
-    await f.service.start(f.taskId, f.args())
+    const started = await f.service.start(f.taskId, f.args())
     await waitFor(f.service, f.taskId, (run) => !!run.turnId)
     await f.service.close()
     const restarted = await CodexService.open(f.directory, f.board, f.mock.connect)
     try { assert.equal(restarted.list(f.taskId)[0].status, 'disconnected') }
     finally { await restarted.close() }
-    await writeFile(join(f.directory, 'codex-runs/runs.json'), '{broken')
+    const shardPath = join(f.directory, 'codex-runs/runs', `${started.id}.json`)
+    await writeFile(shardPath, '{broken')
     await assert.rejects(CodexService.open(f.directory, f.board, f.mock.connect), /损坏/)
-    assert.equal(await readFile(join(f.directory, 'codex-runs/runs.json'), 'utf8'), '{broken')
+    assert.equal(await readFile(shardPath, 'utf8'), '{broken')
   } finally { await f.close() }
 })
 
 test('重启恢复状态立即写入磁盘', async () => {
   const f = await fixture({ hold: true })
   try {
-    await f.service.start(f.taskId, f.args())
+    const started = await f.service.start(f.taskId, f.args())
     await waitFor(f.service, f.taskId, (run) => !!run.turnId)
     await f.service.close()
-    const path = join(f.directory, 'codex-runs/runs.json')
-    const records = JSON.parse(await readFile(path, 'utf8'))
-    records[0].status = 'running'
-    records[0].pendingApprovals = []
-    await writeFile(path, JSON.stringify(records))
+    const path = join(f.directory, 'codex-runs/runs', `${started.id}.json`)
+    const record = JSON.parse(await readFile(path, 'utf8'))
+    record.status = 'running'
+    record.pendingApprovals = []
+    await writeFile(path, JSON.stringify(record))
     const restarted = await CodexService.open(f.directory, f.board, f.mock.connect)
     try {
       assert.equal(restarted.list(f.taskId)[0].status, 'disconnected')
       await restarted.close()
       const persisted = JSON.parse(await readFile(path, 'utf8'))
-      assert.equal(persisted[0].status, 'disconnected')
+      assert.equal(persisted.status, 'disconnected')
     } finally { await restarted.close() }
+  } finally { await f.close() }
+})
+
+test('旧版 runs.json 自动无损迁移为分片文件；损坏旧文件拒绝覆盖；超出留存上限仅裁剪最旧终结记录', async () => {
+  const f = await fixture()
+  try {
+    const r1 = await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (run) => run.id === r1.id && run.status === 'completed')
+    const r2 = await f.service.start(f.taskId, f.args({ parentRunId: r1.id, message: '第二轮' }))
+    await waitFor(f.service, f.taskId, (run) => run.id === r2.id && run.status === 'completed')
+    const r3 = await f.service.start(f.taskId, f.args({ parentRunId: r2.id, message: '第三轮' }))
+    await waitFor(f.service, f.taskId, (run) => run.id === r3.id && run.status === 'completed')
+    await f.service.close()
+
+    // 模拟旧版单一 runs.json 存储并验证自动迁移
+    const runsDir = join(f.directory, 'codex-runs/runs')
+    const legacyPath = join(f.directory, 'codex-runs/runs.json')
+    const allRecords = await Promise.all([r1.id, r2.id, r3.id].map(async (id) => JSON.parse(await readFile(join(runsDir, `${id}.json`), 'utf8'))))
+    await rm(runsDir, { recursive: true })
+    await writeFile(legacyPath, JSON.stringify(allRecords))
+
+    // 限制最多留存 2 条：最旧已终结记录 r1 被裁剪，r2/r3 保留且旧 runs.json 被清理
+    const migrated = await CodexService.open(f.directory, f.board, f.mock.connect, { maxStoredRuns: 2 })
+    try {
+      const ids = migrated.list(f.taskId).map((run) => run.id)
+      assert.equal(ids.length, 2)
+      assert.equal(ids.includes(r1.id), false)
+      assert.equal(ids.includes(r2.id), true)
+      assert.equal(ids.includes(r3.id), true)
+      await assert.rejects(readFile(legacyPath, 'utf8'), { code: 'ENOENT' })
+      const shardFiles = (await readdir(runsDir)).filter((name) => name.endsWith('.json'))
+      assert.equal(shardFiles.length, 2)
+    } finally { await migrated.close() }
+
+    // 损坏的旧版 runs.json 必须拒绝启动且不被删除或覆盖
+    await writeFile(legacyPath, '{broken-legacy')
+    await assert.rejects(CodexService.open(f.directory, f.board, f.mock.connect), /损坏/)
+    assert.equal(await readFile(legacyPath, 'utf8'), '{broken-legacy')
   } finally { await f.close() }
 })
 

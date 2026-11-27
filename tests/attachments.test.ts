@@ -109,3 +109,42 @@ test('人工上传/保存/下载与标准 MCP 只读附件，元数据和项目�
     await store.close(); await rm(directory, { recursive: true })
   }
 })
+
+test('附件增量校验：未变更附件跳过磁盘读取，新增或篡改附件仍严格核验', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-files-delta-'))
+  const attachments = await AttachmentStore.open(directory)
+  try {
+    const first = await attachments.save(bytes(png), '截图.png')
+    const second = await attachments.save(bytes(Buffer.from('文档')), '说明.txt')
+    const prev = createDemoBoard()
+    prev.tasks[0].attachments = [first]
+    const next = structuredClone(prev)
+    next.tasks[1].title = '仅修改无关任务标题'
+
+    let metadataCalls = 0
+    const origMetadata = attachments.metadata.bind(attachments)
+    attachments.metadata = async (id: string) => {
+      metadataCalls += 1
+      return origMetadata(id)
+    }
+
+    // 未改动任何附件时跳过磁盘 metadata 读取
+    await attachments.verify(next, prev)
+    assert.equal(metadataCalls, 0)
+
+    // 新增附件只核验新增项
+    next.tasks[0].attachments = [first, second]
+    await attachments.verify(next, prev)
+    assert.equal(metadataCalls, 1)
+
+    // 篡改已有附件字段必须触发核验并拒绝
+    const tampered = structuredClone(prev)
+    tampered.tasks[0].attachments![0].name = 'fake.png'
+    await assert.rejects(attachments.verify(tampered, prev), { code: 'attachment_metadata' })
+    assert.equal(metadataCalls, 2)
+
+    // 全量模式（如导入，不传 previousBoard）仍对全部附件核验
+    await attachments.verify(prev)
+    assert.equal(metadataCalls, 3)
+  } finally { await rm(directory, { recursive: true }) }
+})
