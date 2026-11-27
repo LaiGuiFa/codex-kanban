@@ -1,0 +1,905 @@
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, realpath } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { z } from 'zod'
+import { BoardError, type BoardStore } from '../store.ts'
+import { writeJsonAtomic } from '../fs-atomic.ts'
+import { CodexRpc, type CodexConnector } from '../codex-rpc.ts'
+import type { CodexService } from '../codex.ts'
+import type { CodexRun } from '../../src/codex-types.ts'
+import {
+  hasTaskId,
+  isValidModelId,
+  MAX_CHECKLIST_ITEMS,
+  MAX_CHECKLIST_TEXT,
+  taskProject,
+  type Status,
+  type Task,
+  type Urgency,
+} from '../../src/data.ts'
+import {
+  DEFAULT_SUPERVISOR_CONFIG,
+  MAX_SUPERVISOR_PROMPT_SHORTCUTS,
+  type CodeReviewFinding,
+  type CodeReviewReport,
+  type CodeReviewRun,
+  type SupervisorAction,
+  type SupervisorMessage,
+  type SupervisorProposal,
+  type SupervisorState,
+  type SupervisorTrigger,
+} from '../../src/supervisor-types.ts'
+import {
+  CHAT_TRANSITIONS,
+  codeReviewReportSchema,
+  extractJsonObject,
+  MAX_MESSAGES,
+  MAX_OUTPUT,
+  MAX_REVIEWS,
+  messageText,
+  persistedSchema,
+  REVIEW_COMPLETED_TRANSITIONS,
+  RUN_COMPLETED_TRANSITIONS,
+  statusLabel,
+  SUPERVISOR_SOURCE,
+  supervisorChatSchema,
+  supervisorConfigPatchSchema,
+  supervisorResetSchema,
+  supervisorTurnResponseSchema,
+  TURN_TIMEOUT_MS,
+  type PersistedSupervisor,
+} from './schemas.ts'
+import {
+  buildCodeReviewPrompt,
+  formatChatPrompt,
+  formatReviewCompletedPrompt,
+  formatRunCompletedPrompt,
+  REVIEWER_SYSTEM_INSTRUCTIONS,
+  safeGitSummary,
+  SUPERVISOR_SYSTEM_INSTRUCTIONS,
+} from './prompts.ts'
+import { SupervisorContextSync } from './context-sync.ts'
+import { ReadOnlyRpcRunner, validProjectDirectory } from './rpc-runner.ts'
+
+export interface SupervisorChangeEvent {
+  unreadCount: number
+  busy: boolean
+  reviewTaskId?: string
+}
+
+export class SupervisorService {
+  private directory: string
+  private board: BoardStore
+  private codex?: CodexService
+  private state: PersistedSupervisor
+  private contextSync: SupervisorContextSync
+  private rpcRunner: ReadOnlyRpcRunner
+  private saveQueue: Promise<unknown> = Promise.resolve()
+  private supervisorQueue: Promise<unknown> = Promise.resolve()
+  private proposalQueue: Promise<unknown> = Promise.resolve()
+  private activeReviewTasks = new Set<string>()
+  private jobs = new Set<Promise<void>>()
+  private listeners = new Set<(event: SupervisorChangeEvent) => void>()
+  private busy = false
+  private activeReason?: string
+  private closing = false
+
+  private constructor(
+    directory: string,
+    board: BoardStore,
+    state: PersistedSupervisor,
+    codex?: CodexService,
+    connect: CodexConnector = CodexRpc.connect,
+    turnTimeoutMs = TURN_TIMEOUT_MS,
+  ) {
+    this.directory = directory
+    this.board = board
+    this.state = state
+    this.codex = codex
+    this.contextSync = new SupervisorContextSync(directory)
+    this.rpcRunner = new ReadOnlyRpcRunner(connect, turnTimeoutMs)
+  }
+
+  onChanged(listener: (event: SupervisorChangeEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private emitChanged(reviewTaskId?: string) {
+    const payload: SupervisorChangeEvent = {
+      unreadCount: this.state.unreadCount,
+      busy: this.busy,
+      ...(reviewTaskId ? { reviewTaskId } : {}),
+    }
+    for (const listener of this.listeners) {
+      try { listener(payload) } catch { /* 忽略外部监听异常 */ }
+    }
+  }
+
+  static async open(
+    directory: string,
+    board: BoardStore,
+    options: { codex?: CodexService; connect?: CodexConnector; turnTimeoutMs?: number } = {},
+  ) {
+    const dir = join(directory, 'supervisor')
+    await mkdir(dir, { recursive: true })
+    let state: PersistedSupervisor = {
+      config: { ...DEFAULT_SUPERVISOR_CONFIG },
+      unreadCount: 0,
+      messages: [],
+      reviews: [],
+      reworkCounts: {},
+    }
+    let recovered = false
+    try {
+      const parsed = persistedSchema.safeParse(JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')))
+      if (!parsed.success) throw new Error('invalid supervisor state')
+      state = {
+        ...parsed.data,
+        messages: parsed.data.messages.slice(-MAX_MESSAGES),
+        reviews: parsed.data.reviews.slice(0, MAX_REVIEWS),
+      }
+      for (const review of state.reviews) {
+        if (review.status === 'running') {
+          review.status = 'failed'
+          review.error = '服务已重启，代码审查会话未完成，请重新发起审查。'
+          review.updatedAt = Date.now()
+          recovered = true
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error('主管 Agent 状态文件损坏，已停止启动以避免覆盖。', { cause: error })
+      }
+    }
+    const service = new SupervisorService(dir, board, state, options.codex, options.connect ?? CodexRpc.connect, options.turnTimeoutMs ?? TURN_TIMEOUT_MS)
+    if (recovered) await service.persist()
+    options.codex?.setOnRunFinished((run) => service.onWorkerRunFinished(run))
+    return service
+  }
+
+  private persist(reviewTaskId?: string): Promise<void> {
+    const snapshot = structuredClone(this.state)
+    const result = this.saveQueue.then(async () => {
+      await writeJsonAtomic(join(this.directory, 'state.json'), snapshot)
+    })
+    this.saveQueue = result.catch(() => undefined)
+    return result.then(() => { this.emitChanged(reviewTaskId) })
+  }
+
+  private track(job: Promise<void>) {
+    this.jobs.add(job)
+    void job.catch((error) => console.error('主管 Agent 后台任务失败：', messageText(error))).finally(() => this.jobs.delete(job))
+  }
+
+  snapshot(): SupervisorState {
+    return structuredClone({
+      config: this.state.config,
+      busy: this.busy,
+      activeReason: this.activeReason,
+      threadId: this.state.threadId,
+      effectiveModel: this.state.effectiveModel,
+      unreadCount: this.state.unreadCount,
+      messages: this.state.messages,
+      reviews: this.state.reviews,
+      reworkCounts: this.state.reworkCounts,
+    })
+  }
+
+  listReviews(taskId: string): CodeReviewRun[] {
+    return structuredClone(this.state.reviews.filter((entry) => entry.taskId === taskId))
+  }
+
+  async updateConfig(input: unknown): Promise<SupervisorState> {
+    const parsed = supervisorConfigPatchSchema.safeParse(input)
+    if (!parsed.success) throw new BoardError(400, 'supervisor_config', parsed.error.issues[0]?.message ?? '主管配置参数无效。')
+    const { addPromptShortcut, removePromptShortcutId, ...patch } = parsed.data
+    const modelChanged = patch.model !== undefined && patch.model !== this.state.config.model
+    let promptShortcuts = this.state.config.promptShortcuts
+    if (removePromptShortcutId) {
+      if (!promptShortcuts.some((shortcut) => shortcut.id === removePromptShortcutId)) {
+        throw new BoardError(404, 'supervisor_prompt_not_found', '该自定义提示词已不存在，请刷新后重试。')
+      }
+      promptShortcuts = promptShortcuts.filter((shortcut) => shortcut.id !== removePromptShortcutId)
+    }
+    if (addPromptShortcut) {
+      if (promptShortcuts.length >= MAX_SUPERVISOR_PROMPT_SHORTCUTS) {
+        throw new BoardError(400, 'supervisor_prompt_limit', `最多创建 ${MAX_SUPERVISOR_PROMPT_SHORTCUTS} 个提示词按钮，请先删除一个再新增。`)
+      }
+      promptShortcuts = [...promptShortcuts, { id: randomUUID(), ...addPromptShortcut }]
+    }
+    this.state.config = { ...this.state.config, ...patch, promptShortcuts }
+    // 切换主管模型时清空旧 threadId，确保下一轮按新模型建立线程。
+    if (modelChanged) {
+      this.state.threadId = undefined
+      this.state.effectiveModel = undefined
+    }
+    await this.persist()
+    return this.snapshot()
+  }
+
+  async markRead(): Promise<SupervisorState> {
+    if (this.state.unreadCount > 0) {
+      this.state.unreadCount = 0
+      await this.persist()
+    }
+    return this.snapshot()
+  }
+
+  async reset(input: unknown = {}): Promise<SupervisorState> {
+    const parsed = supervisorResetSchema.safeParse(input)
+    if (!parsed.success) throw new BoardError(400, 'supervisor_reset', '重置参数无效。')
+    if (this.busy) throw new BoardError(409, 'supervisor_busy', '主管正在处理当前轮次，请稍后再重置会话。')
+    const hadThread = Boolean(this.state.threadId)
+    this.state.threadId = undefined
+    this.state.effectiveModel = undefined
+    if (parsed.data.clearMessages) {
+      this.state.messages = []
+      this.state.unreadCount = 0
+    } else if (hadThread) {
+      this.pushMessage({
+        id: randomUUID(),
+        role: 'system',
+        text: '已开启新对话，后续消息将建立新的主管会话线程（历史记录已保留在上方）。',
+        createdAt: Date.now(),
+      }, false)
+    }
+    await this.persist()
+    return this.snapshot()
+  }
+
+  async chat(input: unknown): Promise<SupervisorState> {
+    if (this.closing) throw new BoardError(503, 'closed', '服务正在关闭。')
+    const parsed = supervisorChatSchema.safeParse(input)
+    if (!parsed.success) throw new BoardError(400, 'supervisor_chat', parsed.error.issues[0]?.message ?? '消息内容无效。')
+    const { message, taskId } = parsed.data
+    if (taskId && !this.board.snapshot().tasks.some((entry) => entry.id === taskId)) {
+      throw new BoardError(404, 'task', '关联的任务不存在。')
+    }
+    const userMessage: SupervisorMessage = {
+      id: randomUUID(),
+      role: 'user',
+      trigger: 'chat',
+      taskId,
+      text: message,
+      createdAt: Date.now(),
+    }
+    this.pushMessage(userMessage, false)
+    await this.persist()
+    this.enqueueSupervisorTurn('chat', taskId ? `正在处理关于 ${taskId} 的对话` : '正在回复你的消息', async () => {
+      const context = await this.syncContext({ focusedTaskId: taskId })
+      return { prompt: formatChatPrompt(context.snapshotVersion, message, taskId, context.focusedTaskFile), taskId }
+    })
+    return this.snapshot()
+  }
+
+  onWorkerRunFinished(run: CodexRun) {
+    if (this.closing || !this.state.config.enabled) return
+    const board = this.board.snapshot()
+    const task = board.tasks.find((entry) => entry.id === run.taskId)
+    if (!task || task.status === 'done') return
+    const expectedVersion = run.postLaunchTaskVersion ?? run.taskVersion
+    this.enqueueSupervisorTurn('run_completed', `正在研判 ${run.taskId} 的执行结果`, async () => {
+      const freshBoard = this.board.snapshot()
+      const currentTask = freshBoard.tasks.find((entry) => entry.id === run.taskId)
+      if (!currentTask || currentTask.status === 'done') return null
+      const latestRun = this.codex?.list(run.taskId)[0]
+      const staleReason =
+        (latestRun && latestRun.id !== run.id)
+          ? `任务 ${run.taskId} 已有更新的执行记录，本轮旧执行结果已过期，未自动移动卡片，请人工确认后处理。`
+          : (currentTask.status !== 'in_progress' || currentTask.version !== expectedVersion)
+            ? `任务 ${run.taskId} 在执行期间已更新（执行基于版本 v${expectedVersion}，当前为版本 v${currentTask.version} / 状态「${statusLabel(currentTask.status)}」），本次结果已保留但未自动移动卡片，请人工确认后处理。`
+            : undefined
+      if (staleReason) {
+        this.pushMessage({
+          id: randomUUID(),
+          role: 'supervisor',
+          trigger: 'run_completed',
+          taskId: run.taskId,
+          text: staleReason,
+          createdAt: Date.now(),
+          needsAttention: true,
+        }, true)
+        await this.persist()
+        return null
+      }
+      const project = taskProject(currentTask, freshBoard.projects)
+      const gitSummary = await safeGitSummary(project?.path ?? run.cwd)
+      const context = await this.syncContext({ precomputedGitSummary: { taskId: run.taskId, summary: gitSummary } })
+      const prompt = formatRunCompletedPrompt(
+        context.snapshotVersion,
+        run,
+        currentTask,
+        gitSummary,
+        this.state.reworkCounts[run.taskId] ?? 0,
+      )
+      return {
+        prompt,
+        taskId: run.taskId,
+        guard: {
+          scopedTaskId: run.taskId,
+          expectedVersion,
+          expectedStatus: 'in_progress' as Status,
+          expectedRunId: run.id,
+        },
+      }
+    })
+  }
+
+  maybeAutoStartReview(taskId: string) {
+    if (this.closing || !this.state.config.autoReviewOnInReview || this.activeReviewTasks.has(taskId)) return
+    const board = this.board.snapshot()
+    const target = board.tasks.find((entry) => entry.id === taskId)
+    const project = target ? taskProject(target, board.projects) : undefined
+    if (!target || target.status !== 'in_review' || !project?.path) return
+    void this.startCodeReview(taskId).catch((error) => {
+      if (error instanceof BoardError && error.code === 'review_busy') return
+      if (this.closing) return
+      this.pushMessage({
+        id: randomUUID(),
+        role: 'system',
+        trigger: 'review_completed',
+        taskId,
+        text: `自动启动 ${taskId} 代码审查失败：${messageText(error)}`,
+        createdAt: Date.now(),
+        needsAttention: true,
+        error: messageText(error),
+      }, true)
+      void this.persist(taskId)
+    })
+  }
+
+  async startCodeReview(taskId: string): Promise<CodeReviewRun> {
+    if (this.closing) throw new BoardError(503, 'closed', '服务正在关闭。')
+    if (this.activeReviewTasks.has(taskId)) {
+      throw new BoardError(409, 'review_busy', '该任务已有正在进行的代码审查，请等待本轮完成。')
+    }
+    // 在第一次异步操作前同步占位，防止并发请求穿透去重检查。
+    this.activeReviewTasks.add(taskId)
+    try {
+      const board = this.board.snapshot()
+      const task = board.tasks.find((entry) => entry.id === taskId)
+      if (!task) throw new BoardError(404, 'task', '任务不存在。')
+      if (task.status === 'done') throw new BoardError(409, 'review_status', '已完成任务无需再次发起代码审查。')
+      const project = taskProject(task, board.projects)
+      if (!project?.path) throw new BoardError(400, 'review_path', '任务所属项目尚未设置真实目录，无法启动只读代码审查。')
+      const cwd = await validProjectDirectory(project.path)
+      if (this.closing) throw new BoardError(503, 'closed', '服务正在关闭。')
+      const now = Date.now()
+      const review: CodeReviewRun = {
+        id: randomUUID(),
+        taskId: task.id,
+        projectId: project.id,
+        taskVersion: task.version ?? 1,
+        title: task.title,
+        cwd,
+        model: this.state.config.reviewerModel,
+        status: 'running',
+        createdAt: now,
+        updatedAt: now,
+        output: '',
+      }
+      this.state.reviews = [review, ...this.state.reviews].slice(0, MAX_REVIEWS)
+      await this.persist(task.id)
+      this.track(this.executeCodeReview(review.id, task, cwd))
+      return structuredClone(review)
+    } catch (error) {
+      this.activeReviewTasks.delete(taskId)
+      throw error
+    }
+  }
+
+  private serialProposal<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.proposalQueue.then(action)
+    this.proposalQueue = result.catch(() => undefined)
+    return result
+  }
+
+  applyProposal(proposalId: string): Promise<{ state: SupervisorState; board: ReturnType<BoardStore['snapshot']> }> {
+    return this.serialProposal(async () => {
+      const found = this.findProposal(proposalId)
+      if (!found) throw new BoardError(404, 'proposal', '主管提案不存在。')
+      if (found.status !== 'pending') throw new BoardError(409, 'proposal_state', '该提案已处理，不能重复应用。')
+
+      let createdTaskId: string | undefined
+      const updatedBoard = await this.board.mutate(undefined, (draft) => {
+        const now = Date.now()
+        if (found.kind === 'optimize_task') {
+          const task = draft.tasks.find((entry) => entry.id === found.taskId)
+          if (!task) throw new BoardError(404, 'task', '目标任务已不存在，无法应用优化提案。')
+          if (task.status === 'done') throw new BoardError(409, 'human_only', '已完成任务不能通过提案修改。')
+          if (found.title) task.title = found.title
+          if (found.description !== undefined) task.description = found.description
+          if (found.checklist) {
+            const existingChecked = new Map(task.checklist.map((item) => [item.text, item.checked]))
+            task.checklist = found.checklist.slice(0, MAX_CHECKLIST_ITEMS).map((text) => ({
+              id: randomUUID(),
+              text: text.slice(0, MAX_CHECKLIST_TEXT),
+              checked: existingChecked.get(text) ?? false,
+            }))
+          }
+          task.updatedAt = now
+          task.activity.push({
+            id: randomUUID(),
+            kind: 'updated',
+            text: `人工采纳主管优化建议：${found.summary}`,
+            createdAt: now,
+          })
+        } else {
+          const project = draft.projects.find((entry) => entry.id === found.projectId)
+          if (!project) throw new BoardError(404, 'project', '目标项目已不存在，无法创建任务。')
+          let number = draft.nextNumber
+          while (hasTaskId(draft, `KB-${String(number).padStart(3, '0')}`)) number++
+          const id = `KB-${String(number).padStart(3, '0')}`
+          const targetStatus = found.targetStatus === 'saved' ? 'saved' : 'todo'
+          const modelId = found.modelId && isValidModelId(found.modelId) ? found.modelId : 'default'
+          const urgency: Urgency = found.urgency ?? 'normal'
+          draft.tasks.unshift({
+            id,
+            title: found.title ?? '主管建议任务',
+            description: found.description ?? '',
+            projectId: project.id,
+            modelId,
+            urgency,
+            status: targetStatus,
+            createdAt: now,
+            updatedAt: now,
+            checklist: (found.checklist ?? []).slice(0, MAX_CHECKLIST_ITEMS).map((text) => ({
+              id: randomUUID(),
+              text: text.slice(0, MAX_CHECKLIST_TEXT),
+              checked: false,
+            })),
+            activity: [{
+              id: randomUUID(),
+              kind: 'created',
+              text: `人工采纳主管建议，创建任务并进入「${statusLabel(targetStatus)}」：${found.summary}`,
+              createdAt: now,
+            }],
+          })
+          draft.nextNumber = number + 1
+          createdTaskId = id
+        }
+      }, proposalId)
+      found.status = 'applied'
+      if (createdTaskId) found.appliedTaskId = createdTaskId
+      await this.persist()
+      return { state: this.snapshot(), board: updatedBoard }
+    })
+  }
+
+  dismissProposal(proposalId: string): Promise<SupervisorState> {
+    return this.serialProposal(async () => {
+      const found = this.findProposal(proposalId)
+      if (!found) throw new BoardError(404, 'proposal', '主管提案不存在。')
+      if (found.status !== 'pending') throw new BoardError(409, 'proposal_state', '该提案已处理。')
+      found.status = 'dismissed'
+      await this.persist()
+      return this.snapshot()
+    })
+  }
+
+  prepareRestart() {
+    if (this.busy || this.activeReviewTasks.size > 0 || this.jobs.size > 0) {
+      throw new BoardError(409, 'supervisor_active', '存在正在运行的主管研判或代码审查会话，请稍候完成后再重启。')
+    }
+    this.closing = true
+  }
+
+  cancelRestart() {
+    this.closing = false
+  }
+
+  async waitIdle(): Promise<void> {
+    while (true) {
+      const pending = [...this.jobs]
+      await this.supervisorQueue
+      await this.proposalQueue
+      await Promise.allSettled(pending)
+      await this.saveQueue
+      if (this.jobs.size === 0 && !this.busy) break
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closing = true
+    await this.rpcRunner.abortAll()
+    await Promise.allSettled([this.supervisorQueue, this.proposalQueue, ...this.jobs, this.saveQueue])
+  }
+
+  private findProposal(proposalId: string): SupervisorProposal | undefined {
+    for (const message of this.state.messages) {
+      const proposal = message.proposals?.find((entry) => entry.id === proposalId)
+      if (proposal) return proposal
+    }
+    return undefined
+  }
+
+  private pushMessage(message: SupervisorMessage, incrementUnread: boolean) {
+    this.state.messages = [...this.state.messages, message].slice(-MAX_MESSAGES)
+    if (incrementUnread) this.state.unreadCount += 1
+  }
+
+  private syncContext(options: {
+    focusedTaskId?: string
+    precomputedGitSummary?: { taskId: string; summary: string }
+  }) {
+    return this.contextSync.sync({
+      board: this.board,
+      codex: this.codex,
+      reviews: this.state.reviews,
+      reworkCounts: this.state.reworkCounts,
+      isClosing: () => this.closing,
+      ...options,
+    })
+  }
+
+  private enqueueSupervisorTurn(
+    trigger: SupervisorTrigger,
+    reason: string,
+    prepare: () => Promise<{
+      prompt: string
+      taskId?: string
+      guard?: {
+        scopedTaskId: string
+        expectedVersion: number
+        expectedStatus: Status
+        expectedRunId?: string
+        expectedReviewId?: string
+      }
+    } | null>,
+  ) {
+    const job = this.supervisorQueue.then(async () => {
+      if (this.closing) return
+      this.busy = true
+      this.activeReason = reason
+      this.emitChanged()
+      let prepared: Awaited<ReturnType<typeof prepare>> = null
+      try {
+        prepared = await prepare()
+        if (!prepared || this.closing) return
+        const cwd = await realpath(this.directory)
+        const result = await this.rpcRunner.runTurn({
+          cwd,
+          model: this.state.config.model,
+          resumeThreadId: this.state.threadId,
+          allowFallbackToNewThread: true,
+          developerInstructions: SUPERVISOR_SYSTEM_INSTRUCTIONS,
+          prompt: prepared.prompt,
+          isClosing: () => this.closing,
+        })
+        if (this.closing) return
+        this.state.threadId = result.threadId
+        this.state.effectiveModel = result.effectiveModel
+
+        const parsedRaw = extractJsonObject(result.output)
+        const parsed = supervisorTurnResponseSchema.safeParse(parsedRaw)
+
+        let replyText = result.output.trim() || '主管已完成本轮研判，暂无额外补充。'
+        let needsAttention = trigger !== 'chat'
+        let appliedActions: SupervisorAction[] = []
+        let proposals: SupervisorProposal[] = []
+        let movedToReviewTaskIds: string[] = []
+
+        if (parsed.success) {
+          replyText = parsed.data.reply
+          needsAttention = parsed.data.needsAttention ?? (trigger !== 'chat')
+          const outcome = await this.executeSupervisorActions(trigger, parsed.data.actions ?? [], prepared.guard)
+          appliedActions = outcome.applied
+          movedToReviewTaskIds = outcome.movedToReviewTaskIds
+          if (outcome.staleNotice) {
+            replyText = `${replyText}\n\n（注意：${outcome.staleNotice}）`
+            needsAttention = true
+          }
+          proposals = this.sanitizeProposals(parsed.data.proposals ?? [])
+        }
+
+        const supervisorMessage: SupervisorMessage = {
+          id: randomUUID(),
+          role: 'supervisor',
+          trigger,
+          taskId: prepared.taskId,
+          text: replyText,
+          createdAt: Date.now(),
+          actions: appliedActions.length ? appliedActions : undefined,
+          proposals: proposals.length ? proposals : undefined,
+          needsAttention,
+        }
+        this.pushMessage(supervisorMessage, trigger !== 'chat' || needsAttention)
+        await this.persist()
+
+        if (trigger === 'run_completed' || trigger === 'chat') {
+          for (const reviewTaskId of movedToReviewTaskIds) {
+            this.maybeAutoStartReview(reviewTaskId)
+          }
+        }
+      } catch (error) {
+        if (this.closing) return
+        const text = messageText(error)
+        this.pushMessage({
+          id: randomUUID(),
+          role: 'system',
+          trigger,
+          taskId: prepared?.taskId,
+          text: `主管本轮处理失败：${text}`,
+          createdAt: Date.now(),
+          needsAttention: true,
+          error: text,
+        }, true)
+        await this.persist()
+      } finally {
+        this.busy = false
+        this.activeReason = undefined
+        this.emitChanged()
+      }
+    })
+    this.supervisorQueue = job.catch(() => undefined)
+    this.track(job)
+  }
+
+  private async executeCodeReview(reviewId: string, task: Task, cwd: string) {
+    try {
+      const latestRun = (this.codex?.list(task.id) ?? [])[0]
+      const prompt = await buildCodeReviewPrompt(task, cwd, latestRun)
+      const result = await this.rpcRunner.runTurn({
+        cwd,
+        model: this.state.config.reviewerModel,
+        allowFallbackToNewThread: false,
+        developerInstructions: REVIEWER_SYSTEM_INSTRUCTIONS,
+        prompt,
+        isClosing: () => this.closing,
+      })
+      const parsedRaw = extractJsonObject(result.output)
+      const parsed = codeReviewReportSchema.safeParse(parsedRaw)
+      let report: CodeReviewReport
+      if (parsed.success) {
+        const findings = parsed.data.findings as CodeReviewFinding[]
+        const hasSevereFinding = findings.some((item) => item.severity === 'blocker' || item.severity === 'major')
+        const inconsistentPass = parsed.data.verdict === 'pass' && hasSevereFinding
+        report = {
+          verdict: inconsistentPass ? 'changes_requested' : parsed.data.verdict,
+          summary: inconsistentPass
+            ? `【服务端一致性校正：审查结果包含阻塞/严重级别问题，已强制判定为需修改】${parsed.data.summary}`
+            : parsed.data.summary,
+          findings,
+          verificationNotes: parsed.data.verificationNotes,
+        }
+      } else {
+        report = {
+          verdict: 'changes_requested',
+          summary: '代码审查 Agent 未返回标准结构化 JSON 结论，请查看原始审查输出并人工复核。',
+          findings: [{
+            severity: 'major',
+            issue: '审查输出格式异常，无法自动确认通过。',
+            suggestion: '请检查代码审查原始输出，或重新运行一次代码审查。',
+          }],
+          verificationNotes: result.output.slice(0, 2000),
+        }
+      }
+
+      const review = this.state.reviews.find((entry) => entry.id === reviewId)
+      if (review) {
+        review.status = 'completed'
+        review.threadId = result.threadId
+        review.effectiveModel = result.effectiveModel
+        review.output = result.output.slice(0, MAX_OUTPUT)
+        review.report = report
+        review.updatedAt = Date.now()
+      }
+      await this.persist(task.id)
+
+      if (!this.closing && review) {
+        const reviewSnapshot = structuredClone(review)
+        this.enqueueSupervisorTurn('review_completed', `正在处理 ${task.id} 的代码审查结果`, async () => {
+          const freshBoard = this.board.snapshot()
+          const currentTask = freshBoard.tasks.find((entry) => entry.id === task.id)
+          if (!currentTask || currentTask.status === 'done') return null
+          const latestReview = this.state.reviews.find((entry) => entry.taskId === task.id)
+          const staleReason =
+            (latestReview && latestReview.id !== reviewSnapshot.id)
+              ? `任务 ${task.id} 已有更新的代码审查记录，本次旧审查结果已保留但未自动移动卡片，请人工确认后处理。`
+              : (currentTask.status !== 'in_review' || currentTask.version !== reviewSnapshot.taskVersion)
+                ? `任务 ${task.id} 在代码审查期间已更新（审查基于版本 v${reviewSnapshot.taskVersion}，当前为版本 v${currentTask.version} / 状态「${statusLabel(currentTask.status)}」），本次审查报告已保留在审查面板但未自动移动卡片，请人工确认后处理。`
+                : undefined
+          if (staleReason) {
+            this.pushMessage({
+              id: randomUUID(),
+              role: 'supervisor',
+              trigger: 'review_completed',
+              taskId: task.id,
+              text: staleReason,
+              createdAt: Date.now(),
+              needsAttention: true,
+            }, true)
+            await this.persist()
+            return null
+          }
+          const context = await this.syncContext({})
+          const supervisorPrompt = formatReviewCompletedPrompt(
+            context.snapshotVersion,
+            reviewSnapshot,
+            currentTask,
+            this.state.reworkCounts[reviewSnapshot.taskId] ?? 0,
+            this.state.config.maxReworkCycles,
+          )
+          return {
+            prompt: supervisorPrompt,
+            taskId: task.id,
+            guard: {
+              scopedTaskId: task.id,
+              expectedVersion: reviewSnapshot.taskVersion,
+              expectedStatus: 'in_review' as Status,
+              expectedReviewId: reviewSnapshot.id,
+            },
+          }
+        })
+      }
+    } catch (error) {
+      const text = messageText(error)
+      const review = this.state.reviews.find((entry) => entry.id === reviewId)
+      if (review) {
+        review.status = 'failed'
+        review.error = text
+        review.updatedAt = Date.now()
+      }
+      if (!this.closing) {
+        this.pushMessage({
+          id: randomUUID(),
+          role: 'system',
+          trigger: 'review_completed',
+          taskId: task.id,
+          text: `${task.id} 只读代码审查失败：${text}`,
+          createdAt: Date.now(),
+          needsAttention: true,
+          error: text,
+        }, true)
+      }
+      await this.persist(task.id)
+    } finally {
+      this.activeReviewTasks.delete(task.id)
+    }
+  }
+
+  private async executeSupervisorActions(
+    trigger: SupervisorTrigger,
+    actions: NonNullable<z.infer<typeof supervisorTurnResponseSchema>['actions']>,
+    guard?: {
+      scopedTaskId: string
+      expectedVersion: number
+      expectedStatus: Status
+      expectedRunId?: string
+      expectedReviewId?: string
+    },
+  ): Promise<{ applied: SupervisorAction[]; movedToReviewTaskIds: string[]; staleNotice?: string }> {
+    if (!actions.length) return { applied: [], movedToReviewTaskIds: [] }
+    const allowedMap = trigger === 'chat'
+      ? CHAT_TRANSITIONS
+      : trigger === 'run_completed'
+        ? RUN_COMPLETED_TRANSITIONS
+        : REVIEW_COMPLETED_TRANSITIONS
+
+    const applied: SupervisorAction[] = []
+    const movedToReviewTaskIds: string[] = []
+    const reworkOps: Array<{ taskId: string; op: 'inc' | 'clear' }> = []
+    let staleNotice: string | undefined
+
+    await this.board.mutate(undefined, (draft) => {
+      if (guard) {
+        const guardedTask = draft.tasks.find((entry) => entry.id === guard.scopedTaskId)
+        const newerRun = guard.expectedRunId && this.codex && this.codex.list(guard.scopedTaskId)[0]?.id !== guard.expectedRunId
+        const newerReview = guard.expectedReviewId && this.state.reviews.find((entry) => entry.taskId === guard.scopedTaskId)?.id !== guard.expectedReviewId
+        if (!guardedTask) {
+          staleNotice = `任务 ${guard.scopedTaskId} 已不存在，未执行自动流转动作。`
+          return
+        }
+        if (newerRun || newerReview) {
+          staleNotice = `任务 ${guard.scopedTaskId} 已有更新的执行/审查记录，已跳过过期的自动流转动作，请人工确认。`
+          return
+        }
+        if (guardedTask.version !== guard.expectedVersion || guardedTask.status !== guard.expectedStatus) {
+          staleNotice = `任务 ${guard.scopedTaskId} 在本轮期间已更新（快照版本 v${guard.expectedVersion}，当前版本 v${guardedTask.version} / 状态「${statusLabel(guardedTask.status)}」），已跳过自动移卡，请人工确认。`
+          return
+        }
+      }
+
+      const now = Date.now()
+      for (const action of actions) {
+        if (guard && action.taskId !== guard.scopedTaskId) continue
+        const task = draft.tasks.find((entry) => entry.id === action.taskId)
+        if (!task) continue
+        if (action.kind === 'move_task') {
+          const from = task.status
+          const to = action.to as Status
+          if (from === to) continue
+          if (!allowedMap[from]?.includes(to)) continue
+          task.status = to
+          task.updatedAt = now
+          task.activity.push({
+            id: randomUUID(),
+            kind: 'status',
+            text: `主管将任务从「${statusLabel(from)}」移至「${statusLabel(to)}」：${action.reason}`,
+            createdAt: now,
+            source: SUPERVISOR_SOURCE,
+          })
+          if (from === 'in_review' && to === 'todo') {
+            reworkOps.push({ taskId: task.id, op: 'inc' })
+          } else if (to === 'in_acceptance') {
+            reworkOps.push({ taskId: task.id, op: 'clear' })
+          }
+          if (to === 'in_review' && !movedToReviewTaskIds.includes(task.id)) movedToReviewTaskIds.push(task.id)
+          applied.push({
+            kind: 'move_task',
+            taskId: task.id,
+            from,
+            to,
+            detail: `${task.id}：${statusLabel(from)} → ${statusLabel(to)}（${action.reason}）`,
+          })
+        } else {
+          task.updatedAt = now
+          task.activity.push({
+            id: randomUUID(),
+            kind: trigger === 'review_completed' ? 'review' : 'comment',
+            text: action.text,
+            createdAt: now,
+            source: SUPERVISOR_SOURCE,
+          })
+          applied.push({
+            kind: 'comment',
+            taskId: task.id,
+            detail: `${task.id}：已记录主管${trigger === 'review_completed' ? '转述审查意见' : '备注'}`,
+          })
+        }
+      }
+    })
+
+    for (const item of reworkOps) {
+      if (item.op === 'inc') this.state.reworkCounts[item.taskId] = (this.state.reworkCounts[item.taskId] ?? 0) + 1
+      else delete this.state.reworkCounts[item.taskId]
+    }
+
+    return { applied, movedToReviewTaskIds, staleNotice }
+  }
+
+  private sanitizeProposals(
+    raw: NonNullable<z.infer<typeof supervisorTurnResponseSchema>['proposals']>,
+  ): SupervisorProposal[] {
+    const board = this.board.snapshot()
+    const proposals: SupervisorProposal[] = []
+    const now = Date.now()
+    for (const item of raw) {
+      if (item.kind === 'optimize_task') {
+        const task = board.tasks.find((entry) => entry.id === item.taskId)
+        if (!task || task.status === 'done') continue
+        if (!item.title && item.description === undefined && !item.checklist) continue
+        proposals.push({
+          id: randomUUID(),
+          kind: 'optimize_task',
+          status: 'pending',
+          createdAt: now,
+          summary: item.summary,
+          taskId: task.id,
+          title: item.title,
+          description: item.description,
+          checklist: item.checklist,
+        })
+      } else {
+        const project = board.projects.find((entry) => entry.id === item.projectId)
+        if (!project) continue
+        proposals.push({
+          id: randomUUID(),
+          kind: 'create_task',
+          status: 'pending',
+          createdAt: now,
+          summary: item.summary,
+          projectId: project.id,
+          title: item.title,
+          description: item.description ?? '',
+          targetStatus: item.targetStatus ?? 'todo',
+          urgency: item.urgency ?? 'normal',
+          modelId: item.modelId,
+          checklist: item.checklist,
+        })
+      }
+    }
+    return proposals
+  }
+}

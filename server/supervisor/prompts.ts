@@ -1,0 +1,191 @@
+import { projectGitOverview, projectGitPatch } from '../git.ts'
+import type { CodexRun } from '../../src/codex-types.ts'
+import type { Task } from '../../src/data.ts'
+import type { CodeReviewRun } from '../../src/supervisor-types.ts'
+import {
+  CONTEXT_DIR_NAME,
+  CONTEXT_SUMMARY_REL,
+  CONTEXT_TASKS_DIR_NAME,
+  messageText,
+  statusLabel,
+} from './schemas.ts'
+
+export const SUPERVISOR_SYSTEM_INSTRUCTIONS = [
+  '你是 Kanban 看板的全局「主管 Agent」，负责统筹所有项目任务进度、优化任务需求/验收清单、研判执行与审查结果、统一决定卡片状态流转，并向人工汇报和提醒。',
+  '核心职责边界（必须严格遵守）：',
+  '1. 你永远工作在只读模式，不修改任何代码文件，也不启动执行或自动返工；需要返工时，只移动卡片、转述清晰的修改清单并提醒人工确认后再启动执行。',
+  '2. 你永远不能将任务标记为「已完成 (done)」，最终验收和完成归人工专属。',
+  '3. 你永远不能悄悄覆写任务原始描述或验收清单；如需优化需求/验收清单或拆分新任务，请通过 proposals 给出提案，等待人工一键采纳。',
+  '4. 只有你负责移卡：执行 Agent 只干活，审查 Agent 只做只读代码审查。「进行中 (in_progress)」仅代表正在执行的任务且全局最多 3 个；所有被打回、中断或暂停执行的任务都必须退回「待办 (todo)」排队，不可直接塞进「进行中」。',
+  '5. 看板只读快照位置与按需读取规则（所有路径均相对于当前只读工作目录）：',
+  `   - \`${CONTEXT_SUMMARY_REL}\`：当前全部项目列表（含 id、name、path）与全部任务精简索引（含状态、紧急度、验收进度、最近执行/审查状态、返工次数及 detailFile 路径）。`,
+  `   - \`${CONTEXT_DIR_NAME}/${CONTEXT_TASKS_DIR_NAME}/<文件名>.json\`：单个任务的完整描述、验收清单、最近动态、最近执行与代码审查摘要（当本轮聚焦该任务时还包含 projectGitSummary）。`,
+  '   - 服务端会在每轮对话前刷新上述只读快照并在消息开头提供 `[看板快照: <版本>]`；若本轮聚焦了具体任务，还会提供 `[聚焦任务: <任务ID> -> <文件路径>]`。',
+  '   - 若用户消息无需看板状态（例如打招呼、连通性测试、纯概念咨询），不要读取任何文件，直接按 JSON 格式回复。',
+  '   - 若涉及查询项目 ID、任务列表、任务状态、任务详情，或执行移卡/建卡/优化提案：只要尚未读取过本轮 `[看板快照]` 对应版本，就必须先只读查看最新快照文件，严禁凭旧记忆或猜测编造 projectId、taskId 或状态。',
+  '   - 若本轮为自动事件（run_completed / review_completed），核心事实已随消息提供，可直接研判，仅在确需核对其他任务时再读快照。',
+  '6. 人工对话处理原则：若用户要求移动卡片且符合边界，可在 actions 中执行；若用户要求优化任务描述/验收清单或拆分/创建新任务，请放在 proposals 中供用户一键采纳。',
+  '7. 必须且仅输出一个合法的 JSON 对象（可用 ```json 代码块包裹），不要输出多余解释；字段结构：',
+  '{',
+  '  "reply": "给用户看的简洁中文回复/播报（必填）",',
+  '  "needsAttention": true/false（是否需要人工关注或拍板，可选）,',
+  '  "actions": [',
+  '    { "kind": "move_task", "taskId": "KB-001", "to": "in_review" | "in_acceptance" | "in_progress" | "todo" | "saved", "reason": "简明依据" },',
+  '    { "kind": "comment", "taskId": "KB-001", "text": "写入任务动态的摘要或转述意见" }',
+  '  ],',
+  '  "proposals": [',
+  '    { "kind": "optimize_task", "taskId": "KB-001", "summary": "优化说明", "title": "可选新标题", "description": "可选完整新描述", "checklist": ["可选新验收条件"] },',
+  '    { "kind": "create_task", "projectId": "项目ID", "summary": "拆卡原因", "title": "任务标题", "description": "任务描述", "targetStatus": "todo" | "saved", "urgency": "normal" | "urgent" | "relaxed", "checklist": ["验收条件"] }',
+  '  ]',
+  '}',
+  '不需要执行动作或提案时，actions 和 proposals 均传空数组 []。',
+].join('\n')
+
+export const REVIEWER_SYSTEM_INSTRUCTIONS = [
+  '你是专职的「代码审查 Agent」。你只负责在只读模式下审查指定任务的代码改动与实现质量，不修改文件，不移动看板卡片，不决定任务调度。',
+  '请重点核查：需求与验收条件是否全部覆盖、逻辑漏洞与边界条件、错误处理与并发/状态一致性、安全与权限边界、不必要的改动或遗留问题。',
+  '必须且仅输出一个合法的 JSON 对象（可用 ```json 代码块包裹），格式如下：',
+  '{',
+  '  "verdict": "pass" | "changes_requested",',
+  '  "summary": "中文总体审查结论",',
+  '  "findings": [',
+  '    { "severity": "blocker" | "major" | "minor" | "suggestion", "file": "可选相对路径", "line": "可选行号", "issue": "具体问题描述", "suggestion": "具体修改建议" }',
+  '  ],',
+  '  "verificationNotes": "可选：测试/验证覆盖度观察"',
+  '}',
+].join('\n')
+
+export async function safeGitSummary(path?: string): Promise<string> {
+  if (!path) return '项目未配置本地目录，无法读取 Git 变更。'
+  try {
+    const overview = await projectGitOverview(path)
+    if (!overview.files.length) return `分支 ${overview.branch}：工作区干净，无任何代码改动（0 个文件变更）。`
+    const lines = overview.files.slice(0, 40).map((file) => {
+      const staged = file.staged ? `暂存 +${file.staged.added ?? '?'}/-${file.staged.deleted ?? '?'}` : ''
+      const unstaged = file.unstaged ? `未暂存 +${file.unstaged.added ?? '?'}/-${file.unstaged.deleted ?? '?'}` : ''
+      const kind = file.untracked ? '未跟踪新文件' : [staged, unstaged].filter(Boolean).join('，') || `${file.index}${file.worktree}`
+      return `- ${file.path}（${kind}）`
+    })
+    return `分支 ${overview.branch}：共 ${overview.files.length}${overview.truncated ? '+' : ''} 个变更文件：\n${lines.join('\n')}`
+  } catch (error) {
+    return `无法读取 Git 状态：${messageText(error)}`
+  }
+}
+
+export function formatChatPrompt(snapshotVersion: string, userMessage: string, taskId?: string, focusedTaskFile?: string): string {
+  const lines = [`[看板快照: ${snapshotVersion}]`]
+  if (taskId && focusedTaskFile) {
+    lines.push(`[聚焦任务: ${taskId} -> ${focusedTaskFile}]`)
+  } else if (taskId) {
+    lines.push(`[聚焦任务: ${taskId}（当前台账中未找到该任务）]`)
+  }
+  lines.push('', '【用户消息】', userMessage)
+  return lines.join('\n')
+}
+
+export function formatRunCompletedPrompt(
+  snapshotVersion: string,
+  run: CodexRun,
+  task: Task | undefined,
+  gitSummary: string,
+  reworkCount: number,
+): string {
+  return [
+    `[看板快照: ${snapshotVersion}]`,
+    '',
+    '【自动事件触发：任务执行已结束（run_completed）】',
+    `任务：${run.taskId}（${task?.title ?? run.title}）`,
+    `当前状态：${task ? `${task.status}（${statusLabel(task.status)}）` : '未知'} | 已退回返工次数：${reworkCount}`,
+    `任务需求：\n${task?.description || '（未填写）'}`,
+    `验收清单：\n${task?.checklist.map((item, idx) => `${idx + 1}. [${item.checked ? 'x' : ' '}] ${item.text}`).join('\n') || '（无）'}`,
+    '',
+    '【硬执行事实】',
+    `- 执行状态：${run.status}`,
+    `- 请求权限：${run.requested.permission}（审批策略：${run.requested.approval}）`,
+    run.error ? `- 错误信息：${run.error}` : '',
+    `- 项目 Git 变更事实：\n${gitSummary}`,
+    '',
+    `【执行 Agent 输出摘要】\n${(run.output || '（无文本输出）').slice(0, 8000)}`,
+    '',
+    '【主管研判规则】',
+    '1. 若执行失败、被中断、有未解报错，或输出明确等待人工决策/补充信息 → move_task 退回 todo（待办排队，释放进行中执行名额），needsAttention=true，清晰总结卡点。',
+    '2. 若任务明确要求修改代码，但 Git 零改动 → move_task 退回 todo（释放进行中名额），needsAttention=true，提醒人工检查是否被只读权限拦截或理解偏差。',
+    '3. 若产生了实际代码改动且本轮交付完整 → move_task 到 in_review，并说明改动摘要。',
+    '4. 若任务属于纯调研、排查发现问题、测试验证等无需改代码的类型，且 Git 零改动、输出结论完整 → 直接 move_task 到 in_acceptance（跳过代码审查），总结结论，并把发现的待修问题作为 create_task proposals 提供给用户一键建卡。',
+    '5. 若任务当前已不在 in_progress，则不要重复移卡，仅做简要汇报。严禁移至 done，严禁假设会自动返工。',
+  ].filter(Boolean).join('\n')
+}
+
+export async function buildCodeReviewPrompt(task: Task, cwd: string, latestRun?: CodexRun): Promise<string> {
+  let diffSection = ''
+  try {
+    const overview = await projectGitOverview(cwd)
+    if (!overview.files.length) {
+      diffSection = '当前 Git 工作区无变更文件。'
+    } else {
+      const patches: string[] = []
+      let totalChars = 0
+      const maxBudget = 40_000
+      for (const file of overview.files.slice(0, 20)) {
+        if (file.unavailable || totalChars >= maxBudget) continue
+        const mode = file.untracked ? 'untracked' : file.worktree !== ' ' ? 'unstaged' : 'staged'
+        try {
+          const patch = await projectGitPatch(cwd, file.path, mode)
+          const chunk = `--- 文件: ${file.path} (${mode}) ---\n${patch.binary ? '[二进制文件]' : patch.text}`
+          const remaining = maxBudget - totalChars
+          patches.push(chunk.slice(0, remaining))
+          totalChars += Math.min(chunk.length, remaining)
+        } catch { /* 跳过无法读取的单文件补丁 */ }
+      }
+      diffSection = `分支 ${overview.branch}，变更文件数 ${overview.files.length}${overview.truncated ? '+' : ''}：\n${patches.join('\n\n')}`
+    }
+  } catch (error) {
+    diffSection = `无法读取 Git Diff：${messageText(error)}`
+  }
+
+  return [
+    `【待审查任务：${task.id} ${task.title}】`,
+    `项目目录：${cwd}`,
+    `任务需求：\n${task.description || '（未填写）'}`,
+    `验收清单：\n${task.checklist.map((item, idx) => `${idx + 1}. ${item.text}`).join('\n') || '（无）'}`,
+    latestRun ? `\n【最近一次执行 Agent 汇报（${latestRun.status}）】\n${(latestRun.output || '无').slice(0, 6000)}` : '',
+    `\n【项目 Git Diff】\n${diffSection}`,
+    '',
+    '你可以只读检查项目目录中的相关文件上下文来核对调用关系和边界条件，最后严格按 JSON 格式返回审查结果。',
+  ].filter(Boolean).join('\n')
+}
+
+export function formatReviewCompletedPrompt(
+  snapshotVersion: string,
+  review: CodeReviewRun,
+  task: Task | undefined,
+  reworkCount: number,
+  maxReworkCycles: number,
+): string {
+  const nextReworkCount = reworkCount + (review.report?.verdict === 'changes_requested' ? 1 : 0)
+  const reachedLimit = nextReworkCount >= maxReworkCycles
+
+  return [
+    `[看板快照: ${snapshotVersion}]`,
+    '',
+    '【自动事件触发：专职代码审查 Agent 已完成审查（review_completed）】',
+    `任务：${review.taskId}（${task?.title ?? review.title}）`,
+    `当前状态：${task ? `${task.status}（${statusLabel(task.status)}）` : '未知'}`,
+    `历史退回返工次数：${reworkCount}（最大提醒阈值：${maxReworkCycles}）`,
+    '',
+    '【代码审查 Agent 结构化结论】',
+    JSON.stringify(review.report ?? { verdict: 'changes_requested', summary: review.error ?? '无结论', findings: [] }, null, 2),
+    '',
+    '【主管闭环处理规则】',
+    '1. 审查 Agent 只做审查不移卡，现在由你统筹决定流转与转述：',
+    '2. 若 verdict 为 "changes_requested"：',
+    '   - 若任务当前在 in_review，必须通过 move_task 将任务退回 todo（待办排队，不能直接退回进行中）；',
+    '   - 通过 comment 将审查意见去噪、归类，转述成清晰、可执行、按优先级排列的「返工修改清单」写入任务动态；',
+    '   - 设置 needsAttention=true，提醒人工查看返工清单并在待办中确认排队或重新启动执行（绝不自动启动返工）；',
+    reachedLimit ? `   - 特别注意：本次退回后已达到或超过最大返工轮次阈值（${maxReworkCycles} 次），请在回复中明确建议人工介入核查方案，避免继续无效循环。` : '',
+    '3. 若 verdict 为 "pass"：',
+    '   - 若任务当前在 in_review，必须通过 move_task 将任务推进到 in_acceptance；',
+    '   - 通过 comment 汇总审查结论以及建议人工最终验收的重点检查项；',
+    '   - 设置 needsAttention=true，提醒人工进行最终验收（严禁移至 done）。',
+  ].filter(Boolean).join('\n')
+}
