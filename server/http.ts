@@ -5,7 +5,7 @@ import type { AgentRegistry } from './agents.ts'
 import { handleMcp } from './mcp.ts'
 import { z } from 'zod'
 import type { AttachmentStore } from './attachments.ts'
-import { taskProject, validateBoard } from '../src/data.ts'
+import { taskProject, validateBoard, type BoardData } from '../src/data.ts'
 import { projectGitOverview, projectGitPatch } from './git.ts'
 import type { GitMode } from '../src/git-types.ts'
 import type { CodexService } from './codex.ts'
@@ -81,7 +81,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
 
   const server = createServer(async (request, response) => {
     try {
-      const port = (response.socket?.address() as { port?: number }).port
+      const port = (response.socket?.address() as { port?: number } | null | undefined)?.port
       const hosts = [`127.0.0.1:${port}`, `localhost:${port}`]
       if (!hosts.includes(request.headers.host ?? '')) throw new BoardError(403, 'host', '拒绝非本地来源。')
       const origin = request.headers.origin
@@ -403,7 +403,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (typeof body.operationId !== 'string' || !/^[\da-f-]{36}$/i.test(body.operationId)) throw new BoardError(400, 'operation', '缺少有效操作标识。')
         const isImport = url.pathname === '/api/import'
         if (options.attachments) {
-          let input
+          let input: BoardData
           try { input = validateBoard(body.board) } catch { throw new BoardError(400, 'invalid_board', '台账格式无效，修改未保存。') }
           await options.attachments.verify(input, isImport ? undefined : store.snapshot())
         }

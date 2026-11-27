@@ -23,7 +23,7 @@ const STATIC_MIME_TYPES: Record<string, string> = {
 }
 
 function escapeGlob(value: string) {
-  return normalizePath(value).replace(/([*?\[\]{}()!+@])/g, '\\$1')
+  return normalizePath(value).replace(/([*?[\]{}()!+@])/g, '\\$1')
 }
 
 function candidatePath(root: string, pathname: string): string {

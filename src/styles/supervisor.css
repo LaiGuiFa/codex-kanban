@@ -839,6 +839,52 @@
   color: #7d8e83;
   text-transform: uppercase;
 }
+.supervisor-md-quote {
+  margin: 2px 0;
+  padding: 6px 12px;
+  border-left: 3px solid #7eb89f;
+  background: #f5faf7;
+  border-radius: 0 6px 6px 0;
+  color: #3a5246;
+}
+.supervisor-md-hr {
+  border: 0;
+  border-top: 1px solid #e4ece3;
+  margin: 4px 0;
+}
+.supervisor-md-link {
+  color: var(--green);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.supervisor-md-link:hover {
+  color: var(--green-dark);
+}
+.supervisor-md-table-wrap {
+  overflow-x: auto;
+  border: 1px solid #e1e9e1;
+  border-radius: 8px;
+}
+.supervisor-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.supervisor-md-table th,
+.supervisor-md-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid #ebf1ea;
+  text-align: left;
+  vertical-align: top;
+}
+.supervisor-md-table th {
+  background: #f4f8f4;
+  font-weight: 600;
+  color: #21372b;
+}
+.supervisor-md-table tr:last-child td {
+  border-bottom: 0;
+}
 
 /* Executed Actions List */
 .supervisor-actions-wrap {

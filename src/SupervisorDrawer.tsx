@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   AlertCircle,
   ArrowDown,
@@ -27,6 +27,7 @@ import { STATUSES, URGENCIES, type BoardData, type Project, type Task } from './
 import type { CodexModel } from './codex-types'
 import { MAX_SUPERVISOR_PROMPT_SHORTCUTS, MAX_SUPERVISOR_PROMPT_TITLE, MAX_SUPERVISOR_PROMPT_LENGTH } from './supervisor-types'
 import type { SupervisorProposal, SupervisorState } from './supervisor-types'
+import { MarkdownView } from './components/MarkdownView'
 
 const TRIGGER_LABELS = {
   chat: '对话',
@@ -51,141 +52,6 @@ const STARTER_PROMPTS = [
 
 function formatTime(time: number) {
   return new Date(time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-}
-
-function renderInlineMarkdown(text: string): ReactNode[] {
-  const nodes: ReactNode[] = []
-  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-  let key = 0
-
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index))
-    }
-    const token = match[0]
-    if (token.startsWith('`') && token.endsWith('`')) {
-      nodes.push(<code key={`c-${key++}`} className="supervisor-inline-code">{token.slice(1, -1)}</code>)
-    } else if (token.startsWith('**') && token.endsWith('**')) {
-      nodes.push(<strong key={`b-${key++}`}>{token.slice(2, -2)}</strong>)
-    } else {
-      nodes.push(token)
-    }
-    lastIndex = match.index + token.length
-  }
-
-  if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex))
-  }
-  return nodes
-}
-
-function renderMarkdownText(text: string): ReactNode {
-  const normalized = text.replace(/\r\n/g, '\n')
-  const segments: Array<{ type: 'code'; lang: string; content: string } | { type: 'text'; content: string }> = []
-  const fenceRe = /```([\w-]*)\n([\s\S]*?)```/g
-  let last = 0
-  let match: RegExpExecArray | null
-
-  while ((match = fenceRe.exec(normalized)) !== null) {
-    if (match.index > last) {
-      segments.push({ type: 'text', content: normalized.slice(last, match.index) })
-    }
-    segments.push({ type: 'code', lang: match[1] ?? '', content: match[2].replace(/\n$/, '') })
-    last = match.index + match[0].length
-  }
-  if (last < normalized.length) {
-    segments.push({ type: 'text', content: normalized.slice(last) })
-  }
-
-  const blocks: ReactNode[] = []
-  let blockKey = 0
-
-  for (const segment of segments) {
-    if (segment.type === 'code') {
-      blocks.push(
-        <pre key={`code-${blockKey++}`} className="supervisor-code-block">
-          {segment.lang && <span className="supervisor-code-lang">{segment.lang}</span>}
-          <code>{segment.content}</code>
-        </pre>,
-      )
-      continue
-    }
-
-    const lines = segment.content.split('\n')
-    let i = 0
-    while (i < lines.length) {
-      const line = lines[i]
-      if (!line.trim()) {
-        i++
-        continue
-      }
-
-      const headingMatch = line.match(/^#{1,3}\s+(.+)$/)
-      if (headingMatch) {
-        blocks.push(
-          <p key={`h-${blockKey++}`} className="supervisor-md-heading">
-            {renderInlineMarkdown(headingMatch[1])}
-          </p>,
-        )
-        i++
-        continue
-      }
-
-      if (/^\s*[-*•]\s+/.test(line)) {
-        const items: string[] = []
-        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-          items.push(lines[i].replace(/^\s*[-*•]\s+/, ''))
-          i++
-        }
-        blocks.push(
-          <ul key={`ul-${blockKey++}`} className="supervisor-md-list">
-            {items.map((item, idx) => <li key={idx}>{renderInlineMarkdown(item)}</li>)}
-          </ul>,
-        )
-        continue
-      }
-
-      if (/^\s*\d+[.)]\s+/.test(line)) {
-        const items: string[] = []
-        while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-          items.push(lines[i].replace(/^\s*\d+[.)]\s+/, ''))
-          i++
-        }
-        blocks.push(
-          <ol key={`ol-${blockKey++}`} className="supervisor-md-list is-ordered">
-            {items.map((item, idx) => <li key={idx}>{renderInlineMarkdown(item)}</li>)}
-          </ol>,
-        )
-        continue
-      }
-
-      const paraLines: string[] = []
-      while (
-        i < lines.length &&
-        lines[i].trim() &&
-        !/^#{1,3}\s+/.test(lines[i]) &&
-        !/^\s*[-*•]\s+/.test(lines[i]) &&
-        !/^\s*\d+[.)]\s+/.test(lines[i])
-      ) {
-        paraLines.push(lines[i])
-        i++
-      }
-      blocks.push(
-        <p key={`p-${blockKey++}`} className="supervisor-md-para">
-          {paraLines.map((paraLine, idx) => (
-            <span key={idx}>
-              {idx > 0 && <br />}
-              {renderInlineMarkdown(paraLine)}
-            </span>
-          ))}
-        </p>,
-      )
-    }
-  }
-
-  return blocks.length > 0 ? blocks : text
 }
 
 export function SupervisorPromptForm({ onClose, onSaved, onBusyChange }: {
@@ -866,7 +732,7 @@ export function SupervisorDrawer({
                   </div>
 
                   <div className={`supervisor-msg-text ${isUser ? 'is-plain' : 'is-rich'}`}>
-                    {isUser ? msg.text : renderMarkdownText(msg.text)}
+                    {isUser ? msg.text : <MarkdownView content={msg.text} />}
                   </div>
 
                   {msg.actions && msg.actions.length > 0 && (
