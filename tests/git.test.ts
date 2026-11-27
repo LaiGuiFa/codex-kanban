@@ -6,7 +6,8 @@ import { mkdtemp, mkdir, readFile, rename, rm, symlink, unlink, writeFile } from
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
-import { projectGitOverview, projectGitPatch } from '../server/git.ts'
+import { captureGitBaseline, projectGitOverview, projectGitPatch } from '../server/git.ts'
+import { buildCodeReviewPrompt, safeGitSummary } from '../server/supervisor/prompts.ts'
 import { BoardStore } from '../server/store.ts'
 import { createBoardServer } from '../server/http.ts'
 import { createDemoBoard } from '../src/data.ts'
@@ -146,4 +147,54 @@ test('Git 长路径批量重命名统计保留完整旧/新路径组', async () 
     assert.equal(result.files.length, names.length)
     for (const file of result.files) { assert.ok(file.oldPath); assert.deepEqual(file.staged, { added: 0, deleted: 0 }) }
   } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('任务级轻量 Git 基线：准确区分启动前原有脏文件、本任务新增与本任务续改，并在审查/摘要中分组展示', async () => {
+  const { directory, root } = await fixture()
+  try {
+    await writeFile(join(root, 'base-a.txt'), 'a1\n')
+    await writeFile(join(root, 'base-b.txt'), 'b1\n')
+    await git(root, 'add', '.')
+    await git(root, '-c', 'user.name=Kanban test', '-c', 'user.email=kanban-test@example.invalid', 'commit', '-qm', 'initial')
+
+    // 启动任务前仓库已有两个未提交文件（base-a.txt 和 pre-untracked.txt）
+    await writeFile(join(root, 'base-a.txt'), 'a1\npreexisting-dirty\n')
+    await writeFile(join(root, 'pre-untracked.txt'), 'preexisting-untracked\n')
+    const baseline = await captureGitBaseline(root)
+    assert.ok(baseline)
+    assert.equal(baseline.files.length, 2)
+
+    // 刚捕获基线且未做新改动时：全部归类为 preexisting，本任务改动为 0
+    const beforeTaskWork = await projectGitOverview(root, baseline)
+    assert.equal(beforeTaskWork.baseline?.taskChangedCount, 0)
+    assert.equal(beforeTaskWork.baseline?.preexistingCount, 2)
+    assert.ok(beforeTaskWork.files.every((file) => file.baselineStatus === 'preexisting'))
+    const zeroSummary = await safeGitSummary(root, baseline)
+    assert.match(zeroSummary, /本任务新增\/修改 0 个文件/)
+
+    // 任务期间：不动 pre-untracked.txt；续改 base-a.txt；新增改动 base-b.txt 与 task-new.txt
+    await writeFile(join(root, 'base-a.txt'), 'a1\npreexisting-dirty\ntask-followup\n')
+    await writeFile(join(root, 'base-b.txt'), 'b1\ntask-change\n')
+    await writeFile(join(root, 'task-new.txt'), 'brand-new\n')
+
+    const afterTaskWork = await projectGitOverview(root, baseline)
+    assert.equal(afterTaskWork.baseline?.taskChangedCount, 3)
+    assert.equal(afterTaskWork.baseline?.preexistingCount, 1)
+    const statusOf = (name: string) => afterTaskWork.files.find((f) => f.path === name)?.baselineStatus
+    assert.equal(statusOf('pre-untracked.txt'), 'preexisting')
+    assert.equal(statusOf('base-a.txt'), 'task_modified')
+    assert.equal(statusOf('base-b.txt'), 'task_new')
+    assert.equal(statusOf('task-new.txt'), 'task_new')
+
+    // 代码审查 Prompt 仅把本任务改动文件放入补丁区，启动前原有文件单独列在参考区
+    const demoTask = createDemoBoard().tasks[0]
+    const reviewPrompt = await buildCodeReviewPrompt(demoTask, root, undefined, baseline)
+    assert.match(reviewPrompt, /【本任务期间改动补丁】/)
+    assert.match(reviewPrompt, /task-new\.txt \(本任务新增/)
+    assert.match(reviewPrompt, /base-a\.txt \(本任务续改/)
+    assert.match(reviewPrompt, /【任务启动前已存在且未触碰的文件（非本任务产出，仅供参考）】[\s\S]*pre-untracked\.txt/)
+    assert.equal(reviewPrompt.includes('--- 文件: pre-untracked.txt'), false)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })

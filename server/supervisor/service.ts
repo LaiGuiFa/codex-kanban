@@ -304,7 +304,7 @@ export class SupervisorService {
         return null
       }
       const project = taskProject(currentTask, freshBoard.projects)
-      const gitSummary = await safeGitSummary(project?.path ?? run.cwd)
+      const gitSummary = await safeGitSummary(project?.path ?? run.cwd, run.gitBaseline)
       const context = await this.syncContext({ precomputedGitSummary: { taskId: run.taskId, summary: gitSummary } })
       const prompt = formatRunCompletedPrompt(
         context.snapshotVersion,
@@ -639,7 +639,8 @@ export class SupervisorService {
   private async executeCodeReview(reviewId: string, task: Task, cwd: string) {
     try {
       const latestRun = (this.codex?.list(task.id) ?? [])[0]
-      const prompt = await buildCodeReviewPrompt(task, cwd, latestRun)
+      const baseline = this.codex?.taskGitBaseline?.(task.id) ?? latestRun?.gitBaseline
+      const prompt = await buildCodeReviewPrompt(task, cwd, latestRun, baseline)
       const result = await this.rpcRunner.runTurn({
         cwd,
         model: this.state.config.reviewerModel,

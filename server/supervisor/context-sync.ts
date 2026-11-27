@@ -64,7 +64,7 @@ export class SupervisorContextSync {
     } else if (params.focusedTaskId) {
       const focusedTask = board.tasks.find((entry) => entry.id === params.focusedTaskId)
       const focusedProject = focusedTask ? taskProject(focusedTask, board.projects) : undefined
-      if (focusedTask) focusedGitSummary = await safeGitSummary(focusedProject?.path)
+      if (focusedTask) focusedGitSummary = await safeGitSummary(focusedProject?.path, params.codex?.taskGitBaseline?.(focusedTask.id))
     }
 
     const gitSummaryTaskId = params.precomputedGitSummary?.taskId ?? params.focusedTaskId

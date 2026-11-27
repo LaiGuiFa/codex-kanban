@@ -1,12 +1,14 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { isAbsolute, join, normalize, resolve } from 'node:path'
 import { BoardError } from './store.ts'
-import type { GitFile, GitMode, GitOverview, GitPatch, GitStat } from '../src/git-types.ts'
+import type { GitBaseline, GitBaselineEntry, GitFile, GitMode, GitOverview, GitPatch, GitStat } from '../src/git-types.ts'
 
 const MAX_DIFF_BYTES = 128 * 1024
 const MAX_DIFF_LINES = 2000
 const MAX_FILES = 500
+const MAX_SIGNATURE_BYTES = 256 * 1024
 const normalized = (path: string) => process.platform === 'win32' ? normalize(path).toLowerCase() : normalize(path)
 interface Repository { root: string; filterOverrides: string[] }
 
@@ -122,7 +124,84 @@ function capPatch(text: string, truncated = false, binary = false): GitPatch {
   return { text, truncated, binary }
 }
 
-export async function projectGitOverview(path: string) { return overview(await repository(path)) }
+async function fileSignature(root: string, file: GitFile): Promise<string> {
+  const meta = `${file.index}${file.worktree}|${file.untracked ? 1 : 0}|${file.staged?.added ?? ''}:${file.staged?.deleted ?? ''}|${file.unstaged?.added ?? ''}:${file.unstaged?.deleted ?? ''}`
+  if (file.unavailable) return `${meta}|unavailable`
+  try {
+    const handle = await open(resolve(root, file.path), 'r')
+    try {
+      const info = await handle.stat()
+      if (!info.isFile()) return `${meta}|nonfile`
+      const sampleLen = Math.min(info.size, MAX_SIGNATURE_BYTES)
+      const buffer = Buffer.alloc(sampleLen)
+      const { bytesRead } = await handle.read(buffer, 0, sampleLen, 0)
+      const hash = createHash('sha256').update(buffer.subarray(0, bytesRead)).digest('hex').slice(0, 16)
+      return `${meta}|f:${info.size}:${Math.trunc(info.mtimeMs)}:${hash}`
+    } finally {
+      await handle.close()
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return `${meta}|deleted`
+    return `${meta}|unreadable`
+  }
+}
+
+export async function captureGitBaseline(projectPath: string): Promise<GitBaseline | undefined> {
+  try {
+    const repo = await repository(projectPath)
+    const current = await overview(repo)
+    const files: GitBaselineEntry[] = await Promise.all(
+      current.files.map(async (file) => ({
+        path: file.path,
+        index: file.index,
+        worktree: file.worktree,
+        untracked: file.untracked,
+        signature: await fileSignature(repo.root, file),
+      })),
+    )
+    return {
+      capturedAt: Date.now(),
+      branch: current.branch,
+      head: current.head,
+      files,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+export async function projectGitOverview(path: string, baseline?: GitBaseline): Promise<GitOverview> {
+  const repo = await repository(path)
+  const current = await overview(repo)
+  if (!baseline) return current
+  const baselineByPath = new Map(baseline.files.map((entry) => [entry.path, entry]))
+  let preexistingCount = 0
+  let taskChangedCount = 0
+  await Promise.all(current.files.map(async (file) => {
+    const prev = baselineByPath.get(file.path)
+    if (!prev) {
+      file.baselineStatus = 'task_new'
+      taskChangedCount += 1
+      return
+    }
+    const sig = await fileSignature(repo.root, file)
+    if (sig === prev.signature) {
+      file.baselineStatus = 'preexisting'
+      preexistingCount += 1
+    } else {
+      file.baselineStatus = 'task_modified'
+      taskChangedCount += 1
+    }
+  }))
+  current.baseline = {
+    capturedAt: baseline.capturedAt,
+    branch: baseline.branch,
+    head: baseline.head,
+    preexistingCount,
+    taskChangedCount,
+  }
+  return current
+}
 
 export async function projectGitPatch(projectPath: string, path: string, mode: GitMode): Promise<GitPatch> {
   const repo = await repository(projectPath)

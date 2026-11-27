@@ -4,8 +4,10 @@ import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
 import { samePath, writeJsonAtomic } from './fs-atomic.ts'
+import { captureGitBaseline } from './git.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
 import type { CodexModel, CodexQueueSnapshot, CodexRun, CodexStart } from '../src/codex-types.ts'
+import type { GitBaseline } from '../src/git-types.ts'
 import { EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS, taskProject, type BoardData } from '../src/data.ts'
 
 const reasoningEffortSchema = z.string().trim().min(1).max(100)
@@ -403,6 +405,12 @@ export class CodexService {
     const { map } = this.buildQueueMeta()
     return [...this.runs.values()].sort((a, b) => b.createdAt - a.createdAt).map((run) => this.toPublicRun(run, map))
   }
+  taskGitBaseline(taskId: string): GitBaseline | undefined {
+    const latest = [...this.runs.values()]
+      .filter((run) => run.taskId === taskId && run.gitBaseline)
+      .sort((a, b) => b.createdAt - a.createdAt)[0]
+    return latest?.gitBaseline ? structuredClone(latest.gitBaseline) : undefined
+  }
   prepareRestart() {
     return this.serial(async () => {
       if ([...this.runs.values()].some(active)) throw new BoardError(409, 'codex_active', '存在正在执行、等待审批或结果未知的 Codex 会话，请先停止或同步历史后再重启。')
@@ -542,6 +550,7 @@ export class CodexService {
         parentRunId: parent?.id, threadId: parent?.threadId, prompt, output: '', truncated: false,
         events: shouldQueue ? [{ time: now, text: `已加入执行排队：${slot.reason ?? '等待前序排队任务启动'}。` }] : [],
         pendingApprovals: [],
+        ...(parent?.gitBaseline ? { gitBaseline: structuredClone(parent.gitBaseline) } : {}),
         ...(shouldQueue ? { queuedAt: now, queuedArgs: args } : {}) }
       await this.save(record)
       if (shouldQueue) this.scheduleDispatch()
@@ -564,8 +573,12 @@ export class CodexService {
         task.activity.push({ id: randomUUID(), kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: Date.now() })
       })
       const launchedVersion = afterLaunch.tasks.find((entry) => entry.id === run.taskId)?.version
-      if (launchedVersion !== undefined) {
-        await this.change(id, (current) => { current.postLaunchTaskVersion = launchedVersion })
+      const gitBaseline = run.gitBaseline ?? await captureGitBaseline(run.cwd)
+      if (launchedVersion !== undefined || (!run.gitBaseline && gitBaseline)) {
+        await this.change(id, (current) => {
+          if (launchedVersion !== undefined) current.postLaunchTaskVersion = launchedVersion
+          if (!current.gitBaseline && gitBaseline) current.gitBaseline = gitBaseline
+        })
       }
       if (this.closing || this.get(id).status !== 'starting') return
       rpc = await this.connect(run.cwd, (message) => this.track(this.handle(id, message)), (error) => {

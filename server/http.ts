@@ -330,7 +330,8 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           json(response, 200, await projectGitPatch(project.path, url.searchParams.get('path')!, url.searchParams.get('mode') as GitMode)); return
         }
         if ([...url.searchParams.keys()].some((key) => key !== 'taskId')) throw new BoardError(400, 'git_query', '差异查询参数无效。')
-        json(response, 200, await projectGitOverview(project.path)); return
+        const baseline = taskId !== null ? options.codex?.taskGitBaseline?.(taskId) : undefined
+        json(response, 200, await projectGitOverview(project.path, baseline)); return
       }
       if (url.pathname === '/api/uploads' && request.method === 'POST' && options.attachments) {
         const name = url.searchParams.get('name') ?? ''

@@ -1,3 +1,5 @@
+import type { GitBaseline } from './git-types.ts'
+
 export const CODEX_PERMISSIONS = {
   'read-only': '只读',
   'workspace-write': '工作区写入',
@@ -59,6 +61,7 @@ export interface CodexRun {
   queuePosition?: number
   earliestStartAt?: number
   queueReason?: string
+  gitBaseline?: GitBaseline
 }
 
 export interface CodexQueueSnapshot {

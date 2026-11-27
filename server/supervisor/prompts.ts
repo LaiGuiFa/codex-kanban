@@ -1,6 +1,7 @@
 import { projectGitOverview, projectGitPatch } from '../git.ts'
 import type { CodexRun } from '../../src/codex-types.ts'
 import type { Task } from '../../src/data.ts'
+import type { GitBaseline } from '../../src/git-types.ts'
 import type { CodeReviewRun } from '../../src/supervisor-types.ts'
 import {
   CONTEXT_DIR_NAME,
@@ -55,17 +56,40 @@ export const REVIEWER_SYSTEM_INSTRUCTIONS = [
   '}',
 ].join('\n')
 
-export async function safeGitSummary(path?: string): Promise<string> {
+export async function safeGitSummary(path?: string, baseline?: GitBaseline): Promise<string> {
   if (!path) return '项目未配置本地目录，无法读取 Git 变更。'
   try {
-    const overview = await projectGitOverview(path)
+    const overview = await projectGitOverview(path, baseline)
     if (!overview.files.length) return `分支 ${overview.branch}：工作区干净，无任何代码改动（0 个文件变更）。`
-    const lines = overview.files.slice(0, 40).map((file) => {
+    const formatLine = (file: (typeof overview.files)[number]) => {
       const staged = file.staged ? `暂存 +${file.staged.added ?? '?'}/-${file.staged.deleted ?? '?'}` : ''
       const unstaged = file.unstaged ? `未暂存 +${file.unstaged.added ?? '?'}/-${file.unstaged.deleted ?? '?'}` : ''
       const kind = file.untracked ? '未跟踪新文件' : [staged, unstaged].filter(Boolean).join('，') || `${file.index}${file.worktree}`
-      return `- ${file.path}（${kind}）`
-    })
+      const tag = file.baselineStatus === 'task_new'
+        ? '[本任务新增] '
+        : file.baselineStatus === 'task_modified'
+          ? '[本任务续改] '
+          : file.baselineStatus === 'preexisting'
+            ? '[启动前原有] '
+            : ''
+      return `- ${tag}${file.path}（${kind}）`
+    }
+    if (overview.baseline) {
+      const taskFiles = overview.files.filter((f) => f.baselineStatus !== 'preexisting')
+      const preFiles = overview.files.filter((f) => f.baselineStatus === 'preexisting')
+      if (!taskFiles.length) {
+        return `分支 ${overview.branch}：本任务新增/修改 0 个文件（工作区另有 ${preFiles.length} 个启动前已存在的历史未提交文件，本任务未触碰）。`
+      }
+      const parts = [
+        `分支 ${overview.branch}：本任务期间新增/修改 ${taskFiles.length} 个文件（另有 ${preFiles.length} 个启动前原有未提交文件）：`,
+        ...taskFiles.slice(0, 35).map(formatLine),
+      ]
+      if (preFiles.length > 0) {
+        parts.push(`启动前已存在且未触碰的文件（${preFiles.length} 个）：${preFiles.slice(0, 10).map((f) => f.path).join('、')}${preFiles.length > 10 ? '…' : ''}`)
+      }
+      return parts.join('\n')
+    }
+    const lines = overview.files.slice(0, 40).map(formatLine)
     return `分支 ${overview.branch}：共 ${overview.files.length}${overview.truncated ? '+' : ''} 个变更文件：\n${lines.join('\n')}`
   } catch (error) {
     return `无法读取 Git 状态：${messageText(error)}`
@@ -116,28 +140,50 @@ export function formatRunCompletedPrompt(
   ].filter(Boolean).join('\n')
 }
 
-export async function buildCodeReviewPrompt(task: Task, cwd: string, latestRun?: CodexRun): Promise<string> {
+export async function buildCodeReviewPrompt(task: Task, cwd: string, latestRun?: CodexRun, baseline?: GitBaseline): Promise<string> {
   let diffSection = ''
   try {
-    const overview = await projectGitOverview(cwd)
+    const overview = await projectGitOverview(cwd, baseline ?? latestRun?.gitBaseline)
     if (!overview.files.length) {
       diffSection = '当前 Git 工作区无变更文件。'
     } else {
+      const taskFiles = overview.baseline
+        ? overview.files.filter((file) => file.baselineStatus !== 'preexisting')
+        : overview.files
+      const preexistingFiles = overview.baseline
+        ? overview.files.filter((file) => file.baselineStatus === 'preexisting')
+        : []
       const patches: string[] = []
       let totalChars = 0
       const maxBudget = 40_000
-      for (const file of overview.files.slice(0, 20)) {
+      for (const file of taskFiles.slice(0, 20)) {
         if (file.unavailable || totalChars >= maxBudget) continue
         const mode = file.untracked ? 'untracked' : file.worktree !== ' ' ? 'unstaged' : 'staged'
         try {
           const patch = await projectGitPatch(cwd, file.path, mode)
-          const chunk = `--- 文件: ${file.path} (${mode}) ---\n${patch.binary ? '[二进制文件]' : patch.text}`
+          const label = file.baselineStatus === 'task_new'
+            ? '本任务新增'
+            : file.baselineStatus === 'task_modified'
+              ? '本任务续改'
+              : mode
+          const chunk = `--- 文件: ${file.path} (${label}, ${mode}) ---\n${patch.binary ? '[二进制文件]' : patch.text}`
           const remaining = maxBudget - totalChars
           patches.push(chunk.slice(0, remaining))
           totalChars += Math.min(chunk.length, remaining)
         } catch { /* 跳过无法读取的单文件补丁 */ }
       }
-      diffSection = `分支 ${overview.branch}，变更文件数 ${overview.files.length}${overview.truncated ? '+' : ''}：\n${patches.join('\n\n')}`
+      const sections: string[] = []
+      if (overview.baseline) {
+        sections.push(`分支 ${overview.branch}（已关联任务执行基线）：本任务期间新增/修改 ${taskFiles.length} 个文件，另有 ${preexistingFiles.length} 个启动前原有未提交文件。`)
+        if (patches.length) sections.push(`【本任务期间改动补丁】\n${patches.join('\n\n')}`)
+        else sections.push('【本任务期间改动补丁】\n无（本任务期间未产生新的工作区代码变更）。')
+        if (preexistingFiles.length) {
+          sections.push(`【任务启动前已存在且未触碰的文件（非本任务产出，仅供参考）】\n${preexistingFiles.slice(0, 30).map((f) => `- ${f.path}`).join('\n')}${preexistingFiles.length > 30 ? '\n- …' : ''}`)
+        }
+      } else {
+        sections.push(`分支 ${overview.branch}，变更文件数 ${overview.files.length}${overview.truncated ? '+' : ''}：\n${patches.join('\n\n')}`)
+      }
+      diffSection = sections.join('\n\n')
     }
   } catch (error) {
     diffSection = `无法读取 Git Diff：${messageText(error)}`

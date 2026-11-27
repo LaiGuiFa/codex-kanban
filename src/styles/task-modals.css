@@ -1367,6 +1367,14 @@
 .git-files button.selected { background: #eaf4ee; }
 .git-file-name { display: block; font-size: 12px; overflow-wrap: anywhere; }
 .git-files small { display: block; margin-top: 6px; color: var(--muted); font-size: 11px; }
+.git-baseline-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; padding: 9px 12px; border-radius: 8px; background: #eef6f1; border: 1px solid #d2e7dc; font-size: 12px; color: #24483a; }
+.git-baseline-toggle { display: inline-flex; background: #fff; border: 1px solid #cfe0d6; border-radius: 6px; padding: 2px; gap: 2px; }
+.git-baseline-toggle button { padding: 4px 10px; border-radius: 4px; font-size: 11px; color: var(--muted); }
+.git-baseline-toggle button[aria-pressed="true"] { background: #197b60; color: #fff; font-weight: 500; }
+.git-baseline-tag { font-style: normal; display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 500; }
+.git-baseline-tag.tag-task_new { background: #e3f4ec; color: #197b60; }
+.git-baseline-tag.tag-task_modified { background: #fff4df; color: #a86b15; }
+.git-baseline-tag.tag-preexisting { background: #eceff1; color: #617078; }
 .git-patch { min-width: 0; }
 .git-patch-title { padding: 12px; background: #f5f7f5; font: 12px monospace; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); }
 .git-patch p { margin: 12px; }
