@@ -246,7 +246,7 @@ export function createDemoBoard(): BoardData {
       'kanban',
       'normal',
       'coding',
-      '建立独立浏览器入口，移除页面对于 DSH 插件面板的依赖。',
+      '建立独立浏览器入口，支持通过浏览器使用任务看板。',
     ],
     [
       '定义基础配色与排版',

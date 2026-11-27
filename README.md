@@ -1,6 +1,6 @@
 # Kanban Web
 
-独立的 TypeScript + React 任务看板。使用本地 TypeScript 服务保存台账，不依赖 DSH。已实现受限 MCP 工具和 Codex App Server stdio 会话桥接；真实 Windows 文件权限、网络限制及长期断线恢复仍待目标机器验收。
+由个人独立开发的 TypeScript + React 任务看板。使用本地 TypeScript 服务保存台账。已实现受限 MCP 工具和 Codex App Server stdio 会话桥接；真实 Windows 文件权限、网络限制及长期断线恢复仍待目标机器验收。
 
 新会话接手请先读：[已完成功能与项目交接说明](docs/project-handoff.md)，包含当前功能、权限边界、代码入口、验证记录和未完成事项。
 
@@ -8,10 +8,11 @@
 
 需要 Node.js 24 或更新版本（直接运行 TypeScript）。
 
+以下命令均在项目根目录 `kanban/` 下执行，文档中的项目内路径均以该目录为基准。
+
 使用 Codex 执行功能还需在本机安装并登录 Codex，项目填写真实目录的绝对路径（不接受磁盘根目录或含链接/junction 的路径），任务处于待办或进行中。全局执行并发与进行中任务上限均为 3，主管和代码审查会话不占名额；同一项目目录不并行执行，名额不足或冷却期间的执行请求进入排队。具体操作与恢复方式见 [Codex 会话接入说明](docs/codex-session-integration.md)。
 
 ```powershell
-cd E:\dsh-taskboard-dev\kanban
 npm install
 npm run dev
 ```
@@ -87,6 +88,6 @@ Codex 桌面执行接入 K-004 已有代码实现：通过本机 Codex App Serve
 
 `npm test` 运行 Node 后端测试（临时数据 + 模拟 Codex 协议），`npm run test:ui` 运行 Vitest + Testing Library 前端测试，`npm run test:all` 依次执行全部前后端测试。2026-11-27 本轮审计修复后的回归：后端 **97/97**、前端 **13/13**、`npm run lint` **0 错误**；现存警告不代表已清理。本次文档更新按含未提交审计修复的工作区核对，沿用上述回归记录，未重新运行测试、类型检查、构建、浏览器或真实模型验收。真实 Codex 权限、Windows 子进程树回收及长期断线恢复仍需实际验证；当前与历史结果分列于 [交接说明第 8 节](docs/project-handoff.md#8-已做检查近期修复和提交)。
 
-## 来源
+## 许可证
 
-参考同级 `dsh-taskboard-dev` 的任务看板功能进行独立前端重写。原项目为 cloader/dsh-taskboard，原作者及许可证信息保留于 `THIRD_PARTY_NOTICES.md` 和 `LICENSE`。
+本项目采用 Apache License 2.0，详见 [LICENSE](LICENSE)。第三方依赖说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

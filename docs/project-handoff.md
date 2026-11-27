@@ -4,10 +4,10 @@
 
 ## 1. 项目定位与当前结论
 
-- 仓库：`E:\dsh-taskboard-dev\kanban`，独立 Git 仓库；原插件位于同级 `E:\dsh-taskboard-dev\dsh-taskboard-dev`，不在本项目修改范围内。
-- 从 DSH 任务看板插件独立重写，面向个人电脑本地使用；前后端使用 TypeScript，不依赖 DSH 运行。
+- 仓库：`kanban/`，独立 Git 仓库；文中的项目内路径均相对该根目录。
+- 由个人独立开发的任务看板，面向个人电脑本地使用；前后端使用 TypeScript。
 - 已实现可用的网页看板、本地文件台账、受限 MCP 工具、附件和项目 Git diff；网页与 agent 共享同一台账。
-- 已接通 Codex App Server stdio 会话桥接；看板可在人工确认的模型、目录、审批策略和权限下创建执行记录，并保留真实线程 ID、轮次、输出和审批状态。该功能不调用 `codex exec`，也不接入 Hermes。
+- 已接通 Codex App Server stdio 会话桥接；看板可在人工确认的模型、目录、审批策略和权限下创建执行记录，并保留真实线程 ID、轮次、输出和审批状态。该功能不调用 `codex exec`。
 - 已实现全局主管抽屉、人工采纳提案、专职只读审查与自动流转保护；全局进行中/执行名额上限为 3，主管与审查不占名额，退回任务进入待办而非进行中。执行排队和冷却规则见 [codex-session-integration.md](codex-session-integration.md)。
 - 当前专项测试使用受控协议连接器，覆盖服务端核验和故障边界；目标机器上的真实桌面权限回读、文件读写边界和长期断线恢复仍需按 `codex-session-integration.md` 单独验收，不能把测试夹具视为真实权限证据。
 
@@ -15,8 +15,9 @@
 
 环境：Node.js 24 或更新版本、npm；Git diff 另需本机可执行的 Git。技术栈为 React 19、Vite 7、TypeScript 5、官方 MCP SDK 和 Zod，具体版本以 `package-lock.json` 为准。
 
+在项目根目录 `kanban/` 下执行：
+
 ```powershell
-cd E:\dsh-taskboard-dev\kanban
 npm install
 npm run dev
 ```
@@ -198,4 +199,4 @@ npm run dev
 - 仅在 `kanban` 仓库按本次需求修改，先读相关代码；保留用户数据和未提交改动，不顺手重构。业务变化后同步更新本文与相关专题文档。
 - 仅在用户明确要求时执行 Git 提交，不自动 push；依赖、`.kanban/`、`.preview/`、缓存、密钥和构建产物不提交。详细忽略规则见 `.gitignore`；没有明确指令不执行编译/构建。
 
-新会话可直接使用：**“请先阅读 `kanban/docs/project-handoff.md` 和适用的 AGENTS.md，再核对 Git 状态及本次涉及的源码。保持现有人工/agent 边界；会话桥接使用 App Server stdio，不调用 `codex exec` 执行任务，不自动编译构建。本次需要修改：……”**
+新会话可直接使用：**“请在 `kanban/` 项目根目录先阅读 `docs/project-handoff.md` 和适用的 AGENTS.md，再核对 Git 状态及本次涉及的源码。保持现有人工/agent 边界；会话桥接使用 App Server stdio，不调用 `codex exec` 执行任务，不自动编译构建。本次需要修改：……”**

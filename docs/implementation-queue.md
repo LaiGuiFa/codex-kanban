@@ -12,7 +12,7 @@
 
 ## 实施约束
 
-- 继续使用 TypeScript，面向个人电脑本地运行，不改原 DSH 插件。
+- 继续使用 TypeScript，面向个人电脑本地运行。
 - agent 工具和网页必须读写同一份服务端台账，不能各自维护一份数据。
 - 不调用 `codex exec` 执行任务；当前会话桥接启动本机 Codex App Server 并使用 stdio 协议。提供看板 MCP 工具与启动执行会话是两个独立能力。
 - 不把看板中保存的权限配置标记为已经在 Codex 生效；必须有真实会话结果证据。
@@ -151,9 +151,8 @@ K-004 已完成代码实现；真实 Windows 桌面端的权限回读与读写�
 5. 检查暂存区、忽略文件、测试数据和敏感信息；仅在用户明确要求时单独提交，不自动 push。
 6. 更新本队列的状态、验证证据和提交号；未实际检查的项目明确注明。
 
-## 实施前参考
+## 代码入口与协议文档
 
-- 原项目：`src/host/tools.ts`、`src/host/protocol-text.ts`、`src/host/git.ts`、`src/shared/protocol.ts`。
-- 新版字段：`src/data.ts`；现有人工流转：`src/hooks/useBoardWorkspace.ts`、`server/task-routes.ts`；页面入口：`src/App.tsx`。
+- 数据字段：`src/data.ts`；现有人工流转：`src/hooks/useBoardWorkspace.ts`、`server/task-routes.ts`；页面入口：`src/App.tsx`。
 - 官方 MCP 文档：`https://developers.openai.com/codex/mcp`。
 - 官方会话协议文档：`https://developers.openai.com/codex/app-server`；协议能力不等于当前桌面安装已经开放可连接入口。

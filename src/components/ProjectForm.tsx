@@ -52,7 +52,7 @@ export function ProjectForm({
             </span>
             <input
               maxLength={1000}
-              placeholder="例如：E:\projects\my-app"
+              placeholder="填写项目目录的绝对路径"
               value={path}
               onChange={(e) => setPath(e.target.value)}
             />
