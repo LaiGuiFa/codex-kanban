@@ -1,6 +1,6 @@
 # Kanban 已完成功能与项目交接说明
 
-更新日期：2026-11-26，已核对至 `4e8a3fd` 及本次任务垃圾箱（回收站）改动。近期包括一次性配对码、真实模型列表、项目快照锁定、全局主管/只读审查、八项审查问题加固、3 个执行名额/排队与 5 分钟冷却、主管抽屉交互优化、Agent 工具安全加固，以及任务垃圾箱与多入口快捷删除。本文用于新会话快速接手，实际行为以当前代码和检查结果为准。
+更新日期：2026-11-27，已核对至 `9fd5bd6`（完成 P0/P1 架构优化：`OPT-01` ~ `OPT-07`）。近期包括前后端 TS 严格类型检查、原子落盘工具收敛、Codex 运行记录分片存储与附件增量校验、`server/supervisor/` 与前端 `src/components`/`src/hooks`/`src/styles` 模块化拆分、`GET /api/events` SSE 实时推送 + 任务级细粒度写 API，以及 `npm start` 生产静态托管模式。本文用于新会话快速接手，实际行为以当前代码和检查结果为准。
 
 ## 1. 项目定位与当前结论
 
@@ -25,7 +25,7 @@ npm run dev
 - 默认监听 `127.0.0.1:5173`；服务启动或重启时会在项目根目录生成并覆盖 `one_time_key.json`（含 `key`、`createdAt`、`used` 等字段，已加入 `.gitignore` 并禁止静态访问）。未认证浏览器打开网页后自动弹出配对窗口，输入该一次性配对码确认即可记住当前浏览器，关闭页面或服务重启后自动恢复认证。一次性配对码仅允许使用一次（成功后落盘 `used: true`，连续错误 5 次自动作废），如需配对新浏览器请重启服务生成新文件；请勿将该配对码写入任务、文档或 Git，也不交给 agent。
 - 顶栏“浏览器认证”提供已记住浏览器列表、手动撤销以及未认证时的配对码输入。撤销会同时失效该凭证的所有会话；当前浏览器撤销后退出。顶栏“重启”保留台账和浏览器凭证并重新生成 `one_time_key.json`；启动中、执行中、等待审批、结果未知的执行会话，以及主管/审查后台任务会阻止重启。尚未开始的排队请求在关闭/重启时取消，重启后须人工重新加入。
 - 可通过 `KANBAN_PORT`（1–65534）、`KANBAN_DATA_DIR` 指定端口与数据目录；Vite HMR 使用相邻的 `端口 + 1`。同一数据目录只允许一个服务实例。
-- `npx vite`、`npm run preview` 只提供前端，不包含台账 API，不能用于操作任务。目前交付的是本地开发运行方式，未交付独立生产部署方案。
+- `npx vite`、`npm run preview` 只提供前端，不包含台账 API，不能用于操作任务。日常常驻使用推荐先执行 `npm run build`，再执行 `npm start`（`node server/main.ts --prod`）以生产静态模式直接托管 `dist/`，不再启动 Vite Dev 与 `port + 1` 的 HMR 端口。
 - 使用流程：建立项目 → 新建任务并填写描述/清单、添加附件 → 人工启动或加入执行排队 → 执行结束由主管研判/人工送审 → 只读 Agent 或人工审查 → 人工验收。退回到待办后由人工决定是否再次加入执行排队，不自动返工。
 
 ## 3. 已完成的网页功能
@@ -105,7 +105,7 @@ npm run dev
 - 默认数据目录 `.kanban/`：`board.json` 保存项目/活跃任务/垃圾箱任务（`trashedTasks`）/版本/操作回执；`agents.json` 保存 agent 凭证摘要和授权项目；`browsers.json` 保存浏览器凭证摘要、名称与创建时间；`uploads/` 保存附件；`codex-runs/runs/<runId>.json` 按单次运行分片保存执行/排队记录、需求快照、输出和权限核对信息（兼容旧版 `runs.json` 自动迁移，默认留存最近 200 条终结记录）；`supervisor/state.json` 保存主管配置、线程、消息/提案、审查报告、未读数和返工计数。冷却计时仅在内存，重启不恢复。备份前停止对应服务，再复制整个数据目录。浏览器明文凭证保存在对应来源 localStorage，清除后须重新配对。
 - 垃圾箱隔离与保护：`trashedTasks` 独立于活跃 `tasks`，移入后立即释放进行中并发名额，且对 MCP Agent 和内置主管不可见；有排队/执行/待审批/结果未知 Codex 会话的任务禁止移入垃圾箱（409 `codex_active_task`）；已锁定项目的任务移入垃圾箱再还原仍不可篡改项目快照；新建任务编号（人工/Agent/主管）自动避开垃圾箱中的既有 ID，附件元信息校验同步覆盖 `trashedTasks`。
 - 台账串行写入，临时文件落盘后原子替换；网页检查看板 `revision`，agent 检查任务 `version`；最近 100 个操作保留去重回执。Agent 写入受人工保存 5,000,000 字节请求预算约束（超限原子返回 413 `board_capacity`）。
-- 网页每两秒同步。保存失败不更新成功状态；未知结果先核对落盘回执，仍不能确认则暂停本页写入；其他页面删除任务时保留详情草稿供复制。
+- 网页接入 `GET /api/events` SSE 实时推送（辅以低频兜底同步，撤销凭证或服务重启立即断开）。高频任务写操作（清单勾选、新增评论、状态流转/审查验收、移入/还原垃圾箱）使用任务级细粒度 API（按任务 `expectedVersion` 乐观锁 + `operationId` 幂等），不同任务并发编辑不冲突；保存失败不更新成功状态，未知结果先核对落盘回执，仍不能确认则暂停本页写入；其他页面删除任务时保留详情草稿供复制。
 - 新服务以空任务列表开始，保留预设项目；`createDemoBoard()` 中的演示任务不代表已经写入真实台账。`loadBoard()`/旧存储兼容代码也不代表当前网页仍以 localStorage 为主存储。
 - 旧 localStorage 键为 `kanban-web-board-v1`；在原浏览器、原来源可显式导入空台账，不自动导入，不删除原数据，禁止覆盖已有服务台账。
 - 服务仅监听本机；校验 Host/Origin，人工写接口及 GET `/api/board`、`/api/browsers`、`/api/agents`、`/api/supervisor` 要求会话及 CSRF，MCP 要求 64 位十六进制专属 Bearer（常量时间比对摘要，服务重启期间 `/mcp` 返回 503）。首次配对通过 `POST /api/pairing` 校验一次性配对码（单次有效，连续 5 次错误作废）；`/api/session` 必须提供有效浏览器凭证，不能只凭 Cookie 恢复；其他人工 GET 沿用会话校验（附件图片/下载依赖 Cookie）。临时会话 12 小时，浏览器凭证持续有效至撤销。`one_time_key.json` 及 `.kanban/` 均受静态路径保护。
@@ -118,21 +118,21 @@ npm run dev
 | 文件 | 职责/修改入口 |
 | --- | --- |
 | `src/data.ts` | 状态/模型/限制常量、Project/Task/TrashedTask/BoardData、`hasTaskId`、`validateBoard`、旧数据兼容 |
-| `src/App.tsx` | 主页面；TaskForm/TaskDetail/TaskDecisionForm/TaskDiscussion/ProjectForm/TrashView；`commit`、`moveTask`、`trashTask`、`restoreTask`、`purgeTask`、`emptyTrash`、`requestDecision`、`decideTask`、`saveTask` 和侧栏状态 |
-| `src/styles.css` | 页面、弹窗、看板、桌面折叠及小屏样式 |
-| `src/api.ts`、`src/api-response.ts` | 配对、会话、网页请求、响应类型/JSON 异常提示 |
-| `src/BrowserSettings.tsx`、`server/browsers.ts`、`server/one-time-key.ts` | 自动弹窗一次性配对、已记住浏览器撤销、凭证摘要与 `one_time_key.json` 持久化 |
+| `src/App.tsx`、`src/components/*`、`src/hooks/*` | 页面骨架编排、任务表单/详情/卡片/看板/列表/垃圾箱/侧栏独立组件、`useBoardWorkspace` 与快捷键 Hook |
+| `src/styles.css`、`src/styles/*` | 按原层叠顺序拆分的 7 个样式模块（tokens、layout、board、task-modals、codex、supervisor、review-and-trash） |
+| `src/api.ts`、`src/api-response.ts`、`src/sse.ts` | 配对、会话、全板/细粒度网页请求、响应异常提示与共享 SSE 客户端 |
+| `src/BrowserSettings.tsx`、`server/browsers.ts`、`server/one-time-key.ts` | 自动弹窗一次性配对、已记住浏览器撤销、常量时间凭证摘要校验与 `one_time_key.json` 持久化 |
 | `src/AgentSettings.tsx`、`src/Attachments.tsx` | 凭证授权面板、附件上传/预览/下载 |
 | `src/GitDiff.tsx`、`src/git-types.ts` | Git diff 弹窗与前后端共享类型 |
-| `server/main.ts`、`server/web.ts` | 本地服务入口、Vite 中间件、敏感目录静态访问保护 |
-| `server/http.ts` | HTTP 路由、人工认证、CSRF、MCP 分流 |
+| `server/main.ts`、`server/web.ts`、`server/fs-atomic.ts` | 本地服务入口、Vite 开发/生产静态托管双模式、敏感路径保护、统一原子落盘与路径安全工具 |
+| `server/http.ts`、`server/task-routes.ts` | HTTP 路由、SSE `/api/events`、任务级细粒度写 API、人工认证、CSRF、MCP 分流 |
 | `server/store.ts` | BoardStore：锁、串行队列、版本检查、原子落盘、去重、进行中上限与变更监听 |
 | `server/agents.ts`、`server/mcp.ts` | 凭证管理、工具 schema、项目/字段/状态限制及 MCP 传输 |
-| `server/attachments.ts`、`server/git.ts` | 附件存储/校验/下载，Git 只读命令及路径限制 |
+| `server/attachments.ts`、`server/git.ts` | 附件存储/增量校验/下载，Git 只读命令及路径限制 |
 | `src/CodexPanel.tsx`、`src/codex-types.ts` | Codex 执行面板、真实模型、权限、执行记录与排队信息 |
 | `src/SupervisorDrawer.tsx`、`src/ReviewPanel.tsx`、`src/supervisor-types.ts` | 主管抽屉、提案/配置交互、审查面板及共享类型 |
-| `server/codex.ts`、`server/codex-rpc.ts` | 执行/排队生命周期、名额与冷却、权限核对、审批、记录落盘、App Server stdio 传输 |
-| `server/supervisor.ts`、`tests/supervisor.test.ts` | 主管/审查调度、快照与任务范围保护、提案去重、只读会话收尾及专项回归 |
+| `server/codex.ts`、`server/codex-rpc.ts` | 执行/排队生命周期、名额与冷却、权限核对、审批、分片落盘与留存裁剪、App Server stdio 传输 |
+| `server/supervisor.ts`、`server/supervisor/*`、`tests/supervisor.test.ts` | 主管/审查模块化实现（schemas、prompts、context-sync、rpc-runner、service）及专项回归 |
 
 数据链路：网页组件 → `src/api.ts` → `server/http.ts` → `BoardStore`；MCP 客户端 → `/mcp` → 凭证验证 → `handleMcp` → `executeAgentTool` → 同一个 `BoardStore`。附件正文和 Git diff 另由对应模块按授权读取。
 
@@ -140,13 +140,14 @@ npm run dev
 
 ## 8. 已做检查、近期修复和提交
 
-### 最新核对与回归（2026-11-26，基线 `4e8a3fd` + 垃圾箱功能）
+### 最新核对与回归（2026-11-27，基线 `9fd5bd6`，P0/P1 架构优化）
 
-- 全量 `npm test`：**77 项全部通过、0 失败**（包含 `tests/agent.test.ts` 的 `board_capacity` 人工保存容量保护与安全回归、`tests/board.test.ts` 的垃圾箱持久化/项目锁定/ID 防碰撞/并发名额释放测试，以及主管/审查/排队/浏览器认证/附件/Git diff 全部测试）。
-- 类型检查与生产构建：`npm run build`（`tsc --noEmit && vite build`）通过。
-- 浏览器视觉与交互验收：在隔离临时数据目录启动本地服务，完成主管抽屉桌面端/移动端验收及垃圾箱端到端验收（卡片快捷移入、Toast 撤销、详情页头部与底栏移入、列表行移入、垃圾箱搜索/还原/单条永久删除/清空与空态、0 控制台报错）。真实 Codex 桌面权限与真实模型闭环仍待目标机器单独验收。
+- 全量 `npm test`：**84 项全部通过、0 失败**（新增原子落盘/路径测试、Codex 分片迁移与裁剪测试、附件增量校验测试、SSE 实时推送与撤销断连测试、任务级细粒度写 API 并发测试，以及生产静态托管模式安全测试）。
+- 类型检查与生产构建：`npm run typecheck`（覆盖 `src/`、`server/`、`tests/`）与 `npm run build` 全部通过；生产模式实机冒烟验证通过。
 
 ### 历史检查记录（不代表当前运行状态）
+
+- 2026-11-26（基线 `4e8a3fd` + 垃圾箱功能）：全量 `npm test` **77 项全部通过、0 失败**，`npm run build` 通过；完成主管抽屉与垃圾箱浏览器端到端验收。真实 Codex 桌面权限与真实模型闭环仍待目标机器单独验收。
 
 - 2026-11-25（基线 `0664720`）：全量 `npm test` 66 项中 64 项通过、2 项失败（`tests/agent.test.ts` 容量保护与一次全量下主管自动送审断言）；`board_capacity` 已在 `4e8a3fd` 修复并通过。
 - 浏览器认证与服务重启回归（2026-11-24）：`npm test` 共 41 项，39 项通过、2 项失败；Codex 专项 13 项通过。新增浏览器认证、Windows 确认回退和服务重启测试通过，覆盖摘要落盘、保存失败、重启恢复、会话撤销、配对地址恢复、请求边界、活动会话保护和真实服务进程重启。

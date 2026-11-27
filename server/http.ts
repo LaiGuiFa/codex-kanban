@@ -75,8 +75,8 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
   }
   const unsubscribers = [
     store.onMutated((_previous, next) => broadcastSse('board', { revision: next.revision ?? 0 })),
-    options.codex?.onChanged((event) => broadcastSse('codex', event)),
-    options.supervisor?.onChanged((event) => broadcastSse('supervisor', event)),
+    options.codex?.onChanged?.((event) => broadcastSse('codex', event)),
+    options.supervisor?.onChanged?.((event) => broadcastSse('supervisor', event)),
   ].filter((fn): fn is () => void => Boolean(fn))
 
   const server = createServer(async (request, response) => {
