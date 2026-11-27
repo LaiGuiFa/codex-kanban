@@ -127,7 +127,7 @@ export async function handleTaskTransition(
     if (task.version !== data.expectedVersion) throw new BoardError(409, 'task_version', '任务状态已被其他操作更新，请刷新后重试。')
     const now = Date.now()
     if (data.mode === 'move') {
-      if (task.status === data.to) return
+      if (task.status === data.to) return false
       if (data.to === 'done' || data.to === 'in_acceptance' || task.status === 'in_review' || task.status === 'in_acceptance') {
         throw new BoardError(409, 'workflow_decision_required', '待审查与待验收流转必须通过审查/验收确认提交。')
       }

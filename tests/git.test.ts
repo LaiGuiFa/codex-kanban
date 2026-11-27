@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rename, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
@@ -164,7 +164,9 @@ test('任务级轻量 Git 基线：准确区分启动前原有脏文件、本任
     assert.ok(baseline)
     assert.equal(baseline.files.length, 2)
 
-    // 刚捕获基线且未做新改动时：全部归类为 preexisting，本任务改动为 0
+    // 刚捕获基线且仅触碰文件 mtime 未改内容时：小文件仍归类为 preexisting，不产生误报
+    const future = new Date(Date.now() + 60_000)
+    await utimes(join(root, 'pre-untracked.txt'), future, future)
     const beforeTaskWork = await projectGitOverview(root, baseline)
     assert.equal(beforeTaskWork.baseline?.taskChangedCount, 0)
     assert.equal(beforeTaskWork.baseline?.preexistingCount, 2)
@@ -194,6 +196,12 @@ test('任务级轻量 Git 基线：准确区分启动前原有脏文件、本任
     assert.match(reviewPrompt, /base-a\.txt \(本任务续改/)
     assert.match(reviewPrompt, /【任务启动前已存在且未触碰的文件（非本任务产出，仅供参考）】[\s\S]*pre-untracked\.txt/)
     assert.equal(reviewPrompt.includes('--- 文件: pre-untracked.txt'), false)
+
+    // HEAD 发生变化后，摘要与审查提示词必须显式提示基线漂移
+    await git(root, 'add', 'task-new.txt')
+    await git(root, '-c', 'user.name=Kanban test', '-c', 'user.email=kanban-test@example.invalid', 'commit', '-qm', 'new head')
+    assert.match(await safeGitSummary(root, baseline), /分支或 HEAD 自基线.*已变化/)
+    assert.match(await buildCodeReviewPrompt(demoTask, root, undefined, baseline), /分支或 HEAD 自基线.*已变化/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

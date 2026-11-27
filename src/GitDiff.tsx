@@ -49,6 +49,9 @@ export function GitDiff({ project, taskId }: { project: Project; taskId: string 
         <span>
           已关联任务启动基线（{new Date(board.baseline.capturedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} · {board.baseline.head ? board.baseline.head.slice(0, 8) : '初始仓库'}）：
           本任务变动 <strong>{board.baseline.taskChangedCount}</strong> 个，启动前原有 <strong>{board.baseline.preexistingCount}</strong> 个
+          {(board.baseline.head !== board.head || board.baseline.branch !== board.branch) && (
+            <> · <em>分支或 HEAD 自基线起已变化</em></>
+          )}
         </span>
         <div className="git-baseline-toggle" role="group" aria-label="基线过滤">
           <button type="button" aria-pressed={taskOnly} onClick={() => { setTaskOnly(true); setPath(''); setPatch(undefined) }}>仅本任务变动</button>

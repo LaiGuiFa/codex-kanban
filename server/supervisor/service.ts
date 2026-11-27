@@ -790,15 +790,15 @@ export class SupervisorService {
         const newerReview = guard.expectedReviewId && this.state.reviews.find((entry) => entry.taskId === guard.scopedTaskId)?.id !== guard.expectedReviewId
         if (!guardedTask) {
           staleNotice = `任务 ${guard.scopedTaskId} 已不存在，未执行自动流转动作。`
-          return
+          return false
         }
         if (newerRun || newerReview) {
           staleNotice = `任务 ${guard.scopedTaskId} 已有更新的执行/审查记录，已跳过过期的自动流转动作，请人工确认。`
-          return
+          return false
         }
         if (guardedTask.version !== guard.expectedVersion || guardedTask.status !== guard.expectedStatus) {
           staleNotice = `任务 ${guard.scopedTaskId} 在本轮期间已更新（快照版本 v${guard.expectedVersion}，当前版本 v${guardedTask.version} / 状态「${statusLabel(guardedTask.status)}」），已跳过自动移卡，请人工确认。`
-          return
+          return false
         }
       }
 
@@ -850,6 +850,7 @@ export class SupervisorService {
           })
         }
       }
+      if (applied.length === 0) return false
     })
 
     for (const item of reworkOps) {

@@ -3,7 +3,6 @@ import {
   hasTaskId,
   loadBoard,
   MAX_COMMENT_TEXT,
-  MAX_IN_PROGRESS_TASKS,
   STATUSES,
   TASK_DECISIONS,
   taskWithActivity,
@@ -192,7 +191,7 @@ export function useBoardWorkspace(options: {
 
   const runMutation = async (
     execute: (operationId: string) => Promise<BoardData>,
-    message: string,
+    message: string | ((saved: BoardData) => string),
     toastAction?: { label: string; onClick: () => void },
   ): Promise<boolean> => {
     if (!connected || writing.current) {
@@ -202,11 +201,12 @@ export function useBoardWorkspace(options: {
     writing.current = true
     setSaving(true)
     const operationId = crypto.randomUUID()
+    const resolveMessage = (saved: BoardData) => (typeof message === 'function' ? message(saved) : message)
     try {
       const saved = await execute(operationId)
       dataRef.current = saved
       setData(saved)
-      setToast({ text: message, action: toastAction })
+      setToast({ text: resolveMessage(saved), action: toastAction })
       return true
     } catch (error) {
       try {
@@ -214,7 +214,7 @@ export function useBoardWorkspace(options: {
         dataRef.current = current
         setData(current)
         if (current.operations?.includes(operationId)) {
-          setToast({ text: message, action: toastAction })
+          setToast({ text: resolveMessage(current), action: toastAction })
           return true
         }
       } catch { /* 回执未知时保留草稿，暂停写入，防止重复建卡或追加评论。 */ }
@@ -378,15 +378,17 @@ export function useBoardWorkspace(options: {
       setToast({ text: '该任务已不在垃圾箱中。', error: true })
       return false
     }
-    const currentInProgress = current.tasks.filter((t) => t.status === 'in_progress').length
-    const fallbackToTodo = target.status === 'in_progress' && currentInProgress >= MAX_IN_PROGRESS_TASKS
-    const restoredStatus: Status = fallbackToTodo ? 'todo' : target.status
-    const statusLabel = STATUSES.find((s) => s.id === restoredStatus)!.label
     return runMutation(
       (operationId) => taskActionRequest(`/api/tasks/${encodeURIComponent(id)}/restore`, { operationId }),
-      fallbackToTodo
-        ? `已还原 ${target.id} 至「${statusLabel}」（进行中并发已满）`
-        : `已还原 ${target.id} 至「${statusLabel}」`,
+      (saved) => {
+        const restored = saved.tasks.find((t) => t.id === id)
+        const restoredStatus: Status = restored?.status ?? target.status
+        const statusLabel = STATUSES.find((s) => s.id === restoredStatus)?.label ?? restoredStatus
+        const fellBack = target.status === 'in_progress' && restoredStatus === 'todo'
+        return fellBack
+          ? `已还原 ${target.id} 至「${statusLabel}」（进行中并发已满）`
+          : `已还原 ${target.id} 至「${statusLabel}」`
+      },
     )
   }
 

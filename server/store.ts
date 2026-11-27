@@ -91,14 +91,14 @@ export class BoardStore {
   snapshot(): BoardData { return structuredClone(this.data) }
 
   // 版本检查与修改放在同一个串行队列，先落盘成功，再替换内存快照。
-  mutate(expectedRevision: number | undefined, update: (draft: BoardData) => void, operationId?: string, options: { allowInProgressOverflow?: boolean; enforceHumanSaveBudget?: boolean } = {}): Promise<BoardData> {
+  mutate(expectedRevision: number | undefined, update: (draft: BoardData) => void | false, operationId?: string, options: { allowInProgressOverflow?: boolean; enforceHumanSaveBudget?: boolean } = {}): Promise<BoardData> {
     const result = this.queue.then(async () => {
       if (this.closed) throw new BoardError(503, 'closed', '台账服务已关闭。')
       if (operationId && this.data.operations?.includes(operationId)) return this.snapshot()
       if (expectedRevision !== undefined && expectedRevision !== this.data.revision) throw new BoardError(409, 'conflict', '看板已被其他操作更新，请刷新后重试；当前输入仍保留。')
       const previousBoard = this.snapshot()
       const draft = this.snapshot()
-      update(draft)
+      if (update(draft) === false) return previousBoard
       if (!options.allowInProgressOverflow) {
         const previousInProgress = new Set(previousBoard.tasks.filter((task) => task.status === 'in_progress').map((task) => task.id))
         const nextInProgress = draft.tasks.filter((task) => task.status === 'in_progress')

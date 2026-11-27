@@ -59,15 +59,14 @@ export function TrashView({
   const [confirmSweep, setConfirmSweep] = useState(false)
   const [sweepNotice, setSweepNotice] = useState('')
 
-  const loadOrphans = () => {
-    void serviceRequest('/api/uploads/orphans')
-      .then((value) => setOrphans(value as OrphanReport))
-      .catch(() => {})
-  }
-
   useEffect(() => {
-    loadOrphans()
-  }, [tasks.length])
+    if (disabled) return
+    let active = true
+    void serviceRequest('/api/uploads/orphans')
+      .then((value) => { if (active) setOrphans(value as OrphanReport) })
+      .catch(() => {})
+    return () => { active = false }
+  }, [tasks.length, disabled])
 
   const sweepOrphans = async () => {
     setOrphanBusy(true)
@@ -76,7 +75,9 @@ export function TrashView({
       const result = await serviceRequest('/api/uploads/orphans/sweep', 'POST', {}) as { removedCount: number; freedBytes: number; remainingOrphans: number }
       setSweepNotice(result.removedCount > 0 ? `已清理 ${result.removedCount} 个孤立附件，释放 ${formatBytes(result.freedBytes)}。` : '当前没有超过宽限期的孤立附件可清理。')
       setConfirmSweep(false)
-      loadOrphans()
+      void serviceRequest('/api/uploads/orphans')
+        .then((value) => setOrphans(value as OrphanReport))
+        .catch(() => {})
     } catch (error) {
       setSweepNotice(error instanceof Error ? error.message : '孤立附件清理失败。')
     } finally {

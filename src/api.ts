@@ -1,5 +1,6 @@
 import { validateBoard, type BoardData, type Attachment } from './data'
 import { readServiceJson } from './api-response'
+import { notifySessionRefreshed } from './sse'
 
 export type PairingKeyStatus = 'available' | 'used' | 'invalidated'
 
@@ -45,6 +46,7 @@ async function csrf(): Promise<string> {
       )
     }
     if (typeof value?.csrf !== 'string' || !value.csrf) throw new Error('本地服务会话响应无效，请刷新页面重试。')
+    notifySessionRefreshed()
     return value.csrf as string
   }).catch((error) => { session = undefined; throw error })
   return session
@@ -96,6 +98,7 @@ export async function redeemOneTimeKey(key: string): Promise<void> {
   try { localStorage.setItem('kanban-browser-key', value.browserKey) }
   catch { throw new Error('浏览器不允许保存认证，请允许此站点使用本地存储后重试。') }
   session = Promise.resolve(value.csrf)
+  notifySessionRefreshed()
 }
 
 export async function serviceRequest(path: string, method = 'GET', body?: unknown) {

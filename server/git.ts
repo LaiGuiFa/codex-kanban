@@ -136,7 +136,10 @@ async function fileSignature(root: string, file: GitFile): Promise<string> {
       const buffer = Buffer.alloc(sampleLen)
       const { bytesRead } = await handle.read(buffer, 0, sampleLen, 0)
       const hash = createHash('sha256').update(buffer.subarray(0, bytesRead)).digest('hex').slice(0, 16)
-      return `${meta}|f:${info.size}:${Math.trunc(info.mtimeMs)}:${hash}`
+      // 小于等于采样上限的文件已完整哈希，无需纳入 mtime 避免仅触碰时间戳导致误判；超大文件保留 mtime 以感知尾部改动。
+      return info.size <= MAX_SIGNATURE_BYTES
+        ? `${meta}|f:${info.size}:${hash}`
+        : `${meta}|f:${info.size}:${Math.trunc(info.mtimeMs)}:${hash}`
     } finally {
       await handle.close()
     }

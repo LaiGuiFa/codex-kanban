@@ -39,6 +39,7 @@ export function ReviewPanel({
   const [selectedId, setSelectedId] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [sseLive, setSseLive] = useState(() => isSseLive())
   const mounted = useRef(true)
 
   const endpoint = `/api/tasks/${encodeURIComponent(task.id)}/reviews`
@@ -64,6 +65,8 @@ export function ReviewPanel({
     onStatusSummary?.({ count: reviews.length, running, latestVerdict })
   }, [reviews, running, onStatusSummary])
 
+  useEffect(() => onServerEvent('status', ({ live }) => setSseLive(live)), [])
+
   useEffect(() => {
     mounted.current = true
     const sync = () => { void reload().catch((err) => { if (mounted.current) setError(err instanceof Error ? err.message : '读取审查记录失败。') }) }
@@ -73,9 +76,9 @@ export function ReviewPanel({
     })
     const timer = setInterval(() => {
       void reload().catch(() => {})
-    }, isSseLive() ? 15_000 : (running ? 2_500 : 5_000))
+    }, sseLive ? 15_000 : (running ? 2_500 : 5_000))
     return () => { mounted.current = false; unsubscribe(); clearInterval(timer) }
-  }, [endpoint, running, task.id])
+  }, [endpoint, running, task.id, sseLive])
 
   const startReview = async () => {
     if (busy || !canReview) return

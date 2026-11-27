@@ -16,8 +16,24 @@ const listeners: { [K in EventKind]: Set<Listener<K>> } = {
 }
 
 let source: EventSource | null = null
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let enabled = false
 let live = false
+
+function clearReconnectTimer() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+}
+
+function scheduleReconnect() {
+  if (!enabled || reconnectTimer !== null) return
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    if (enabled && !source) openSource()
+  }, 5_000)
+}
 
 function emit<K extends EventKind>(kind: K, payload: ServerEventMap[K]) {
   for (const listener of listeners[kind]) {
@@ -37,6 +53,7 @@ function parseJson<T>(raw: string): T | undefined {
 
 function openSource() {
   if (source || !enabled || typeof EventSource === 'undefined') return
+  clearReconnectTimer()
   const es = new EventSource('/api/events')
   source = es
   es.addEventListener('ready', (event) => {
@@ -61,10 +78,17 @@ function openSource() {
   })
   es.onerror = () => {
     setLive(false)
+    // 401/503 等非 200 响应会使 EventSource 永久进入 CLOSED 状态；主动释放并按退避重建，避免实时推送永久失效。
+    if (es.readyState === EventSource.CLOSED) {
+      es.close()
+      if (source === es) source = null
+      scheduleReconnect()
+    }
   }
 }
 
 function closeSource() {
+  clearReconnectTimer()
   if (source) {
     source.close()
     source = null
@@ -77,6 +101,16 @@ export function setServerEventsEnabled(next: boolean) {
   enabled = next
   if (enabled) openSource()
   else closeSource()
+}
+
+export function notifySessionRefreshed() {
+  if (!enabled || live) return
+  clearReconnectTimer()
+  if (source && source.readyState === EventSource.CLOSED) {
+    source.close()
+    source = null
+  }
+  if (!source) openSource()
 }
 
 export function isSseLive(): boolean {

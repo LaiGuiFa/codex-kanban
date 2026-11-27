@@ -8,6 +8,7 @@ import { BoardView } from '../src/components/BoardView'
 import { TrashView } from '../src/components/TrashView'
 import { App } from '../src/App'
 import { forgetBrowserAuthentication } from '../src/api'
+import { isSseLive, notifySessionRefreshed, setServerEventsEnabled } from '../src/sse'
 import { createDemoBoard, type TrashedTask } from '../src/data'
 
 beforeAll(() => {
@@ -311,5 +312,58 @@ describe('App 主界面配对解锁与视图切换冒烟', () => {
     await waitFor(() => expect(screen.getByText('垃圾箱是空的')).toBeTruthy())
 
     forgetBrowserAuthentication()
+  })
+})
+
+describe('SSE 客户端断连自愈', () => {
+  it('EventSource 因 401/503 进入 CLOSED 后，会话刷新时可立即重建连接并恢复 live 状态', () => {
+    const instances: Array<{
+      readyState: number
+      listeners: Record<string, Array<(event: MessageEvent<string>) => void>>
+      onerror: (() => void) | null
+      closed: boolean
+      addEventListener: (type: string, fn: (event: MessageEvent<string>) => void) => void
+      close: () => void
+    }> = []
+
+    class FakeEventSource {
+      static CLOSED = 2
+      readyState = 1
+      listeners: Record<string, Array<(event: MessageEvent<string>) => void>> = {}
+      onerror: (() => void) | null = null
+      closed = false
+      constructor(_url: string) {
+        instances.push(this)
+      }
+      addEventListener(type: string, fn: (event: MessageEvent<string>) => void) {
+        this.listeners[type] = [...(this.listeners[type] ?? []), fn]
+      }
+      close() {
+        this.closed = true
+        this.readyState = FakeEventSource.CLOSED
+      }
+    }
+
+    vi.stubGlobal('EventSource', FakeEventSource)
+    try {
+      setServerEventsEnabled(true)
+      expect(instances).toHaveLength(1)
+      instances[0].listeners.ready?.[0]?.({ data: JSON.stringify({ revision: 1 }) } as MessageEvent<string>)
+      expect(isSseLive()).toBe(true)
+
+      // 模拟服务端 401/503 导致浏览器永久关闭 EventSource
+      instances[0].readyState = FakeEventSource.CLOSED
+      instances[0].onerror?.()
+      expect(isSseLive()).toBe(false)
+      expect(instances[0].closed).toBe(true)
+
+      // 会话 Cookie 恢复后通知 SSE 立即重连
+      notifySessionRefreshed()
+      expect(instances).toHaveLength(2)
+      instances[1].listeners.ready?.[0]?.({ data: JSON.stringify({ revision: 2 }) } as MessageEvent<string>)
+      expect(isSseLive()).toBe(true)
+    } finally {
+      setServerEventsEnabled(false)
+    }
   })
 })

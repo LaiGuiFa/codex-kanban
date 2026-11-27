@@ -60,6 +60,7 @@ export function CodexPanel({
   const [loaded, setLoaded] = useState(false)
   const [copiedThread, setCopiedThread] = useState(false)
   const [nowTick, setNowTick] = useState(() => Date.now())
+  const [sseLive, setSseLive] = useState(() => isSseLive())
   const writing = useRef(false)
   const mounted = useRef(true)
   const generation = useRef(0)
@@ -109,6 +110,7 @@ export function CodexPanel({
       .catch(() => { /* 详情页静默跳过，用户仍可点刷新模型查看原因。 */ })
     return () => { active = false }
   }, [project?.path, task.projectId, task.id])
+  useEffect(() => onServerEvent('status', ({ live }) => setSseLive(live)), [])
   useEffect(() => {
     mounted.current = true
     const sync = () => { if (!writing.current) void reload().catch((error) => { if (mounted.current) setError(error.message) }) }
@@ -116,9 +118,9 @@ export function CodexPanel({
     const unsubscribe = onServerEvent('codex', (event) => {
       if (!event.taskId || event.taskId === task.id) sync()
     })
-    const timer = setInterval(sync, isSseLive() ? 15_000 : 3_000)
+    const timer = setInterval(sync, sseLive ? 15_000 : 3_000)
     return () => { mounted.current = false; generation.current++; unsubscribe(); clearInterval(timer) }
-  }, [endpoint, task.id])
+  }, [endpoint, task.id, sseLive])
   useEffect(() => {
     if (!current?.earliestStartAt || current.status !== 'queued') return
     const timer = setInterval(() => setNowTick(Date.now()), 1000)
@@ -283,53 +285,25 @@ export function CodexPanel({
             )}
 
             {!continuing && (
-              <div className="codex-context-box">
-                <div className="codex-context-checks">
-                  <label className="codex-check">
-                    <input
-                      type="checkbox"
-                      checked={includeComments}
-                      disabled={humanCommentCount === 0}
-                      onChange={(event) => setIncludeComments(event.target.checked)}
-                    />
-                    <span>附带最近人工评论（{humanCommentCount} 条）</span>
-                  </label>
-                  <label className="codex-check">
-                    <input
-                      type="checkbox"
-                      checked={includeTextAttachments}
-                      disabled={textAttachmentCount === 0}
-                      onChange={(event) => setIncludeTextAttachments(event.target.checked)}
-                    />
-                    <span>附带文本类附件正文（{textAttachmentCount} 个，限 UTF-8 文本）</span>
-                  </label>
-                </div>
-                <button
-                  type="button"
-                  className="text-button inline-tool-btn codex-preview-toggle"
-                  onClick={() => setPreviewOpen((open) => !open)}
-                >
-                  <Eye size={12} />
-                  {previewOpen ? '收起提示词预览' : '预览发送给 Codex 的完整提示词'}
-                </button>
-                {previewOpen && (
-                  <div className="codex-prompt-preview">
-                    {previewLoading && <p className="field-caption">正在生成提示词预览…</p>}
-                    {previewError && <p className="form-error">{previewError}</p>}
-                    {!previewLoading && previewData && (
-                      <>
-                        <div className="codex-preview-meta">
-                          <span>已附带评论：{previewData.includedComments} 条</span>
-                          <span>已附带附件：{previewData.includedAttachments.length} 个</span>
-                          {previewData.skippedAttachments.length > 0 && (
-                            <span>未附带：{previewData.skippedAttachments.join('、')}</span>
-                          )}
-                        </div>
-                        <pre className="codex-prompt-preview-pre">{previewData.prompt}</pre>
-                      </>
-                    )}
-                  </div>
-                )}
+              <div className="codex-context-checks">
+                <label className="codex-check">
+                  <input
+                    type="checkbox"
+                    checked={includeComments}
+                    disabled={humanCommentCount === 0}
+                    onChange={(event) => setIncludeComments(event.target.checked)}
+                  />
+                  <span>附带最近人工评论（{humanCommentCount} 条）</span>
+                </label>
+                <label className="codex-check">
+                  <input
+                    type="checkbox"
+                    checked={includeTextAttachments}
+                    disabled={textAttachmentCount === 0}
+                    onChange={(event) => setIncludeTextAttachments(event.target.checked)}
+                  />
+                  <span>附带文本类附件正文（{textAttachmentCount} 个，限 UTF-8 文本）</span>
+                </label>
               </div>
             )}
 
@@ -354,6 +328,37 @@ export function CodexPanel({
               </label>
             )}
           </fieldset>
+
+          {!continuing && (
+            <div className="codex-context-box">
+              <button
+                type="button"
+                className="text-button inline-tool-btn codex-preview-toggle"
+                onClick={() => setPreviewOpen((open) => !open)}
+              >
+                <Eye size={12} />
+                {previewOpen ? '收起提示词预览' : '预览发送给 Codex 的完整提示词'}
+              </button>
+              {previewOpen && (
+                <div className="codex-prompt-preview">
+                  {previewLoading && <p className="field-caption">正在生成提示词预览…</p>}
+                  {previewError && <p className="form-error">{previewError}</p>}
+                  {!previewLoading && previewData && (
+                    <>
+                      <div className="codex-preview-meta">
+                        <span>已附带评论：{previewData.includedComments} 条</span>
+                        <span>已附带附件：{previewData.includedAttachments.length} 个</span>
+                        {previewData.skippedAttachments.length > 0 && (
+                          <span>未附带：{previewData.skippedAttachments.join('、')}</span>
+                        )}
+                      </div>
+                      <pre className="codex-prompt-preview-pre">{previewData.prompt}</pre>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="codex-launch-bar">
             <div className="codex-launch-hint">

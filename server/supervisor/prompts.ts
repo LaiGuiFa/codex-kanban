@@ -75,13 +75,17 @@ export async function safeGitSummary(path?: string, baseline?: GitBaseline): Pro
       return `- ${tag}${file.path}（${kind}）`
     }
     if (overview.baseline) {
+      const drifted = overview.baseline.head !== overview.head || overview.baseline.branch !== overview.branch
+      const driftNote = drifted
+        ? `（注意：分支或 HEAD 自基线 ${overview.baseline.branch}@${overview.baseline.head?.slice(0, 8) ?? 'init'} 已变化，当前仅反映相对最新 HEAD 的未提交改动）`
+        : ''
       const taskFiles = overview.files.filter((f) => f.baselineStatus !== 'preexisting')
       const preFiles = overview.files.filter((f) => f.baselineStatus === 'preexisting')
       if (!taskFiles.length) {
-        return `分支 ${overview.branch}：本任务新增/修改 0 个文件（工作区另有 ${preFiles.length} 个启动前已存在的历史未提交文件，本任务未触碰）。`
+        return `分支 ${overview.branch}${driftNote}：本任务新增/修改 0 个文件（工作区另有 ${preFiles.length} 个启动前已存在的历史未提交文件，本任务未触碰）。`
       }
       const parts = [
-        `分支 ${overview.branch}：本任务期间新增/修改 ${taskFiles.length} 个文件（另有 ${preFiles.length} 个启动前原有未提交文件）：`,
+        `分支 ${overview.branch}${driftNote}：本任务期间新增/修改 ${taskFiles.length} 个文件（另有 ${preFiles.length} 个启动前原有未提交文件）：`,
         ...taskFiles.slice(0, 35).map(formatLine),
       ]
       if (preFiles.length > 0) {
@@ -174,7 +178,11 @@ export async function buildCodeReviewPrompt(task: Task, cwd: string, latestRun?:
       }
       const sections: string[] = []
       if (overview.baseline) {
-        sections.push(`分支 ${overview.branch}（已关联任务执行基线）：本任务期间新增/修改 ${taskFiles.length} 个文件，另有 ${preexistingFiles.length} 个启动前原有未提交文件。`)
+        const drifted = overview.baseline.head !== overview.head || overview.baseline.branch !== overview.branch
+        const driftNote = drifted
+          ? `；注意：分支或 HEAD 自基线 ${overview.baseline.branch}@${overview.baseline.head?.slice(0, 8) ?? 'init'} 已变化，以下仅含相对当前 HEAD 的未提交改动`
+          : ''
+        sections.push(`分支 ${overview.branch}（已关联任务执行基线${driftNote}）：本任务期间新增/修改 ${taskFiles.length} 个文件，另有 ${preexistingFiles.length} 个启动前原有未提交文件。`)
         if (patches.length) sections.push(`【本任务期间改动补丁】\n${patches.join('\n\n')}`)
         else sections.push('【本任务期间改动补丁】\n无（本任务期间未产生新的工作区代码变更）。')
         if (preexistingFiles.length) {

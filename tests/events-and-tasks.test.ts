@@ -230,6 +230,17 @@ test('任务级细粒度写 API：不同任务并发写入不冲突、同任务�
     assert.equal(restoreRes.status, 200)
     assert.equal(env.store.snapshot().tasks.find((t) => t.id === inProg.id)!.status, 'todo')
 
+    // 同状态无操作 move 不应空增 board.revision
+    const restoredTask = env.store.snapshot().tasks.find((t) => t.id === inProg.id)!
+    const revBeforeNoop = env.store.snapshot().revision
+    const noopRes = await fetch(`${env.origin}/api/tasks/${restoredTask.id}/transition`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({ mode: 'move', expectedVersion: restoredTask.version, operationId: randomUUID(), to: restoredTask.status }),
+    })
+    assert.equal(noopRes.status, 200)
+    assert.equal(env.store.snapshot().revision, revBeforeNoop)
+
     // 非法百分号编码路径返回 400 而非 500
     const malformed = await fetch(`${env.origin}/api/tasks/%E0%A4%A/comments`, {
       method: 'POST',
