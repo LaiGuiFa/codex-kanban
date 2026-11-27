@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { open, rename, unlink } from 'node:fs/promises'
-import { isAbsolute, normalize, relative, resolve } from 'node:path'
+import { isAbsolute, normalize, relative, resolve, sep } from 'node:path'
 
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 const RENAME_RETRY_DELAYS_MS = [15, 35, 70]
@@ -37,6 +37,7 @@ export interface AtomicWriteOptions {
 export async function writeTextAtomic(filePath: string, content: string, options: AtomicWriteOptions = {}): Promise<void> {
   const mode = options.mode ?? 0o600
   const temporary = `${filePath}.${randomUUID()}.tmp`
+  let failed = false
   try {
     const file = await open(temporary, 'wx', mode)
     try {
@@ -46,9 +47,12 @@ export async function writeTextAtomic(filePath: string, content: string, options
       await file.close()
     }
     await renameWithWindowsRetry(temporary, filePath)
+  } catch (error) {
+    failed = true
+    throw error
   } finally {
     await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error
+      if (!failed && error.code !== 'ENOENT') throw error
     })
   }
 }
@@ -72,5 +76,5 @@ export function samePath(a: string, b: string): boolean {
 
 export function isPathInside(parentDir: string, targetPath: string): boolean {
   const rel = relative(resolve(parentDir), resolve(targetPath))
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }

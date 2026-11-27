@@ -115,6 +115,8 @@ export async function createStaticWebUi(root: string, distDirectory: string, dir
     return isPathInside(canonicalPrivate, actualPath)
   }
 
+  const canonicalPublic = await realpath(join(root, 'public')).catch(() => undefined)
+
   const sendFile = async (filePath: string, request: IncomingMessage, response: ServerResponse, cacheControl: string) => {
     const content = await readFile(filePath)
     const contentType = STATIC_MIME_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream'
@@ -123,6 +125,8 @@ export async function createStaticWebUi(root: string, distDirectory: string, dir
       'Content-Length': content.byteLength,
       'Cache-Control': cacheControl,
       'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
     })
     response.end(request.method === 'HEAD' ? undefined : content)
   }
@@ -140,23 +144,33 @@ export async function createStaticWebUi(root: string, distDirectory: string, dir
       catch { response.writeHead(400); response.end('Bad Request'); return }
 
       const lower = decoded.toLowerCase()
+      const segments = decoded.split('/')
       if (
         decoded.includes('\0') ||
         decoded.includes('\\') ||
         lower.includes('one_time_key.json') ||
         decoded.startsWith('/@fs/') ||
         decoded.startsWith('/@id/') ||
-        decoded.split('/').some((part) => part === '..')
+        segments.some((part) => part.startsWith('.'))
       ) {
         response.writeHead(403); response.end('Private data'); return
       }
 
       if (decoded === '/favicon.svg') {
-        const distFavicon = join(canonicalDist, 'favicon.svg')
-        const target = await stat(distFavicon).then((s) => s.isFile() ? distFavicon : join(root, 'public/favicon.svg')).catch(() => join(root, 'public/favicon.svg'))
-        try { await sendFile(target, request, response, 'public, max-age=3600') }
-        catch { response.writeHead(404); response.end() }
-        return
+        const candidates = [
+          { base: canonicalDist, file: join(canonicalDist, 'favicon.svg') },
+          ...(canonicalPublic ? [{ base: canonicalPublic, file: join(canonicalPublic, 'favicon.svg') }] : []),
+        ]
+        for (const entry of candidates) {
+          const actual = await realpath(entry.file).catch(() => undefined)
+          if (!actual || isBlocked(actual) || !isPathInside(entry.base, actual)) continue
+          const info = await stat(actual).catch(() => undefined)
+          if (info?.isFile()) {
+            await sendFile(actual, request, response, 'public, max-age=3600')
+            return
+          }
+        }
+        response.writeHead(404); response.end(); return
       }
 
       const relPath = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '')

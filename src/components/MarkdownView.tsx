@@ -6,7 +6,8 @@ export function isSafeMarkdownUrl(url?: string): boolean {
   const trimmed = url.trim()
   if (!trimmed) return false
   try {
-    const parsed = new URL(trimmed, 'http://localhost')
+    // 不传 base，拒绝相对路径（如 /api/...）与协议相对地址（//evil.com），仅放行显式绝对白名单协议。
+    const parsed = new URL(trimmed)
     return ['http:', 'https:', 'mailto:'].includes(parsed.protocol)
   } catch {
     return false
@@ -28,6 +29,9 @@ export function MarkdownView({ content }: { content: string }) {
         ol: ({ children }) => <ol className="supervisor-md-list is-ordered">{children}</ol>,
         blockquote: ({ children }) => <blockquote className="supervisor-md-quote">{children}</blockquote>,
         hr: () => <hr className="supervisor-md-hr" />,
+        img: ({ alt }) => (
+          <span className="supervisor-md-unsafe-link">[图片：{alt?.trim() || '已拦截外部图片加载'}]</span>
+        ),
         table: ({ children }) => (
           <div className="supervisor-md-table-wrap">
             <table className="supervisor-md-table">{children}</table>

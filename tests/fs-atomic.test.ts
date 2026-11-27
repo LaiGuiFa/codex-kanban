@@ -33,6 +33,7 @@ test('writeTextAtomic / writeJsonAtomic 支持原子覆盖且失败时不遗留�
 test('samePath / isPathInside 路径规范化与越界校验正确，演示项目不含硬编码本机路径', () => {
   assert.equal(samePath(join('a', 'b', '..'), 'a'), true)
   assert.equal(isPathInside(join('root', 'sub'), join('root', 'sub', 'item.json')), true)
+  assert.equal(isPathInside(join('root', 'sub'), join('root', 'sub', '..notes.txt')), true)
   assert.equal(isPathInside(join('root', 'sub'), join('root', 'sub')), false)
   assert.equal(isPathInside(join('root', 'sub'), join('root', 'sub-other', 'item.json')), false)
   assert.equal(isPathInside(join('root', 'sub'), join('root', '..', 'escape.json')), false)

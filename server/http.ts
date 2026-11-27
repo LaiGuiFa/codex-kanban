@@ -27,6 +27,11 @@ export function json(response: ServerResponse, status: number, value: unknown) {
   response.end(JSON.stringify(value))
 }
 
+function decodeParam(raw: string): string {
+  try { return decodeURIComponent(raw) }
+  catch { throw new BoardError(400, 'invalid_path', '请求路径编码无效。') }
+}
+
 export async function readJson(request: IncomingMessage, limit = 5_000_000): Promise<Record<string, unknown>> {
   const mediaType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase()
   if (mediaType !== 'application/json') throw new BoardError(415, 'content_type', '请使用 JSON 请求。')
@@ -51,8 +56,12 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
   const instanceId = randomBytes(16).toString('hex')
   let restarting = false
 
-  const sseClients = new Set<{ response: ServerResponse; browserId: string; heartbeat: ReturnType<typeof setInterval> }>()
-  const closeSseClient = (client: { response: ServerResponse; browserId: string; heartbeat: ReturnType<typeof setInterval> }) => {
+  const sseClients = new Set<{ response: ServerResponse; sessionId: string; browserId: string; heartbeat: ReturnType<typeof setInterval> }>()
+  const isSseClientValid = (client: { sessionId: string; browserId: string }) => {
+    const activeSession = sessions.get(client.sessionId)
+    return Boolean(activeSession && activeSession.expires > Date.now() && activeSession.browserId === client.browserId && browsers.has(client.browserId))
+  }
+  const closeSseClient = (client: { response: ServerResponse; sessionId: string; browserId: string; heartbeat: ReturnType<typeof setInterval> }) => {
     clearInterval(client.heartbeat)
     sseClients.delete(client)
     if (!client.response.writableEnded && !client.response.destroyed) client.response.end()
@@ -66,7 +75,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
     if (!sseClients.size) return
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
     for (const client of [...sseClients]) {
-      if (client.response.writableEnded || client.response.destroyed || !browsers.has(client.browserId)) {
+      if (client.response.writableEnded || client.response.destroyed || !isSseClientValid(client)) {
         closeSseClient(client)
         continue
       }
@@ -206,9 +215,10 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         response.write(`retry: 3000\nevent: ready\ndata: ${JSON.stringify({ revision: store.snapshot().revision ?? 0 })}\n\n`)
         const client = {
           response,
+          sessionId: cookie!,
           browserId: session.browserId,
           heartbeat: setInterval(() => {
-            if (response.writableEnded || response.destroyed || !browsers.has(session.browserId)) {
+            if (response.writableEnded || response.destroyed || !isSseClientValid(client)) {
               closeSseClient(client)
               return
             }
@@ -257,17 +267,17 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           }); return
         }
         if (codexModels && request.method === 'GET') {
-          json(response, 200, { models: await options.codex.models(decodeURIComponent(codexModels[1]), url.searchParams.get('taskId') ?? undefined, url.searchParams.get('refresh') === '1') }); return
+          json(response, 200, { models: await options.codex.models(decodeParam(codexModels[1]), url.searchParams.get('taskId') ?? undefined, url.searchParams.get('refresh') === '1') }); return
         }
         if (codexTask) {
-          const taskId = decodeURIComponent(codexTask[1])
+          const taskId = decodeParam(codexTask[1])
           if (!store.snapshot().tasks.some((task) => task.id === taskId)) throw new BoardError(404, 'task', '任务不存在。')
           if (request.method === 'GET') { json(response, 200, { runs: options.codex.list(taskId) }); return }
           if (request.method === 'POST') { json(response, 202, await options.codex.start(taskId, await readJson(request, 30_000))); return }
         }
         if (codexPreview) {
           if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
-          const taskId = decodeURIComponent(codexPreview[1])
+          const taskId = decodeParam(codexPreview[1])
           json(response, 200, await options.codex.previewPrompt(taskId, await readJson(request, 2_000))); return
         }
         if (codexAction && request.method === 'POST') {
@@ -312,7 +322,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           return
         }
         if (taskReviews) {
-          const taskId = decodeURIComponent(taskReviews[1])
+          const taskId = decodeParam(taskReviews[1])
           if (!store.snapshot().tasks.some((task) => task.id === taskId)) throw new BoardError(404, 'task', '任务不存在。')
           if (request.method === 'GET') { json(response, 200, { reviews: options.supervisor.listReviews(taskId) }); return }
           if (request.method === 'POST') {
@@ -325,7 +335,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       const gitView = /^\/api\/projects\/([^/]+)\/git$/.exec(url.pathname)
       if (gitView && request.method === 'GET') {
         const board = store.snapshot()
-        const projectId = decodeURIComponent(gitView[1])
+        const projectId = decodeParam(gitView[1])
         const taskId = url.searchParams.get('taskId')
         const task = taskId === null ? undefined : board.tasks.find((entry) => entry.id === taskId && entry.projectId === projectId)
         if (taskId !== null && !task) throw new BoardError(404, 'task', '任务不存在或不属于此项目。')
@@ -346,7 +356,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       if (url.pathname === '/api/uploads/orphans/sweep' && options.attachments) {
         if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
         if (Object.keys(await readJson(request, 2_000)).length) throw new BoardError(400, 'sweep_input', '不接受额外参数。')
-        json(response, 200, await options.attachments.sweepOrphans(store.snapshot())); return
+        json(response, 200, await options.attachments.sweepOrphans(() => store.snapshot())); return
       }
       if (url.pathname === '/api/uploads' && request.method === 'POST' && options.attachments) {
         const name = url.searchParams.get('name') ?? ''
@@ -355,7 +365,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       const preview = /^\/api\/uploads\/([a-f0-9-]{36})$/.exec(url.pathname)
       const download = /^\/api\/tasks\/([^/]+)\/attachments\/([a-f0-9-]{36})$/.exec(url.pathname)
       if ((preview || download) && (request.method === 'GET' || request.method === 'HEAD') && options.attachments) {
-        if (download && !store.snapshot().tasks.find((task) => task.id === decodeURIComponent(download[1]))?.attachments?.some((attachment) => attachment.id === download[2])) throw new BoardError(404, 'attachment', '任务附件不存在。')
+        if (download && !store.snapshot().tasks.find((task) => task.id === decodeParam(download[1]))?.attachments?.some((attachment) => attachment.id === download[2])) throw new BoardError(404, 'attachment', '任务附件不存在。')
         await options.attachments.download(preview ? preview[1] : download![2], url.searchParams.get('inline') === '1', request, response); return
       }
       if (url.pathname === '/api/agents') {
@@ -379,13 +389,13 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       const taskChecklistToggle = /^\/api\/tasks\/([^/]+)\/checklist\/([^/]+)\/toggle$/.exec(url.pathname)
       if (taskChecklistToggle) {
         if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
-        const board = await handleToggleChecklist({ store, codex: options.codex, supervisor: options.supervisor }, decodeURIComponent(taskChecklistToggle[1]), decodeURIComponent(taskChecklistToggle[2]), await readJson(request, 2_000))
+        const board = await handleToggleChecklist({ store, codex: options.codex, supervisor: options.supervisor }, decodeParam(taskChecklistToggle[1]), decodeParam(taskChecklistToggle[2]), await readJson(request, 2_000))
         json(response, 200, board); return
       }
       const taskAction = /^\/api\/tasks\/([^/]+)\/(comments|transition|trash|restore)$/.exec(url.pathname)
       if (taskAction) {
         if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
-        const taskId = decodeURIComponent(taskAction[1])
+        const taskId = decodeParam(taskAction[1])
         const ctx = { store, codex: options.codex, supervisor: options.supervisor }
         const body = await readJson(request, 20_000)
         const board = taskAction[2] === 'comments'

@@ -229,6 +229,15 @@ test('任务级细粒度写 API：不同任务并发写入不冲突、同任务�
     })
     assert.equal(restoreRes.status, 200)
     assert.equal(env.store.snapshot().tasks.find((t) => t.id === inProg.id)!.status, 'todo')
+
+    // 非法百分号编码路径返回 400 而非 500
+    const malformed = await fetch(`${env.origin}/api/tasks/%E0%A4%A/comments`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({ expectedVersion: 1, operationId: randomUUID(), text: 'bad' }),
+    })
+    assert.equal(malformed.status, 400)
+    assert.equal((await malformed.json()).error, 'invalid_path')
   } finally {
     await env.close()
   }

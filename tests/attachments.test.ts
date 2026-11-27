@@ -207,6 +207,18 @@ test('孤立附件安全回收：活跃任务、垃圾箱任务与宽限期内�
     const httpSweep = await fetch(`${origin}/api/uploads/orphans/sweep`, { method: 'POST', headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json' }, body: '{}' })
     assert.equal(httpSweep.status, 200)
     assert.equal((await httpSweep.json()).removedCount, 0)
+
+    // TOCTOU 保护：若某孤立附件在扫描后、删除前被并发关联到任务，动态快照复核必须跳过删除
+    const raceFile = await attachments.save(bytes(Buffer.from('并发刚关联的附件')), 'race.txt')
+    let calls = 0
+    const dynamicSweep = await attachments.sweepOrphans(() => {
+      calls += 1
+      const snap = store.snapshot()
+      if (calls >= 2) snap.tasks[0].attachments = [...(snap.tasks[0].attachments ?? []), raceFile]
+      return snap
+    }, 0, Date.now() + 60_000)
+    assert.equal(dynamicSweep.removedCount, 0)
+    assert.equal((await attachments.metadata(raceFile.id)).name, 'race.txt')
   } finally {
     server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done()))
     await store.close(); await rm(directory, { recursive: true })

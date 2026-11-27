@@ -58,6 +58,7 @@ test('生产静态托管模式：正确托管 dist 产物、缓存头与 SPA 回
     await writeFile(join(root, 'public', 'favicon.svg'), '<svg>prod</svg>')
     await writeFile(join(root, 'one_time_key.json'), '{"key":"TOP-SECRET"}')
     await writeFile(join(dataDir, 'secret.txt'), 'PRIVATE-DATA')
+    await writeFile(join(distDir, '.env'), 'SECRET-DOTENV')
     await symlink(dataDir, join(distDir, 'linked-private'), 'junction')
 
     const web = await createStaticWebUi(root, distDir, dataDir, [join(root, 'one_time_key.json')])
@@ -69,6 +70,8 @@ test('生产静态托管模式：正确托管 dist 产物、缓存头与 SPA 回
       assert.equal(home.status, 200)
       assert.match(await home.text(), /PROD-SPA/)
       assert.equal(home.headers.get('cache-control'), 'no-cache')
+      assert.equal(home.headers.get('x-frame-options'), 'DENY')
+      assert.equal(home.headers.get('referrer-policy'), 'no-referrer')
 
       const asset = await fetch(`${origin}/assets/app-abc123.js`)
       assert.equal(asset.status, 200)
@@ -85,6 +88,7 @@ test('生产静态托管模式：正确托管 dist 产物、缓存头与 SPA 回
       for (const blocked of [
         '/one_time_key.json',
         '/%2e%2e/one_time_key.json',
+        '/.env',
         '/linked-private/secret.txt',
         '/@fs/' + dataDir.replaceAll('\\', '/') + '/secret.txt',
         '/@id//one_time_key.json',
@@ -94,6 +98,7 @@ test('生产静态托管模式：正确托管 dist 产物、缓存头与 SPA 回
         assert.ok(res.status === 403 || res.status === 404, `${blocked} -> ${res.status}`)
         assert.equal(body.includes('TOP-SECRET'), false, blocked)
         assert.equal(body.includes('PRIVATE-DATA'), false, blocked)
+        assert.equal(body.includes('SECRET-DOTENV'), false, blocked)
       }
     } finally {
       server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done()))

@@ -27,6 +27,7 @@ const isId = (id: string) => /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[
 
 export class AttachmentStore {
   private directory: string
+  private sweepQueue: Promise<unknown> = Promise.resolve()
   private constructor(directory: string) { this.directory = join(directory, 'uploads') }
   static async open(directory: string) {
     const store = new AttachmentStore(directory)
@@ -155,11 +156,16 @@ export class AttachmentStore {
     }
   }
 
-  private async scanOrphans(board: BoardData, graceMs = DEFAULT_ORPHAN_GRACE_MS, now = Date.now()) {
+  private collectReferencedIds(board: BoardData): Set<string> {
     const referenced = new Set<string>()
     for (const task of [...board.tasks, ...(board.trashedTasks ?? [])]) {
       for (const attachment of task.attachments ?? []) referenced.add(attachment.id)
     }
+    return referenced
+  }
+
+  private async scanOrphans(board: BoardData, graceMs = DEFAULT_ORPHAN_GRACE_MS, now = Date.now()) {
+    const referenced = this.collectReferencedIds(board)
     const entries = await readdir(this.directory).catch(() => [] as string[])
     const ids = new Set<string>()
     for (const name of entries) {
@@ -171,14 +177,17 @@ export class AttachmentStore {
     for (const id of ids) {
       const binPath = join(this.directory, `${id}.bin`)
       const jsonPath = join(this.directory, `${id}.json`)
-      let createdAt = 0
-      let bytes = 0
-      try {
-        const meta = JSON.parse(await readFile(jsonPath, 'utf8')) as Partial<Attachment>
-        if (typeof meta.createdAt === 'number' && Number.isFinite(meta.createdAt)) createdAt = meta.createdAt
-      } catch { /* 回退到文件 mtime */ }
       const binInfo = await stat(binPath).catch(() => undefined)
       const jsonInfo = await stat(jsonPath).catch(() => undefined)
+      if (!binInfo && !jsonInfo) continue
+      let createdAt = 0
+      let bytes = 0
+      if (jsonInfo) {
+        try {
+          const meta = JSON.parse(await readFile(jsonPath, 'utf8')) as Partial<Attachment>
+          if (typeof meta.createdAt === 'number' && Number.isFinite(meta.createdAt)) createdAt = meta.createdAt
+        } catch { /* 回退到文件 mtime */ }
+      }
       if (binInfo) {
         bytes += binInfo.size
         if (!createdAt) createdAt = binInfo.mtimeMs
@@ -190,7 +199,7 @@ export class AttachmentStore {
       if (now - createdAt >= graceMs) eligible.push({ id, bytes })
       else protectedCount += 1
     }
-    return { totalOrphans: ids.size, eligible, protectedCount }
+    return { totalOrphans: eligible.length + protectedCount, eligible, protectedCount }
   }
 
   async inspectOrphans(board: BoardData, graceMs = DEFAULT_ORPHAN_GRACE_MS, now = Date.now()): Promise<OrphanAttachmentsReport> {
@@ -204,23 +213,36 @@ export class AttachmentStore {
     }
   }
 
-  async sweepOrphans(board: BoardData, graceMs = DEFAULT_ORPHAN_GRACE_MS, now = Date.now()): Promise<OrphanSweepResult> {
-    const scanned = await this.scanOrphans(board, graceMs, now)
-    let removedCount = 0
-    let freedBytes = 0
-    for (const item of scanned.eligible) {
-      for (const ext of ['.bin', '.json']) {
-        await unlink(join(this.directory, `${item.id}${ext}`)).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== 'ENOENT') throw error
-        })
+  sweepOrphans(boardOrSnapshot: BoardData | (() => BoardData), graceMs = DEFAULT_ORPHAN_GRACE_MS, now = Date.now()): Promise<OrphanSweepResult> {
+    const getBoard = typeof boardOrSnapshot === 'function' ? boardOrSnapshot : () => boardOrSnapshot
+    const job = this.sweepQueue.then(async () => {
+      const scanned = await this.scanOrphans(getBoard(), graceMs, now)
+      let removedCount = 0
+      let freedBytes = 0
+      for (const item of scanned.eligible) {
+        // 删除前再次核对最新台账快照，避免扫描期间刚被任务关联的附件被误删（TOCTOU）。
+        if (this.collectReferencedIds(getBoard()).has(item.id)) continue
+        let deletedAny = false
+        for (const ext of ['.bin', '.json']) {
+          try {
+            await unlink(join(this.directory, `${item.id}${ext}`))
+            deletedAny = true
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          }
+        }
+        if (deletedAny) {
+          removedCount += 1
+          freedBytes += item.bytes
+        }
       }
-      removedCount += 1
-      freedBytes += item.bytes
-    }
-    return {
-      removedCount,
-      freedBytes,
-      remainingOrphans: scanned.protectedCount,
-    }
+      return {
+        removedCount,
+        freedBytes,
+        remainingOrphans: scanned.protectedCount,
+      }
+    })
+    this.sweepQueue = job.catch(() => undefined)
+    return job
   }
 }
