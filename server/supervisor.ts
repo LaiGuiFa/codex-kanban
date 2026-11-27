@@ -1506,7 +1506,7 @@ export class SupervisorService {
           const mode = file.untracked ? 'untracked' : file.worktree !== ' ' ? 'unstaged' : 'staged'
           try {
             const patch = await projectGitPatch(cwd, file.path, mode)
-            const chunk = `--- 文件: ${file.path} (${mode}) ---\n${patch.binary ? '[二进制文件]' : patch.patch}`
+            const chunk = `--- 文件: ${file.path} (${mode}) ---\n${patch.binary ? '[二进制文件]' : patch.text}`
             const remaining = maxBudget - totalChars
             patches.push(chunk.slice(0, remaining))
             totalChars += Math.min(chunk.length, remaining)

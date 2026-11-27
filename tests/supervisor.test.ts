@@ -52,9 +52,9 @@ function createMockCodex(responder: (ctx: MockTurnContext) => string, options: {
             throw new Error('模拟旧线程不存在')
           }
           lastMethod = method
-          lastModel = params.model ?? null
-          lastSandbox = params.sandbox
-          lastApproval = params.approvalPolicy
+          lastModel = typeof params.model === 'string' ? params.model : null
+          lastSandbox = typeof params.sandbox === 'string' ? params.sandbox : 'read-only'
+          lastApproval = typeof params.approvalPolicy === 'string' ? params.approvalPolicy : 'never'
           lastDeveloperInstructions = typeof params.developerInstructions === 'string' ? params.developerInstructions : undefined
           activeThreadId = method === 'thread/resume' ? String(params.threadId) : `thread-${++threadSeq}`
           const sandbox = options.sandboxOverride ?? (
@@ -73,7 +73,8 @@ function createMockCodex(responder: (ctx: MockTurnContext) => string, options: {
         }
         if (method === 'turn/start') {
           const turnId = `turn-${++turnSeq}`
-          const prompt = String(params.input?.[0]?.text ?? '')
+          const input = Array.isArray(params.input) ? params.input as Array<{ text?: unknown }> : []
+          const prompt = String(input[0]?.text ?? '')
           const reply = responder({
             cwd,
             prompt,
@@ -1328,7 +1329,8 @@ test('快照边界保护：异常任务 ID 无法越出 context/tasks 目录，�
         if (method === 'turn/start') {
           const current = ++turnIndex
           const turnId = `edge-turn-${current}`
-          seenPrompts.push(String(params.input?.[0]?.text ?? ''))
+          const input = Array.isArray(params.input) ? params.input as Array<{ text?: unknown }> : []
+          seenPrompts.push(String(input[0]?.text ?? ''))
           const finish = () => {
             onMessage({ method: 'item/completed', params: { threadId: tid, turnId, item: { type: 'agentMessage', text: JSON.stringify({ reply: `第 ${current} 轮完成`, actions: [], proposals: [] }) } } })
             onMessage({ method: 'turn/completed', params: { threadId: tid, turn: { id: turnId, status: 'completed' } } })

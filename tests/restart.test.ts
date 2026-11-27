@@ -152,8 +152,8 @@ test('真实服务连续重启更换进程、释放端口和台账锁、保留�
     const firstKey = JSON.parse(await readFile(keyFile, 'utf8'))
     assert.equal(firstKey.used, false)
     assert.ok(!Number.isNaN(Date.parse(firstKey.createdAt)))
-    let auth = await pairWithKey(origin, firstKey.key)
-    const browserKey = auth.browserKey
+    let auth: Awaited<ReturnType<typeof connect>> = await pairWithKey(origin, firstKey.key)
+    const browserKey = auth.browserKey!
     assert.equal(JSON.parse(await readFile(keyFile, 'utf8')).used, true)
     assert.equal((await fetch(`${origin}/api/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: firstKey.key }) })).status, 401)
     let previousKey = firstKey.key

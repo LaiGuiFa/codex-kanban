@@ -12,7 +12,7 @@ export async function handleMcp(request: IncomingMessage, response: ServerRespon
       description: `${name}。受项目授权和任务版本限制；不能修改已有需求、验收条件、执行权限，不能审查通过或验收完成。执行反馈为 agent 自述，不代表人工验收。`,
       inputSchema: AGENT_SCHEMAS[name],
       annotations: { readOnlyHint: ['taskboard_list', 'taskboard_get', 'taskboard_comments', 'taskboard_attachments', 'taskboard_attachment_get'].includes(name), destructiveHint: false, openWorldHint: false },
-    }, async (args) => {
+    }, async (args: unknown) => {
       try {
         const result = await executeAgentTool(store, actor, name, args, attachments)
         return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] }

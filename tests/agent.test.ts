@@ -187,7 +187,7 @@ test('Agent 管理接口 CSRF/UUID 校验、operationId 跨任务/跨凭证隔�
     const [task1, task2] = kanbanTasks
     const commentRes = await executeAgentTool(store, actorA, 'taskboard_comment_add', {
       taskId: task1.id, expectedVersion: task1.version, text: '第一条评论', operationId: sharedOp,
-    })
+    }) as { applied: boolean; task: { activity: Array<{ text: string }> } | null }
     assert.equal(commentRes.applied, true)
     // 用同一个 sharedOp 尝试操作另一个任务（错误 version）不得命中去重绕过检查
     await assert.rejects(executeAgentTool(store, actorA, 'taskboard_update_title', {
@@ -197,7 +197,7 @@ test('Agent 管理接口 CSRF/UUID 校验、operationId 跨任务/跨凭证隔�
     const designTask = store.snapshot().tasks.find((t) => t.projectId === 'design' && t.status !== 'done')!
     const commentB = await executeAgentTool(store, actorB, 'taskboard_comment_add', {
       taskId: designTask.id, expectedVersion: designTask.version, text: 'B 项目评论', operationId: sharedOp,
-    })
+    }) as { applied: boolean; task: { activity: Array<{ text: string }> } | null }
     assert.equal(commentB.task?.activity.at(-1)?.text, 'B 项目评论')
     // 同一任务用已记录的活动 ID 调用不同工具（绕过 dedupKey）返回清晰的 duplicate_operation 错误，而非 500
     const latestTask1 = store.snapshot().tasks.find((t) => t.id === task1.id)!
