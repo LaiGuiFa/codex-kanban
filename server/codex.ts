@@ -50,6 +50,7 @@ export class CodexService {
   private cooldownMs: number
   private maxStoredRuns: number
   private onRunFinished?: (run: CodexRun) => void
+  private changeListeners = new Set<(event: { taskId?: string; runId?: string; status?: string }) => void>()
   private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number, maxStoredRuns: number) {
     this.directory = directory
     this.runsDirectory = join(directory, 'runs')
@@ -58,6 +59,17 @@ export class CodexService {
     this.maxConcurrent = maxConcurrent
     this.cooldownMs = cooldownMs
     this.maxStoredRuns = maxStoredRuns
+  }
+
+  onChanged(listener: (event: { taskId?: string; runId?: string; status?: string }) => void): () => void {
+    this.changeListeners.add(listener)
+    return () => { this.changeListeners.delete(listener) }
+  }
+
+  private emitChanged(event: { taskId?: string; runId?: string; status?: string }) {
+    for (const listener of this.changeListeners) {
+      try { listener(event) } catch { /* 忽略外部监听异常 */ }
+    }
   }
 
   setOnRunFinished(handler?: (run: CodexRun) => void) {
@@ -188,6 +200,7 @@ export class CodexService {
     await this.writeShard(run)
     this.runs.set(run.id, run)
     await this.pruneExcessRuns(run.id)
+    this.emitChanged({ taskId: run.taskId, runId: run.id, status: run.status })
   }
   private get(id: string) {
     const run = this.runs.get(id)
@@ -313,7 +326,10 @@ export class CodexService {
         }
       }
     }
-    if (exited) this.scheduleDispatch()
+    if (exited) {
+      this.emitChanged({})
+      this.scheduleDispatch()
+    }
   }
 
   private scheduleDispatch() {

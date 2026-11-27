@@ -12,9 +12,9 @@ import {
   type Task,
   type TaskDecision,
   type TaskDraft,
-  type TrashedTask,
 } from '../data'
-import { boardRequest, BoardRequestError, restartService, serviceRequest, type PairingKeyStatus } from '../api'
+import { boardRequest, BoardRequestError, restartService, serviceRequest, taskActionRequest, type PairingKeyStatus } from '../api'
+import { isSseLive, onServerEvent, setServerEventsEnabled } from '../sse'
 import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
 import type { SupervisorState } from '../supervisor-types'
 
@@ -46,6 +46,7 @@ export function useBoardWorkspace(options: {
   const dataRef = useRef(data)
   dataRef.current = data
   const [connected, setConnected] = useState(false)
+  const [sseLive, setSseLive] = useState(() => isSseLive())
   const [serviceError, setServiceError] = useState('正在连接本地台账…')
   const [hasLegacyData] = useState(() => {
     try { return localStorage.getItem('kanban-web-board-v1') !== null } catch { return false }
@@ -66,6 +67,15 @@ export function useBoardWorkspace(options: {
   pairingOpenRef.current = pairingModalOpen
   const syncNowRef = useRef<() => Promise<void>>(async () => {})
   const [toast, setToast] = useState<ToastMessage | null>(null)
+
+  useEffect(() => {
+    return onServerEvent('status', ({ live }) => setSseLive(live))
+  }, [])
+
+  useEffect(() => {
+    setServerEventsEnabled(connected)
+    return () => setServerEventsEnabled(false)
+  }, [connected])
 
   useEffect(() => {
     let active = true
@@ -94,9 +104,12 @@ export function useBoardWorkspace(options: {
     }
     syncNowRef.current = () => sync(true)
     void sync(true)
-    const timer = setInterval(() => { void sync(false) }, 2000)
-    return () => { active = false; clearInterval(timer) }
-  }, [])
+    const unsubscribeBoard = onServerEvent('board', ({ revision }) => {
+      if (revision > (dataRef.current.revision ?? -1)) void sync(false)
+    })
+    const timer = setInterval(() => { void sync(false) }, sseLive ? 15_000 : 3_000)
+    return () => { active = false; unsubscribeBoard(); clearInterval(timer) }
+  }, [sseLive])
 
   const loadCodexModels = useCallback(async (opts: { projectId?: string; refresh?: boolean } = {}) => {
     setModelsLoading(true)
@@ -137,9 +150,11 @@ export function useBoardWorkspace(options: {
         .catch(() => {})
     }
     syncSupervisor()
-    const timer = setInterval(syncSupervisor, supervisorOpen || supervisorState?.busy ? 2000 : 4000)
-    return () => { active = false; clearInterval(timer) }
-  }, [connected, supervisorOpen, supervisorState?.busy])
+    const unsubscribe = onServerEvent('supervisor', () => syncSupervisor())
+    const intervalMs = sseLive ? 20_000 : (supervisorOpen || supervisorState?.busy ? 2_500 : 5_000)
+    const timer = setInterval(syncSupervisor, intervalMs)
+    return () => { active = false; unsubscribe(); clearInterval(timer) }
+  }, [connected, sseLive, supervisorOpen, supervisorState?.busy])
 
   useEffect(() => {
     if (!connected) return
@@ -150,9 +165,10 @@ export function useBoardWorkspace(options: {
         .catch(() => {})
     }
     syncQueue()
-    const timer = setInterval(syncQueue, 2000)
-    return () => { active = false; clearInterval(timer) }
-  }, [connected])
+    const unsubscribe = onServerEvent('codex', () => syncQueue())
+    const timer = setInterval(syncQueue, sseLive ? 15_000 : 3_000)
+    return () => { active = false; unsubscribe(); clearInterval(timer) }
+  }, [connected, sseLive])
 
   useEffect(() => {
     if (!queueStatus || (queueStatus.coolingSlots.length === 0 && !queueStatus.queuedRuns.some((entry) => entry.earliestStartAt))) return
@@ -174,10 +190,9 @@ export function useBoardWorkspace(options: {
     finally { writing.current = false; setSaving(false); setRestarting(false) }
   }
 
-  const commit = async (
-    next: BoardData,
+  const runMutation = async (
+    execute: (operationId: string) => Promise<BoardData>,
     message: string,
-    importing = false,
     toastAction?: { label: string; onClick: () => void },
   ): Promise<boolean> => {
     if (!connected || writing.current) {
@@ -188,7 +203,7 @@ export function useBoardWorkspace(options: {
     setSaving(true)
     const operationId = crypto.randomUUID()
     try {
-      const saved = await boardRequest(importing ? '/api/import' : '/api/board', { expectedRevision: dataRef.current.revision ?? 0, board: next, operationId })
+      const saved = await execute(operationId)
       dataRef.current = saved
       setData(saved)
       setToast({ text: message, action: toastAction })
@@ -217,6 +232,17 @@ export function useBoardWorkspace(options: {
     }
   }
 
+  const commit = (
+    next: BoardData,
+    message: string,
+    importing = false,
+    toastAction?: { label: string; onClick: () => void },
+  ): Promise<boolean> => runMutation(
+    (operationId) => boardRequest(importing ? '/api/import' : '/api/board', { expectedRevision: dataRef.current.revision ?? 0, board: next, operationId }),
+    message,
+    toastAction,
+  )
+
   const requestDecision = (task: Task, kind: TaskDecision) => {
     const action = TASK_DECISIONS[kind]
     if (task.status !== action.from) {
@@ -238,11 +264,14 @@ export function useBoardWorkspace(options: {
       setToast({ text: '待审查和待验收的任务，请通过「通过」或「退回修改（回待办排队）」操作流转。', error: true })
       return
     }
-    const fromLabel = STATUSES.find((s) => s.id === task.status)!.label
     const toLabel = STATUSES.find((s) => s.id === status)!.label
-    const next = taskWithActivity({ ...task, status }, 'status', `任务从「${fromLabel}」移至「${toLabel}」。`)
-    if (await commit(
-      { ...current, tasks: current.tasks.map((t) => t.id === id ? next : t) },
+    if (await runMutation(
+      (operationId) => taskActionRequest(`/api/tasks/${encodeURIComponent(id)}/transition`, {
+        mode: 'move',
+        expectedVersion: task.version ?? 1,
+        operationId,
+        to: status,
+      }),
       `已移至「${toLabel}」`,
     )) onClearDecision()
   }
@@ -265,9 +294,18 @@ export function useBoardWorkspace(options: {
       return false
     }
     const target = STATUSES.find((s) => s.id === action.to)!.label
-    const text = `${action.label}，移至「${target}」。${note.trim() ? `\n${note.trim()}` : ''}${kind === 'acceptance_pass' && unchecked > 0 ? `\n人工确认：仍有 ${unchecked} 项验收条件未完成。` : ''}`
-    const next = taskWithActivity({ ...task, status: action.to }, action.from === 'in_review' ? 'review' : 'acceptance', text)
-    if (!await commit({ ...current, tasks: current.tasks.map((t) => t.id === id ? next : t) }, `${action.label}，已移至「${target}」`)) return false
+    const ok = await runMutation(
+      (operationId) => taskActionRequest(`/api/tasks/${encodeURIComponent(id)}/transition`, {
+        mode: 'decision',
+        expectedVersion: task.version ?? 1,
+        operationId,
+        decision: kind,
+        note: note.trim(),
+        allowIncomplete,
+      }),
+      `${action.label}，已移至「${target}」`,
+    )
+    if (!ok) return false
     onClearDecision()
     return true
   }
@@ -277,19 +315,26 @@ export function useBoardWorkspace(options: {
     const task = current.tasks.find((t) => t.id === id)
     const item = task?.checklist.find((entry) => entry.id === itemId)
     if (!task || !item) return
-    const next = taskWithActivity({
-      ...task,
-      checklist: task.checklist.map((entry) => entry.id === itemId ? { ...entry, checked: !entry.checked } : entry),
-    }, 'checklist', `${item.checked ? '取消勾选' : '完成验收条件'}：${item.text}`)
-    void commit({ ...current, tasks: current.tasks.map((t) => t.id === id ? next : t) }, '验收清单已保存')
+    void runMutation(
+      (operationId) => taskActionRequest(
+        `/api/tasks/${encodeURIComponent(id)}/checklist/${encodeURIComponent(itemId)}/toggle`,
+        { expectedVersion: task.version ?? 1, operationId },
+      ),
+      '验收清单已保存',
+    )
   }
 
   const addComment = async (id: string, body: string): Promise<boolean> => {
     const current = dataRef.current
     const task = current.tasks.find((t) => t.id === id)
     if (!task || !body.trim() || body.length > MAX_COMMENT_TEXT) return false
-    const next = taskWithActivity(task, 'comment', body.trim())
-    return commit({ ...current, tasks: current.tasks.map((t) => t.id === id ? next : t) }, '评论已保存')
+    return runMutation(
+      (operationId) => taskActionRequest(
+        `/api/tasks/${encodeURIComponent(id)}/comments`,
+        { expectedVersion: task.version ?? 1, operationId, text: body.trim() },
+      ),
+      '评论已保存',
+    )
   }
 
   const saveTask = async (editingTask: Task | undefined, draft: TaskDraft, status: Status) => {
@@ -333,23 +378,12 @@ export function useBoardWorkspace(options: {
       setToast({ text: '该任务已不在垃圾箱中。', error: true })
       return false
     }
-    const now = Date.now()
     const currentInProgress = current.tasks.filter((t) => t.status === 'in_progress').length
     const fallbackToTodo = target.status === 'in_progress' && currentInProgress >= MAX_IN_PROGRESS_TASKS
     const restoredStatus: Status = fallbackToTodo ? 'todo' : target.status
     const statusLabel = STATUSES.find((s) => s.id === restoredStatus)!.label
-    const { trashedAt: _trashedAt, ...baseTask } = target
-    const restored = taskWithActivity(
-      { ...baseTask, status: restoredStatus },
-      'status',
-      fallbackToTodo
-        ? `从垃圾箱还原（进行中并发已满，已恢复至「${statusLabel}」）。`
-        : `从垃圾箱还原，恢复至「${statusLabel}」。`,
-      now,
-    )
-    const remainingTrash = (current.trashedTasks ?? []).filter((t) => t.id !== id)
-    return commit(
-      { ...current, tasks: [restored, ...current.tasks], trashedTasks: remainingTrash },
+    return runMutation(
+      (operationId) => taskActionRequest(`/api/tasks/${encodeURIComponent(id)}/restore`, { operationId }),
       fallbackToTodo
         ? `已还原 ${target.id} 至「${statusLabel}」（进行中并发已满）`
         : `已还原 ${target.id} 至「${statusLabel}」`,
@@ -360,19 +394,12 @@ export function useBoardWorkspace(options: {
     const current = dataRef.current
     const task = current.tasks.find((t) => t.id === id)
     if (!task) return false
-    const now = Date.now()
-    const trashed: TrashedTask = {
-      ...taskWithActivity(task, 'status', '任务已移入垃圾箱。', now),
-      trashedAt: now,
-    }
-    const ok = await commit(
-      {
-        ...current,
-        tasks: current.tasks.filter((t) => t.id !== id),
-        trashedTasks: [trashed, ...(current.trashedTasks ?? [])],
-      },
+    const ok = await runMutation(
+      (operationId) => taskActionRequest(`/api/tasks/${encodeURIComponent(id)}/trash`, {
+        expectedVersion: task.version ?? 1,
+        operationId,
+      }),
       `已将 ${task.id} 移入垃圾箱`,
-      false,
       { label: '撤销', onClick: () => { void restoreTask(id) } },
     )
     if (ok) onClearDetailAndForm(id)
@@ -403,6 +430,7 @@ export function useBoardWorkspace(options: {
     data,
     setData,
     connected,
+    sseLive,
     serviceError,
     setServiceError,
     hasLegacyData,

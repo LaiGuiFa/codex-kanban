@@ -12,6 +12,13 @@ import type { CodexService } from './codex.ts'
 import type { SupervisorService } from './supervisor.ts'
 import { BrowserRegistry } from './browsers.ts'
 import { OneTimeKeyStore } from './one-time-key.ts'
+import {
+  handleAddComment,
+  handleRestoreTask,
+  handleTaskTransition,
+  handleToggleChecklist,
+  handleTrashTask,
+} from './task-routes.ts'
 
 interface ServiceOptions { oneTimeKey?: OneTimeKeyStore; uiKey?: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; supervisor?: SupervisorService; browsers?: BrowserRegistry; onRestart?: () => void }
 
@@ -43,7 +50,36 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
   const oneTimeKey = options.oneTimeKey ?? new OneTimeKeyStore(options.uiKey)
   const instanceId = randomBytes(16).toString('hex')
   let restarting = false
-  return createServer(async (request, response) => {
+
+  const sseClients = new Set<{ response: ServerResponse; browserId: string; heartbeat: ReturnType<typeof setInterval> }>()
+  const closeSseClient = (client: { response: ServerResponse; browserId: string; heartbeat: ReturnType<typeof setInterval> }) => {
+    clearInterval(client.heartbeat)
+    sseClients.delete(client)
+    if (!client.response.writableEnded && !client.response.destroyed) client.response.end()
+  }
+  const closeSseByBrowser = (browserId?: string) => {
+    for (const client of [...sseClients]) {
+      if (!browserId || client.browserId === browserId) closeSseClient(client)
+    }
+  }
+  const broadcastSse = (event: string, data: unknown) => {
+    if (!sseClients.size) return
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+    for (const client of [...sseClients]) {
+      if (client.response.writableEnded || client.response.destroyed || !browsers.has(client.browserId)) {
+        closeSseClient(client)
+        continue
+      }
+      try { client.response.write(frame) } catch { closeSseClient(client) }
+    }
+  }
+  const unsubscribers = [
+    store.onMutated((_previous, next) => broadcastSse('board', { revision: next.revision ?? 0 })),
+    options.codex?.onChanged((event) => broadcastSse('codex', event)),
+    options.supervisor?.onChanged((event) => broadcastSse('supervisor', event)),
+  ].filter((fn): fn is () => void => Boolean(fn))
+
+  const server = createServer(async (request, response) => {
     try {
       const port = (response.socket?.address() as { port?: number }).port
       const hosts = [`127.0.0.1:${port}`, `localhost:${port}`]
@@ -151,11 +187,40 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           }
         } catch (error) { restarting = false; throw error }
         let scheduled = false
-        const restart = () => { if (!scheduled) { scheduled = true; setImmediate(options.onRestart!) } }
+        const restart = () => { if (!scheduled) { scheduled = true; closeSseByBrowser(); setImmediate(options.onRestart!) } }
         response.once('finish', restart)
         response.once('close', restart)
         if (response.destroyed) { restart(); return }
         json(response, 202, { instanceId }); return
+      }
+      if (url.pathname === '/api/events' && request.method === 'GET') {
+        if (restarting) throw new BoardError(503, 'restarting', '服务正在重启，请稍候再连接。')
+        if (sseClients.size >= 50) throw new BoardError(429, 'too_many_events', '实时推送连接过多，请关闭多余标签页。')
+        response.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+          Connection: 'keep-alive',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Accel-Buffering': 'no',
+        })
+        response.write(`retry: 3000\nevent: ready\ndata: ${JSON.stringify({ revision: store.snapshot().revision ?? 0 })}\n\n`)
+        const client = {
+          response,
+          browserId: session.browserId,
+          heartbeat: setInterval(() => {
+            if (response.writableEnded || response.destroyed || !browsers.has(session.browserId)) {
+              closeSseClient(client)
+              return
+            }
+            try { response.write(': ping\n\n') } catch { closeSseClient(client) }
+          }, 25_000),
+        }
+        client.heartbeat.unref?.()
+        sseClients.add(client)
+        const cleanup = () => closeSseClient(client)
+        request.once('close', cleanup)
+        response.once('close', cleanup)
+        return
       }
       if (restarting && request.method !== 'GET') throw new BoardError(503, 'restarting', '服务正在重启，请稍候再操作。')
       if (url.pathname === '/api/browsers' && request.method === 'GET') {
@@ -165,6 +230,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       if (browserRevoke && request.method === 'DELETE') {
         await browsers.revoke(browserRevoke[1])
         for (const [id, entry] of sessions) if (entry.browserId === browserRevoke[1]) sessions.delete(id)
+        closeSseByBrowser(browserRevoke[1])
         if (session.browserId === browserRevoke[1]) response.setHeader('Set-Cookie', 'kanban_ui=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')
         json(response, 200, { ok: true }); return
       }
@@ -294,6 +360,27 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if (!revoked) throw new BoardError(404, 'agent_not_found', '凭证不存在或已撤销。')
         json(response, 200, { revoked: true }); return
       }
+      const taskChecklistToggle = /^\/api\/tasks\/([^/]+)\/checklist\/([^/]+)\/toggle$/.exec(url.pathname)
+      if (taskChecklistToggle) {
+        if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
+        const board = await handleToggleChecklist({ store, codex: options.codex, supervisor: options.supervisor }, decodeURIComponent(taskChecklistToggle[1]), decodeURIComponent(taskChecklistToggle[2]), await readJson(request, 2_000))
+        json(response, 200, board); return
+      }
+      const taskAction = /^\/api\/tasks\/([^/]+)\/(comments|transition|trash|restore)$/.exec(url.pathname)
+      if (taskAction) {
+        if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
+        const taskId = decodeURIComponent(taskAction[1])
+        const ctx = { store, codex: options.codex, supervisor: options.supervisor }
+        const body = await readJson(request, 20_000)
+        const board = taskAction[2] === 'comments'
+          ? await handleAddComment(ctx, taskId, body)
+          : taskAction[2] === 'transition'
+            ? await handleTaskTransition(ctx, taskId, body)
+            : taskAction[2] === 'trash'
+              ? await handleTrashTask(ctx, taskId, body)
+              : await handleRestoreTask(ctx, taskId, body)
+        json(response, 200, board); return
+      }
       if ((url.pathname === '/api/board' && request.method === 'PUT') || (url.pathname === '/api/import' && request.method === 'POST')) {
         const body = await readJson(request)
         if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0) throw new BoardError(400, 'revision', '缺少有效台账版本。')
@@ -327,4 +414,9 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       else response.end()
     }
   })
+  server.once('close', () => {
+    closeSseByBrowser()
+    for (const unsubscribe of unsubscribers) unsubscribe()
+  })
+  return server
 }

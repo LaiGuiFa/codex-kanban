@@ -110,6 +110,7 @@ export function App() {
     data,
     setData,
     connected,
+    sseLive,
     serviceError,
     setServiceError,
     hasLegacyData,
@@ -232,7 +233,7 @@ export function App() {
           connected={connected}
           saving={saving}
           activeCount={active}
-          syncLabel="每 2 秒自动同步"
+          syncLabel={sseLive ? '实时推送已连接' : '自动轮询同步'}
           dragId={dragId}
           dropTrash={dropTrash}
           onCloseMobile={() => setSidebarOpen(false)}

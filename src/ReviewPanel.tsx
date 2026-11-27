@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Bot, CheckCircle2, ChevronDown, FileSearch, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
 import { serviceRequest } from './api'
+import { isSseLive, onServerEvent } from './sse'
 import type { Project, Task } from './data'
 import type { CodeReviewRun, ReviewSeverity } from './supervisor-types'
 
@@ -65,12 +66,16 @@ export function ReviewPanel({
 
   useEffect(() => {
     mounted.current = true
-    void reload().catch((err) => { if (mounted.current) setError(err instanceof Error ? err.message : '读取审查记录失败。') })
+    const sync = () => { void reload().catch((err) => { if (mounted.current) setError(err instanceof Error ? err.message : '读取审查记录失败。') }) }
+    sync()
+    const unsubscribe = onServerEvent('supervisor', (event) => {
+      if (!event.reviewTaskId || event.reviewTaskId === task.id) void reload().catch(() => {})
+    })
     const timer = setInterval(() => {
       void reload().catch(() => {})
-    }, running ? 2000 : 5000)
-    return () => { mounted.current = false; clearInterval(timer) }
-  }, [endpoint, running])
+    }, isSseLive() ? 15_000 : (running ? 2_500 : 5_000))
+    return () => { mounted.current = false; unsubscribe(); clearInterval(timer) }
+  }, [endpoint, running, task.id])
 
   const startReview = async () => {
     if (busy || !canReview) return

@@ -146,3 +146,17 @@ export async function boardRequest(path = '/api/board', body?: unknown): Promise
   }
   return validateBoard(value)
 }
+
+export async function taskActionRequest(path: string, body: Record<string, unknown>): Promise<BoardData> {
+  const response = await authenticatedFetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  const value = await readServiceJson(response)
+  if (!response.ok) {
+    if (response.status === 401) session = undefined
+    throw new BoardRequestError(response.status, value.message ?? '本地服务请求失败。', typeof value.error === 'string' ? value.error : undefined)
+  }
+  return validateBoard(value)
+}

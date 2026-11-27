@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown, Copy, Play, RefreshCw, ShieldAlert, Square, Terminal } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
+import { isSseLive, onServerEvent } from './sse'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
 import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexRun, type CodexRunStatus, type CodexStart } from './codex-types'
 
@@ -106,9 +107,12 @@ export function CodexPanel({
     mounted.current = true
     const sync = () => { if (!writing.current) void reload().catch((error) => { if (mounted.current) setError(error.message) }) }
     sync()
-    const timer = setInterval(sync, 2000)
-    return () => { mounted.current = false; generation.current++; clearInterval(timer) }
-  }, [endpoint])
+    const unsubscribe = onServerEvent('codex', (event) => {
+      if (!event.taskId || event.taskId === task.id) sync()
+    })
+    const timer = setInterval(sync, isSseLive() ? 15_000 : 3_000)
+    return () => { mounted.current = false; generation.current++; unsubscribe(); clearInterval(timer) }
+  }, [endpoint, task.id])
   useEffect(() => {
     if (!current?.earliestStartAt || current.status !== 'queued') return
     const timer = setInterval(() => setNowTick(Date.now()), 1000)
