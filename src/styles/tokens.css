@@ -1,0 +1,116 @@
+:root {
+  font-family:
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    'Microsoft YaHei',
+    sans-serif;
+  color: #1f2e26;
+  background: #f6f8f5;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  font-size: 13px;
+  font-weight: 400;
+  --green: #197b60;
+  --green-dark: #14664f;
+  --green-soft: #e9f5ef;
+  --ink: #1c2a22;
+  --ink-secondary: #586a60;
+  --muted: #7f8e85;
+  --surface: #ffffff;
+  --canvas: #f6f8f5;
+  --border: #e3e9e0;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-width: 360px;
+  background: var(--canvas);
+  color: var(--ink);
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+button,
+a,
+input,
+select,
+textarea {
+  -webkit-tap-highlight-color: transparent;
+}
+button {
+  cursor: pointer;
+  color: inherit;
+  border: 0;
+  background: none;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+button:focus-visible,
+a:focus-visible,
+article:focus-visible {
+  outline: 2px solid #57a789;
+  outline-offset: 2px;
+}
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  border-color: #4d9a7e;
+  box-shadow: 0 0 0 3px #e5f3ec;
+}
+button,
+a {
+  touch-action: manipulation;
+}
+button svg,
+span svg {
+  flex-shrink: 0;
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+::selection {
+  background: #d3eee1;
+}
+kbd {
+  font-family: inherit;
+  font-size: 11px;
+}
+select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  background-image: none;
+  cursor: pointer;
+}
+select::-ms-expand {
+  display: none;
+}
+select::picker-icon {
+  display: none;
+}
+select option {
+  color: #24332a;
+  background: #fff;
+}
+.muted {
+  color: var(--muted);
+}
+

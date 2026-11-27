@@ -1,0 +1,442 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  hasTaskId,
+  loadBoard,
+  MAX_COMMENT_TEXT,
+  MAX_IN_PROGRESS_TASKS,
+  STATUSES,
+  TASK_DECISIONS,
+  taskWithActivity,
+  type BoardData,
+  type Status,
+  type Task,
+  type TaskDecision,
+  type TaskDraft,
+  type TrashedTask,
+} from '../data'
+import { boardRequest, BoardRequestError, restartService, serviceRequest, type PairingKeyStatus } from '../api'
+import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
+import type { SupervisorState } from '../supervisor-types'
+
+export interface ToastMessage {
+  text: string
+  error?: boolean
+  action?: { label: string; onClick: () => void }
+}
+
+export function useBoardWorkspace(options: {
+  browserSettingsOpen: boolean
+  supervisorOpen: boolean
+  onClearDetailAndForm: (taskId: string) => void
+  onCloseFormAndSelectProject: (taskProjectId: string) => void
+  onOpenDecision: (taskId: string, kind: TaskDecision) => void
+  onClearDecision: () => void
+}) {
+  const {
+    browserSettingsOpen,
+    supervisorOpen,
+    onClearDetailAndForm,
+    onCloseFormAndSelectProject,
+    onOpenDecision,
+    onClearDecision,
+  } = options
+
+  const [initial] = useState(loadBoard)
+  const [data, setData] = useState<BoardData>(() => ({ ...initial.data, tasks: [], nextNumber: 1 }))
+  const dataRef = useRef(data)
+  dataRef.current = data
+  const [connected, setConnected] = useState(false)
+  const [serviceError, setServiceError] = useState('正在连接本地台账…')
+  const [hasLegacyData] = useState(() => {
+    try { return localStorage.getItem('kanban-web-board-v1') !== null } catch { return false }
+  })
+  const writing = useRef(false)
+  const uncertainWrite = useRef(false)
+  const [saving, setSaving] = useState(false)
+  const [restarting, setRestarting] = useState(false)
+  const [supervisorState, setSupervisorState] = useState<SupervisorState | null>(null)
+  const [queueStatus, setQueueStatus] = useState<CodexQueueSnapshot | null>(null)
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  const [codexModels, setCodexModels] = useState<CodexModel[]>([])
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState('')
+  const [pairingPrompt, setPairingPrompt] = useState<{ status: PairingKeyStatus; dismissed: boolean } | null>(null)
+  const pairingModalOpen = Boolean(pairingPrompt && !pairingPrompt.dismissed && !browserSettingsOpen)
+  const pairingOpenRef = useRef(false)
+  pairingOpenRef.current = pairingModalOpen
+  const syncNowRef = useRef<() => Promise<void>>(async () => {})
+  const [toast, setToast] = useState<ToastMessage | null>(null)
+
+  useEffect(() => {
+    let active = true
+    const sync = async (force = false) => {
+      if (writing.current) return
+      if (!force && pairingOpenRef.current) return
+      try {
+        const next = await boardRequest()
+        if (active && !writing.current) {
+          setData((current) => (next.revision ?? 0) >= (current.revision ?? -1) ? next : current)
+          setConnected(!uncertainWrite.current)
+          setPairingPrompt(null)
+          if (!uncertainWrite.current) setServiceError('')
+        }
+      } catch (error) {
+        if (!active) return
+        setConnected(false)
+        if (error instanceof BoardRequestError && error.status === 401) {
+          const nextStatus: PairingKeyStatus = error.keyStatus ?? (error.code === 'pairing_used' ? 'used' : error.code === 'pairing_invalidated' ? 'invalidated' : 'available')
+          setPairingPrompt((current) => ({ status: nextStatus, dismissed: current?.dismissed ?? false }))
+          setServiceError(error.message)
+        } else {
+          setServiceError(error instanceof Error ? error.message : '无法连接本地服务，修改暂停。')
+        }
+      }
+    }
+    syncNowRef.current = () => sync(true)
+    void sync(true)
+    const timer = setInterval(() => { void sync(false) }, 2000)
+    return () => { active = false; clearInterval(timer) }
+  }, [])
+
+  const loadCodexModels = useCallback(async (opts: { projectId?: string; refresh?: boolean } = {}) => {
+    setModelsLoading(true)
+    if (opts.refresh) setModelsError('')
+    try {
+      const params = new URLSearchParams()
+      if (opts.projectId) params.set('projectId', opts.projectId)
+      if (opts.refresh) params.set('refresh', '1')
+      const suffix = params.toString()
+      const value = await serviceRequest(`/api/codex/models${suffix ? `?${suffix}` : ''}`) as { models: CodexModel[] }
+      setCodexModels(value.models)
+      setModelsError('')
+    } catch (error) {
+      setModelsError(error instanceof Error ? error.message : '无法读取本机 Codex 模型列表。')
+    } finally {
+      setModelsLoading(false)
+    }
+  }, [])
+
+  const refreshSupervisor = useCallback(async () => {
+    try {
+      const next = await serviceRequest('/api/supervisor') as SupervisorState
+      setSupervisorState(next)
+    } catch { /* 静默跳过背景轮询错误，避免打断看板操作。 */ }
+  }, [])
+
+  useEffect(() => {
+    if (!connected) return
+    void loadCodexModels()
+  }, [connected, loadCodexModels])
+
+  useEffect(() => {
+    if (!connected) return
+    let active = true
+    const syncSupervisor = () => {
+      void serviceRequest('/api/supervisor')
+        .then((next) => { if (active) setSupervisorState(next as SupervisorState) })
+        .catch(() => {})
+    }
+    syncSupervisor()
+    const timer = setInterval(syncSupervisor, supervisorOpen || supervisorState?.busy ? 2000 : 4000)
+    return () => { active = false; clearInterval(timer) }
+  }, [connected, supervisorOpen, supervisorState?.busy])
+
+  useEffect(() => {
+    if (!connected) return
+    let active = true
+    const syncQueue = () => {
+      void serviceRequest('/api/codex/queue')
+        .then((next) => { if (active) setQueueStatus(next as CodexQueueSnapshot) })
+        .catch(() => {})
+    }
+    syncQueue()
+    const timer = setInterval(syncQueue, 2000)
+    return () => { active = false; clearInterval(timer) }
+  }, [connected])
+
+  useEffect(() => {
+    if (!queueStatus || (queueStatus.coolingSlots.length === 0 && !queueStatus.queuedRuns.some((entry) => entry.earliestStartAt))) return
+    const timer = setInterval(() => setNowTick(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [queueStatus])
+
+  useEffect(() => {
+    if (!toast || toast.error) return
+    const timer = setTimeout(() => setToast(null), toast.action ? 7_000 : 3_500)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  const restart = async () => {
+    if (!connected || saving || writing.current) return
+    writing.current = true; setSaving(true); setRestarting(true)
+    try { await restartService(); location.reload() }
+    catch (error) { setToast({ text: error instanceof Error ? error.message : '重启失败，请查看服务终端。', error: true }) }
+    finally { writing.current = false; setSaving(false); setRestarting(false) }
+  }
+
+  const commit = async (
+    next: BoardData,
+    message: string,
+    importing = false,
+    toastAction?: { label: string; onClick: () => void },
+  ): Promise<boolean> => {
+    if (!connected || writing.current) {
+      setToast({ text: writing.current ? '正在保存，请稍候。' : '本地服务未连接，修改尚未保存。', error: true })
+      return false
+    }
+    writing.current = true
+    setSaving(true)
+    const operationId = crypto.randomUUID()
+    try {
+      const saved = await boardRequest(importing ? '/api/import' : '/api/board', { expectedRevision: dataRef.current.revision ?? 0, board: next, operationId })
+      dataRef.current = saved
+      setData(saved)
+      setToast({ text: message, action: toastAction })
+      return true
+    } catch (error) {
+      try {
+        const current = await boardRequest()
+        dataRef.current = current
+        setData(current)
+        if (current.operations?.includes(operationId)) {
+          setToast({ text: message, action: toastAction })
+          return true
+        }
+      } catch { /* 回执未知时保留草稿，暂停写入，防止重复建卡或追加评论。 */ }
+      if (!(error instanceof BoardRequestError) || error.status >= 500) {
+        uncertainWrite.current = true
+        setConnected(false)
+        const uncertainMessage = '保存结果未确认。请刷新页面核对最新台账后再操作，避免重复提交。'
+        setServiceError(uncertainMessage)
+        setToast({ text: uncertainMessage, error: true })
+      } else setToast({ text: error.message, error: true })
+      return false
+    } finally {
+      writing.current = false
+      setSaving(false)
+    }
+  }
+
+  const requestDecision = (task: Task, kind: TaskDecision) => {
+    const action = TASK_DECISIONS[kind]
+    if (task.status !== action.from) {
+      setToast({ text: `请先将任务移至「${STATUSES.find((s) => s.id === action.from)!.label}」再${action.label}。`, error: true })
+      return
+    }
+    onOpenDecision(task.id, kind)
+  }
+
+  const moveTask = async (id: string, status: Status) => {
+    const current = dataRef.current
+    const task = current.tasks.find((t) => t.id === id)
+    if (!task || task.status === status) return
+    if (status === 'done') { requestDecision(task, 'acceptance_pass'); return }
+    if (status === 'in_acceptance') { requestDecision(task, 'review_pass'); return }
+    if (status === 'todo' && task.status === 'in_review') { requestDecision(task, 'review_reject'); return }
+    if (status === 'todo' && task.status === 'in_acceptance') { requestDecision(task, 'acceptance_reject'); return }
+    if (task.status === 'in_review' || task.status === 'in_acceptance') {
+      setToast({ text: '待审查和待验收的任务，请通过「通过」或「退回修改（回待办排队）」操作流转。', error: true })
+      return
+    }
+    const fromLabel = STATUSES.find((s) => s.id === task.status)!.label
+    const toLabel = STATUSES.find((s) => s.id === status)!.label
+    const next = taskWithActivity({ ...task, status }, 'status', `任务从「${fromLabel}」移至「${toLabel}」。`)
+    if (await commit(
+      { ...current, tasks: current.tasks.map((t) => t.id === id ? next : t) },
+      `已移至「${toLabel}」`,
+    )) onClearDecision()
+  }
+
+  const decideTask = async (id: string, kind: TaskDecision, note: string, allowIncomplete: boolean): Promise<boolean> => {
+    const current = dataRef.current
+    const task = current.tasks.find((t) => t.id === id)
+    const action = TASK_DECISIONS[kind]
+    if (!task || task.status !== action.from) {
+      setToast({ text: '任务状态已变化，请重新打开详情后操作。', error: true })
+      return false
+    }
+    if ((action.needsReason && !note.trim()) || note.length > MAX_COMMENT_TEXT) {
+      setToast({ text: '请填写有效的操作意见；退回原因不能为空。', error: true })
+      return false
+    }
+    const unchecked = task.checklist.filter((item) => !item.checked).length
+    if (kind === 'acceptance_pass' && unchecked > 0 && !allowIncomplete) {
+      setToast({ text: '验收清单尚未全部完成，请先核对并确认。', error: true })
+      return false
+    }
+    const target = STATUSES.find((s) => s.id === action.to)!.label
+    const text = `${action.label}，移至「${target}」。${note.trim() ? `\n${note.trim()}` : ''}${kind === 'acceptance_pass' && unchecked > 0 ? `\n人工确认：仍有 ${unchecked} 项验收条件未完成。` : ''}`
+    const next = taskWithActivity({ ...task, status: action.to }, action.from === 'in_review' ? 'review' : 'acceptance', text)
+    if (!await commit({ ...current, tasks: current.tasks.map((t) => t.id === id ? next : t) }, `${action.label}，已移至「${target}」`)) return false
+    onClearDecision()
+    return true
+  }
+
+  const toggleChecklist = (id: string, itemId: string) => {
+    const current = dataRef.current
+    const task = current.tasks.find((t) => t.id === id)
+    const item = task?.checklist.find((entry) => entry.id === itemId)
+    if (!task || !item) return
+    const next = taskWithActivity({
+      ...task,
+      checklist: task.checklist.map((entry) => entry.id === itemId ? { ...entry, checked: !entry.checked } : entry),
+    }, 'checklist', `${item.checked ? '取消勾选' : '完成验收条件'}：${item.text}`)
+    void commit({ ...current, tasks: current.tasks.map((t) => t.id === id ? next : t) }, '验收清单已保存')
+  }
+
+  const addComment = async (id: string, body: string): Promise<boolean> => {
+    const current = dataRef.current
+    const task = current.tasks.find((t) => t.id === id)
+    if (!task || !body.trim() || body.length > MAX_COMMENT_TEXT) return false
+    const next = taskWithActivity(task, 'comment', body.trim())
+    return commit({ ...current, tasks: current.tasks.map((t) => t.id === id ? next : t) }, '评论已保存')
+  }
+
+  const saveTask = async (editingTask: Task | undefined, draft: TaskDraft, status: Status) => {
+    const current = dataRef.current
+    if (!current.projects.some((p) => p.id === draft.projectId)) return false
+    const now = Date.now()
+    if (editingTask) {
+      if (current.tasks.find((t) => t.id === editingTask.id)?.version !== editingTask.version) {
+        setToast({ text: '任务在编辑期间已更新，请保留输入并重新打开最新任务后修改。', error: true })
+        return false
+      }
+      const next = {
+        ...current,
+        tasks: current.tasks.map((t) => (t.id === editingTask.id
+          ? taskWithActivity({ ...t, ...draft }, 'updated', '保存了任务内容与验收清单。', now) : t)),
+      }
+      return commit(next, '任务修改已保存')
+    }
+    let number = current.nextNumber
+    while (hasTaskId(current, `KB-${String(number).padStart(3, '0')}`)) number++
+    const task = taskWithActivity({
+      ...draft,
+      id: `KB-${String(number).padStart(3, '0')}`,
+      status,
+      createdAt: now,
+      updatedAt: now,
+      activity: [],
+    }, 'created', `创建任务，进入「${STATUSES.find((s) => s.id === status)!.label}」。`, now)
+    const ok = await commit(
+      { ...current, tasks: [task, ...current.tasks], nextNumber: number + 1 },
+      status === 'saved' ? '任务已保存，稍后再安排' : '任务已创建',
+    )
+    if (ok) onCloseFormAndSelectProject(task.projectId)
+    return ok
+  }
+
+  const restoreTask = async (id: string): Promise<boolean> => {
+    const current = dataRef.current
+    const target = (current.trashedTasks ?? []).find((t) => t.id === id)
+    if (!target) {
+      setToast({ text: '该任务已不在垃圾箱中。', error: true })
+      return false
+    }
+    const now = Date.now()
+    const currentInProgress = current.tasks.filter((t) => t.status === 'in_progress').length
+    const fallbackToTodo = target.status === 'in_progress' && currentInProgress >= MAX_IN_PROGRESS_TASKS
+    const restoredStatus: Status = fallbackToTodo ? 'todo' : target.status
+    const statusLabel = STATUSES.find((s) => s.id === restoredStatus)!.label
+    const { trashedAt: _trashedAt, ...baseTask } = target
+    const restored = taskWithActivity(
+      { ...baseTask, status: restoredStatus },
+      'status',
+      fallbackToTodo
+        ? `从垃圾箱还原（进行中并发已满，已恢复至「${statusLabel}」）。`
+        : `从垃圾箱还原，恢复至「${statusLabel}」。`,
+      now,
+    )
+    const remainingTrash = (current.trashedTasks ?? []).filter((t) => t.id !== id)
+    return commit(
+      { ...current, tasks: [restored, ...current.tasks], trashedTasks: remainingTrash },
+      fallbackToTodo
+        ? `已还原 ${target.id} 至「${statusLabel}」（进行中并发已满）`
+        : `已还原 ${target.id} 至「${statusLabel}」`,
+    )
+  }
+
+  const trashTask = async (id: string): Promise<boolean> => {
+    const current = dataRef.current
+    const task = current.tasks.find((t) => t.id === id)
+    if (!task) return false
+    const now = Date.now()
+    const trashed: TrashedTask = {
+      ...taskWithActivity(task, 'status', '任务已移入垃圾箱。', now),
+      trashedAt: now,
+    }
+    const ok = await commit(
+      {
+        ...current,
+        tasks: current.tasks.filter((t) => t.id !== id),
+        trashedTasks: [trashed, ...(current.trashedTasks ?? [])],
+      },
+      `已将 ${task.id} 移入垃圾箱`,
+      false,
+      { label: '撤销', onClick: () => { void restoreTask(id) } },
+    )
+    if (ok) onClearDetailAndForm(id)
+    return ok
+  }
+
+  const purgeTask = async (id: string): Promise<boolean> => {
+    const current = dataRef.current
+    if (!(current.trashedTasks ?? []).some((t) => t.id === id)) return false
+    return commit(
+      { ...current, trashedTasks: (current.trashedTasks ?? []).filter((t) => t.id !== id) },
+      `已永久删除 ${id}`,
+    )
+  }
+
+  const emptyTrash = async (): Promise<boolean> => {
+    const current = dataRef.current
+    const count = current.trashedTasks?.length ?? 0
+    if (count === 0) return false
+    return commit(
+      { ...current, trashedTasks: [] },
+      `已清空垃圾箱（永久删除 ${count} 项任务）`,
+    )
+  }
+
+  return {
+    initial,
+    data,
+    setData,
+    connected,
+    serviceError,
+    setServiceError,
+    hasLegacyData,
+    saving,
+    setSaving,
+    restarting,
+    supervisorState,
+    setSupervisorState,
+    queueStatus,
+    nowTick,
+    codexModels,
+    setCodexModels,
+    modelsLoading,
+    modelsError,
+    setModelsError,
+    pairingPrompt,
+    setPairingPrompt,
+    pairingModalOpen,
+    syncNowRef,
+    toast,
+    setToast,
+    loadCodexModels,
+    refreshSupervisor,
+    restart,
+    commit,
+    requestDecision,
+    moveTask,
+    decideTask,
+    toggleChecklist,
+    addComment,
+    saveTask,
+    trashTask,
+    restoreTask,
+    purgeTask,
+    emptyTrash,
+  }
+}

@@ -1,0 +1,469 @@
+import { useCallback, useState } from 'react'
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  Clock3,
+  Code2,
+  FileSearch,
+  FileText,
+  FolderOpen,
+  ListChecks,
+  Lock,
+  MessageSquare,
+  Pencil,
+  Play,
+  Plus,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+} from 'lucide-react'
+import {
+  isTaskProjectLocked,
+  modelLabel,
+  STATUSES,
+  TASK_DECISIONS,
+  type Project,
+  type Status,
+  type Task,
+  type TaskDecision,
+} from '../data'
+import type { CodexModel } from '../codex-types'
+import { Attachments } from '../Attachments'
+import { GitDiff } from '../GitDiff'
+import { CodexPanel, type CodexStatusSummary } from '../CodexPanel'
+import { ReviewPanel, type ReviewStatusSummary } from '../ReviewPanel'
+import { Modal, ProjectDot, relativeTime, STATUS_ICONS, UrgencyMark } from './ui'
+import { TaskDecisionForm } from './TaskDecisionForm'
+import { TaskDiscussion } from './TaskDiscussion'
+
+type DetailTab = 'overview' | 'codex' | 'review' | 'discussion'
+
+export function TaskDetail({
+  task,
+  project,
+  codexModels,
+  onModelsLoaded,
+  onClose,
+  onEdit,
+  onMove,
+  onDelete,
+  feedback,
+  unavailable,
+  decision,
+  onRequestDecision,
+  onCancelDecision,
+  onDecide,
+  onToggleChecklist,
+  onComment,
+  reworkCount,
+  maxReworkCycles,
+  onOpenSupervisor,
+  onRefreshSupervisor,
+}: {
+  task: Task
+  project?: Project
+  codexModels: CodexModel[]
+  onModelsLoaded: (models: CodexModel[]) => void
+  onClose: () => void
+  onEdit: () => void
+  onMove: (status: Status) => void
+  onDelete: () => void
+  feedback?: string
+  unavailable?: boolean
+  decision: TaskDecision | null
+  onRequestDecision: (decision: TaskDecision) => void
+  onCancelDecision: () => void
+  onDecide: (note: string, allowIncomplete: boolean) => Promise<boolean>
+  onToggleChecklist: (itemId: string) => void
+  onComment: (body: string) => Promise<boolean>
+  reworkCount: number
+  maxReworkCycles: number
+  onOpenSupervisor: (taskId: string) => void
+  onRefreshSupervisor: () => Promise<void>
+}) {
+  const [showDiff, setShowDiff] = useState(false)
+  const [activeTab, setActiveTab] = useState<DetailTab>('overview')
+  const [codexSummary, setCodexSummary] = useState<CodexStatusSummary>({ count: 0, hasPendingApproval: false })
+  const [reviewSummary, setReviewSummary] = useState<ReviewStatusSummary>({ count: 0, running: false })
+  const handleCodexSummary = useCallback((summary: CodexStatusSummary) => setCodexSummary(summary), [])
+  const handleReviewSummary = useCallback((summary: ReviewStatusSummary) => setReviewSummary(summary), [])
+
+  const status = STATUSES.find((s) => s.id === task.status)!
+  const StatusIcon = STATUS_ICONS[task.status]
+  const checked = task.checklist.filter((item) => item.checked).length
+  const totalChecklist = task.checklist.length
+  const checklistPct = totalChecklist > 0 ? Math.round((checked / totalChecklist) * 100) : 0
+  const waiting = task.status === 'in_review' || task.status === 'in_acceptance'
+
+  const codexBadge = codexSummary.hasPendingApproval
+    ? { text: '待审批', tone: 'warn' }
+    : codexSummary.liveStatus === 'running' || codexSummary.liveStatus === 'starting'
+      ? { text: '执行中', tone: 'live' }
+      : codexSummary.liveStatus === 'queued'
+        ? { text: '排队中', tone: 'warn' }
+        : codexSummary.count > 0
+          ? { text: String(codexSummary.count), tone: 'neutral' }
+          : null
+
+  const reviewBadge = reviewSummary.running
+    ? { text: '审查中', tone: 'live' }
+    : reviewSummary.latestVerdict === 'pass'
+      ? { text: '通过', tone: 'pass' }
+      : reviewSummary.latestVerdict === 'changes_requested' || reviewSummary.latestVerdict === 'failed'
+        ? { text: '需修改', tone: 'warn' }
+        : reviewSummary.count > 0
+          ? { text: String(reviewSummary.count), tone: 'neutral' }
+          : null
+
+  return (
+    <Modal
+      title={task.title}
+      headerMeta={
+        <>
+          <span className="task-id-chip">{task.id}</span>
+          <span className="status-pill" style={{ color: status.color }}>
+            <StatusIcon size={12} />
+            {status.label}
+          </span>
+          <UrgencyMark value={task.urgency} />
+        </>
+      }
+      headerActions={
+        <>
+          <button type="button" className="button secondary compact-btn" disabled={unavailable} onClick={onEdit}>
+            <Pencil size={13} />
+            编辑
+          </button>
+          <button
+            type="button"
+            className="button secondary compact-btn detail-trash-header-btn"
+            aria-label="移入垃圾箱"
+            title="移入垃圾箱（可随时还原）"
+            disabled={unavailable}
+            onClick={onDelete}
+          >
+            <Trash2 size={13} />
+            移入垃圾箱
+          </button>
+        </>
+      }
+      onClose={onClose}
+      className="detail-modal"
+      feedback={feedback}
+      unavailable={unavailable}
+    >
+      {decision && (
+        <div className="detail-decision-banner">
+          <div className="workflow-heading">
+            <ShieldCheck size={16} />
+            <div>
+              <strong>{TASK_DECISIONS[decision].label}</strong>
+              <p>确认后流转至「{STATUSES.find((s) => s.id === TASK_DECISIONS[decision].to)!.label}」</p>
+            </div>
+          </div>
+          <TaskDecisionForm key={decision} task={task} decision={decision} onSubmit={onDecide} onCancel={onCancelDecision} />
+        </div>
+      )}
+
+      <div className="detail-workspace">
+        <div className="detail-main">
+          <nav className="detail-tabs" role="tablist" aria-label="任务信息分类">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'overview'}
+              className={`detail-tab ${activeTab === 'overview' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('overview')}
+            >
+              <FileText size={14} />
+              <span>需求与验收</span>
+              {totalChecklist > 0 && (
+                <span className={`tab-badge ${waiting && checked < totalChecklist ? 'tone-warn' : 'tone-neutral'}`}>
+                  {checked}/{totalChecklist}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'codex'}
+              className={`detail-tab ${activeTab === 'codex' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('codex')}
+            >
+              <Play size={14} />
+              <span>Codex 执行</span>
+              {codexBadge && <span className={`tab-badge tone-${codexBadge.tone}`}>{codexBadge.text}</span>}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'review'}
+              className={`detail-tab ${activeTab === 'review' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('review')}
+            >
+              <FileSearch size={14} />
+              <span>代码审查</span>
+              {reviewBadge && <span className={`tab-badge tone-${reviewBadge.tone}`}>{reviewBadge.text}</span>}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'discussion'}
+              className={`detail-tab ${activeTab === 'discussion' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('discussion')}
+            >
+              <MessageSquare size={14} />
+              <span>评论与动态</span>
+              {task.activity.length > 0 && <span className="tab-badge tone-neutral">{task.activity.length}</span>}
+            </button>
+          </nav>
+
+          <div className="detail-tab-scroll">
+            {activeTab === 'overview' && (
+              <div className="detail-tab-pane" role="tabpanel">
+                <section className="detail-card" aria-label="任务描述">
+                  <div className="detail-card-header">
+                    <div className="detail-card-title">
+                      <FileText size={15} />
+                      <h4>任务描述</h4>
+                    </div>
+                    {!task.description && (
+                      <button type="button" className="text-button inline-tool-btn" onClick={onEdit}>
+                        <Pencil size={12} />补充描述
+                      </button>
+                    )}
+                  </div>
+                  <p className={`detail-description ${task.description ? '' : 'muted'}`}>
+                    {task.description || '还没有填写任务描述，点击右上角「编辑」可补充背景与需求细节。'}
+                  </p>
+                </section>
+
+                <section className="detail-card" aria-label="任务验收清单">
+                  <div className="detail-card-header">
+                    <div className="detail-card-title">
+                      <ListChecks size={15} />
+                      <h4>验收清单</h4>
+                    </div>
+                    {totalChecklist > 0 ? (
+                      <span className={`checklist-progress ${waiting && checked < totalChecklist ? 'checklist-pending' : ''}`}>
+                        {checked}/{totalChecklist} 已完成 ({checklistPct}%)
+                      </span>
+                    ) : (
+                      <button type="button" className="text-button inline-tool-btn" onClick={onEdit}>
+                        <Plus size={12} />添加条件
+                      </button>
+                    )}
+                  </div>
+                  {totalChecklist > 0 ? (
+                    <>
+                      <div className="checklist-progress-bar" aria-hidden="true">
+                        <span style={{ width: `${checklistPct}%` }} />
+                      </div>
+                      <ul className="detail-checklist">
+                        {task.checklist.map((item) => (
+                          <li key={item.id} className={item.checked ? 'is-checked' : waiting ? 'needs-check' : ''}>
+                            <label>
+                              <input type="checkbox" checked={item.checked} onChange={() => onToggleChecklist(item.id)} />
+                              <span>{item.text}</span>
+                            </label>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : (
+                    <p className="detail-empty compact-empty">尚未添加验收条件，编辑任务可添加核对清单。</p>
+                  )}
+                </section>
+
+                <div className="detail-card">
+                  <Attachments value={task.attachments ?? []} taskId={task.id} />
+                </div>
+              </div>
+            )}
+
+            <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'codex'}>
+              <CodexPanel
+                key={task.id}
+                task={task}
+                project={project}
+                initialModels={codexModels}
+                onModelsLoaded={onModelsLoaded}
+                onStatusSummary={handleCodexSummary}
+              />
+            </div>
+
+            <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'review'}>
+              <ReviewPanel
+                task={task}
+                project={project}
+                reworkCount={reworkCount}
+                maxReworkCycles={maxReworkCycles}
+                onOpenSupervisor={onOpenSupervisor}
+                onRefreshSupervisor={onRefreshSupervisor}
+                onStatusSummary={handleReviewSummary}
+              />
+            </div>
+
+            {activeTab === 'discussion' && (
+              <div className="detail-tab-pane" role="tabpanel">
+                <TaskDiscussion task={task} onComment={onComment} />
+              </div>
+            )}
+          </div>
+        </div>
+
+        <aside className="detail-sidebar" aria-label="任务属性与操作">
+          {(waiting || task.status === 'in_progress') && !decision && (
+            <section className="sidebar-workflow-card" aria-label="审查与验收">
+              <div className="sidebar-workflow-head">
+                {task.status === 'in_progress' ? <Code2 size={15} /> : <ShieldCheck size={15} />}
+                <strong>{task.status === 'in_progress' ? '准备提交审查' : task.status === 'in_review' ? '等待审查确认' : '等待人工验收'}</strong>
+              </div>
+              <p>
+                {task.status === 'in_progress'
+                  ? '实现完成后可提交进入审查流程。'
+                  : task.status === 'in_review'
+                    ? '确认实现符合需求后移交人工验收。'
+                    : '核对清单后可确认交付或退回修改。'}
+              </p>
+              <div className="sidebar-workflow-actions">
+                {task.status === 'in_progress' ? (
+                  <button type="button" className="button primary full-width" onClick={() => onMove('in_review')}>
+                    <Code2 size={14} />提交审查
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="button primary full-width"
+                      onClick={() => onRequestDecision(task.status === 'in_review' ? 'review_pass' : 'acceptance_pass')}
+                    >
+                      <Check size={14} />{task.status === 'in_review' ? '审查通过' : '验收通过'}
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary full-width"
+                      onClick={() => onRequestDecision(task.status === 'in_review' ? 'review_reject' : 'acceptance_reject')}
+                    >
+                      退回修改
+                    </button>
+                  </>
+                )}
+              </div>
+            </section>
+          )}
+
+          <section className="sidebar-section-block" aria-label="任务属性">
+            <div className="sidebar-section-title">
+              <SlidersHorizontal size={13} />
+              <span>任务属性</span>
+            </div>
+
+            <div className="sidebar-prop-list">
+              <div className="sidebar-prop-item">
+                <label htmlFor="detail-status" className="sidebar-prop-label">任务状态</label>
+                <div className="select-wrap sidebar-status-select">
+                  <select id="detail-status" value={task.status} onChange={(e) => onMove(e.target.value as Status)}>
+                    {STATUSES.map((s) => (
+                      <option
+                        key={s.id}
+                        value={s.id}
+                        disabled={waiting && s.id !== task.status && s.id !== 'todo' && s.id !== (task.status === 'in_review' ? 'in_acceptance' : 'done')}
+                      >
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown size={13} />
+                </div>
+              </div>
+
+              <div className="sidebar-prop-item">
+                <span className="sidebar-prop-label">所属项目</span>
+                <div className="sidebar-prop-value">
+                  <ProjectDot project={project} />
+                  {project && (
+                    <div className="sidebar-project-path" title={project.path || '未设置项目目录'}>
+                      <FolderOpen size={12} />
+                      <span>{project.path || '未设置项目目录'}</span>
+                    </div>
+                  )}
+                  {isTaskProjectLocked(task) && (
+                    <span className="sidebar-lock-note">
+                      <Lock size={11} />已锁定开始时的项目快照
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="sidebar-prop-item">
+                <span className="sidebar-prop-label">默认模型</span>
+                <span className="model-detail">
+                  <Sparkles size={13} />
+                  {modelLabel(task.modelId, codexModels)}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          <section className="sidebar-section-block" aria-label="协作与工具">
+            <div className="sidebar-section-title">
+              <Code2 size={13} />
+              <span>协作与工具</span>
+            </div>
+            <div className="sidebar-tool-actions">
+              {project && (
+                <button
+                  type="button"
+                  className="button secondary full-width"
+                  disabled={!project.path}
+                  title={!project.path ? '请先在项目中设置 Git 目录' : '查看项目工作区 Git diff'}
+                  onClick={() => setShowDiff(true)}
+                >
+                  <Code2 size={14} />查看项目 Git diff
+                </button>
+              )}
+              {task.status !== 'done' && (
+                <button type="button" className="button secondary full-width" onClick={() => onOpenSupervisor(task.id)}>
+                  <Bot size={14} />请主管分析 / 优化
+                </button>
+              )}
+            </div>
+          </section>
+
+          <div className="sidebar-bottom-meta">
+            <div className="detail-time">
+              <span>
+                <Clock3 size={12} />
+                创建于 {new Date(task.createdAt).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+              </span>
+              <span>更新于 {relativeTime(task.updatedAt)}</span>
+            </div>
+
+            <button
+              type="button"
+              className="sidebar-delete-trigger"
+              aria-label="移入垃圾箱"
+              title="移入垃圾箱，可随时还原"
+              onClick={onDelete}
+            >
+              <Trash2 size={13} />
+              移入垃圾箱
+            </button>
+          </div>
+        </aside>
+      </div>
+
+      {showDiff && project && (
+        <Modal title="项目 Git diff" onClose={() => setShowDiff(false)} className="git-modal">
+          <GitDiff project={project} taskId={task.id} />
+        </Modal>
+      )}
+    </Modal>
+  )
+}
