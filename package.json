@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "node server/main.ts",
+    "start": "node server/main.ts --prod",
     "test": "node --test --test-isolation=none tests/*.test.ts",
     "typecheck": "tsc -p tsconfig.app.json && tsc -p tsconfig.server.json",
     "build": "npm run typecheck && vite build",

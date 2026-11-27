@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
-import { createWebUi } from '../server/web.ts'
+import { createStaticWebUi, createWebUi } from '../server/web.ts'
 import { BoardStore } from '../server/store.ts'
 import { createBoardServer } from '../server/http.ts'
 
@@ -38,5 +38,68 @@ test('默认/自定义含 glob 字符的数据目录不被静态服务公开，�
   } finally {
     server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done()))
     await web.close(); await store.close(); await rm(root, { recursive: true })
+  }
+})
+
+test('生产静态托管模式：正确托管 dist 产物、缓存头与 SPA 回退，拦截路径穿越、符号链接越界和私有文件', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'kanban-static-web-'))
+  const dataDir = join(root, '.kanban')
+  const distDir = join(root, 'dist')
+  await mkdir(dataDir, { recursive: true })
+  const store = await BoardStore.open(dataDir)
+  try {
+    // 缺少 dist/index.html 时给出明确构建提示
+    await assert.rejects(createStaticWebUi(root, distDir, dataDir, [join(root, 'one_time_key.json')]), /npm run build/)
+
+    await mkdir(join(distDir, 'assets'), { recursive: true })
+    await mkdir(join(root, 'public'), { recursive: true })
+    await writeFile(join(distDir, 'index.html'), '<!doctype html><html><body>PROD-SPA</body></html>')
+    await writeFile(join(distDir, 'assets', 'app-abc123.js'), 'console.log("PROD-ASSET")')
+    await writeFile(join(root, 'public', 'favicon.svg'), '<svg>prod</svg>')
+    await writeFile(join(root, 'one_time_key.json'), '{"key":"TOP-SECRET"}')
+    await writeFile(join(dataDir, 'secret.txt'), 'PRIVATE-DATA')
+    await symlink(dataDir, join(distDir, 'linked-private'), 'junction')
+
+    const web = await createStaticWebUi(root, distDir, dataDir, [join(root, 'one_time_key.json')])
+    const server = createBoardServer(store, web.middleware, { uiKey: 'static-test' })
+    server.listen(0, '127.0.0.1'); await once(server, 'listening')
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    try {
+      const home = await fetch(`${origin}/`)
+      assert.equal(home.status, 200)
+      assert.match(await home.text(), /PROD-SPA/)
+      assert.equal(home.headers.get('cache-control'), 'no-cache')
+
+      const asset = await fetch(`${origin}/assets/app-abc123.js`)
+      assert.equal(asset.status, 200)
+      assert.match(asset.headers.get('cache-control') ?? '', /immutable/)
+      assert.match(await asset.text(), /PROD-ASSET/)
+
+      const spaRoute = await fetch(`${origin}/workspace/tasks`)
+      assert.equal(spaRoute.status, 200)
+      assert.match(await spaRoute.text(), /PROD-SPA/)
+
+      assert.equal(await (await fetch(`${origin}/favicon.svg`)).text(), '<svg>prod</svg>')
+      assert.equal((await fetch(`${origin}/assets/missing.js`)).status, 404)
+
+      for (const blocked of [
+        '/one_time_key.json',
+        '/%2e%2e/one_time_key.json',
+        '/linked-private/secret.txt',
+        '/@fs/' + dataDir.replaceAll('\\', '/') + '/secret.txt',
+        '/@id//one_time_key.json',
+      ]) {
+        const res = await fetch(`${origin}${blocked}`)
+        const body = await res.text()
+        assert.ok(res.status === 403 || res.status === 404, `${blocked} -> ${res.status}`)
+        assert.equal(body.includes('TOP-SECRET'), false, blocked)
+        assert.equal(body.includes('PRIVATE-DATA'), false, blocked)
+      }
+    } finally {
+      server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done()))
+      await web.close()
+    }
+  } finally {
+    await store.close(); await rm(root, { recursive: true })
   }
 })

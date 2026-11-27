@@ -1,6 +1,6 @@
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createWebUi } from './web.ts'
+import { createStaticWebUi, createWebUi } from './web.ts'
 import { BoardStore } from './store.ts'
 import { createBoardServer } from './http.ts'
 import { AgentRegistry } from './agents.ts'
@@ -47,7 +47,10 @@ async function start() {
   const supervisor = await SupervisorService.open(directory, store, { codex })
   const browsers = await BrowserRegistry.open(directory)
   const oneTimeKey = await OneTimeKeyStore.create(keyFile)
-  const web = await createWebUi(root, directory, port, [keyFile])
+  const prodMode = process.argv.includes('--prod') || process.env.KANBAN_MODE === 'prod' || process.env.NODE_ENV === 'production'
+  const web = prodMode
+    ? await createStaticWebUi(root, resolve(root, 'dist'), directory, [keyFile])
+    : await createWebUi(root, directory, port, [keyFile])
   const server = createBoardServer(store, web.middleware, { oneTimeKey, agents, attachments, codex, supervisor, browsers, onRestart: () => { void stop(restartExitCode) } })
   let stopping: Promise<void> | undefined
   function stop(code = 0) {
@@ -67,7 +70,7 @@ async function start() {
   process.once('message', (message) => { if (message === 'shutdown') void stop() })
   process.once('disconnect', () => { void stop() })
   server.listen(port, '127.0.0.1', () => {
-    console.log(`Kanban: http://127.0.0.1:${port}`)
+    console.log(`Kanban${prodMode ? ' (prod)' : ''}: http://127.0.0.1:${port}`)
     console.log(`一次性配对码已写入: ${keyFile}`)
   })
 }
