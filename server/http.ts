@@ -167,7 +167,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         json(response, 200, { csrf }); return
       }
       if (!session || session.expires < Date.now() || !browsers.has(session.browserId)) throw new BoardError(401, 'session', '网页会话已失效，正在尝试恢复浏览器认证；若已撤销，请重新配对。')
-      if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers' || url.pathname === '/api/supervisor' || url.pathname === '/api/agents') {
+      if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers' || url.pathname === '/api/supervisor' || url.pathname === '/api/agents' || url.pathname === '/api/uploads/orphans') {
         const csrf = request.headers['x-kanban-csrf']
         if (typeof csrf !== 'string' || Buffer.byteLength(csrf) !== Buffer.byteLength(session.csrf) || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
@@ -239,8 +239,9 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       const codexQueue = url.pathname === '/api/codex/queue'
       const codexModels = /^\/api\/projects\/([^/]+)\/codex\/models$/.exec(url.pathname)
       const codexTask = /^\/api\/tasks\/([^/]+)\/codex\/runs$/.exec(url.pathname)
+      const codexPreview = /^\/api\/tasks\/([^/]+)\/codex\/prompt-preview$/.exec(url.pathname)
       const codexAction = /^\/api\/codex\/runs\/([a-f0-9-]{36})\/(stop|refresh|approval)$/.exec(url.pathname)
-      if (codexGlobalModels || codexQueue || codexModels || codexTask || codexAction) {
+      if (codexGlobalModels || codexQueue || codexModels || codexTask || codexPreview || codexAction) {
         if (!options.codex) throw new BoardError(503, 'codex_disabled', 'Codex 会话服务未启用。')
         if (codexQueue && request.method === 'GET') {
           json(response, 200, options.codex.queueSnapshot()); return
@@ -263,6 +264,11 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           if (!store.snapshot().tasks.some((task) => task.id === taskId)) throw new BoardError(404, 'task', '任务不存在。')
           if (request.method === 'GET') { json(response, 200, { runs: options.codex.list(taskId) }); return }
           if (request.method === 'POST') { json(response, 202, await options.codex.start(taskId, await readJson(request, 30_000))); return }
+        }
+        if (codexPreview) {
+          if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
+          const taskId = decodeURIComponent(codexPreview[1])
+          json(response, 200, await options.codex.previewPrompt(taskId, await readJson(request, 2_000))); return
         }
         if (codexAction && request.method === 'POST') {
           const body = await readJson(request, 2000)
@@ -332,6 +338,15 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         if ([...url.searchParams.keys()].some((key) => key !== 'taskId')) throw new BoardError(400, 'git_query', '差异查询参数无效。')
         const baseline = taskId !== null ? options.codex?.taskGitBaseline?.(taskId) : undefined
         json(response, 200, await projectGitOverview(project.path, baseline)); return
+      }
+      if (url.pathname === '/api/uploads/orphans' && options.attachments) {
+        if (request.method !== 'GET') throw new BoardError(405, 'method', '请求方法不支持。')
+        json(response, 200, await options.attachments.inspectOrphans(store.snapshot())); return
+      }
+      if (url.pathname === '/api/uploads/orphans/sweep' && options.attachments) {
+        if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
+        if (Object.keys(await readJson(request, 2_000)).length) throw new BoardError(400, 'sweep_input', '不接受额外参数。')
+        json(response, 200, await options.attachments.sweepOrphans(store.snapshot())); return
       }
       if (url.pathname === '/api/uploads' && request.method === 'POST' && options.attachments) {
         const name = url.searchParams.get('name') ?? ''

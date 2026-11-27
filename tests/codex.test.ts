@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { CodexService } from '../server/codex.ts'
+import { AttachmentStore } from '../server/attachments.ts'
 import { CodexRpc, type CodexConnector, type RpcMessage } from '../server/codex-rpc.ts'
 import { BoardStore } from '../server/store.ts'
 import { createBoardServer } from '../server/http.ts'
@@ -582,4 +583,49 @@ test('全局 /api/codex/models 支持无目录项目回退、缓存与强制刷�
     invalid.tasks[0].modelId = '   '
     assert.equal((await fetch(`${origin}/api/board`, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: invalid.revision, operationId: randomUUID(), board: invalid }) })).status, 400)
   } finally { server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done())); await f.close() }
+})
+
+
+test('Codex 执行上下文可选纳入人工评论与文本类附件，且提示词预览与实际发送完全一致', async () => {
+  const f = await fixture()
+  const attachments = await AttachmentStore.open(f.directory)
+  await f.service.close()
+  const service = await CodexService.open(f.directory, f.board, f.mock.connect, { attachments })
+  try {
+    async function* buf(data: Buffer) { yield data }
+    const noteFile = await attachments.save(buf(Buffer.from('接口字段约定：status=ok\n')), 'spec.md')
+    const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII=', 'base64')
+    const imgFile = await attachments.save(buf(pngBytes), 'ui.png')
+
+    await f.board.mutate(undefined, (board) => {
+      const task = board.tasks.find((entry) => entry.id === f.taskId)!
+      task.attachments = [noteFile, imgFile]
+      task.activity.push(
+        { id: randomUUID(), kind: 'comment', text: '人工补充：请兼容空列表场景', createdAt: Date.now() },
+        { id: randomUUID(), kind: 'comment', text: 'Agent 内部备注不应自动混入', createdAt: Date.now(), source: { kind: 'agent', id: 'a1', label: 'bot' } },
+      )
+    })
+
+    const preview = await service.previewPrompt(f.taskId, { includeComments: true, includeTextAttachments: true })
+    assert.equal(preview.includedComments, 1)
+    assert.deepEqual(preview.includedAttachments, ['spec.md'])
+    assert.equal(preview.skippedAttachments.length, 1)
+    assert.match(preview.prompt, /人工补充：请兼容空列表场景/)
+    assert.equal(preview.prompt.includes('Agent 内部备注不应自动混入'), false)
+    assert.match(preview.prompt, /接口字段约定：status=ok/)
+    assert.match(preview.prompt, /ui\.png/)
+
+    const taskVersion = f.board.snapshot().tasks.find((entry) => entry.id === f.taskId)!.version!
+    const started = await service.start(f.taskId, f.args({
+      expectedVersion: taskVersion,
+      includeComments: true,
+      includeTextAttachments: true,
+    }))
+    await waitFor(service, f.taskId, (run) => run.id === started.id && run.status === 'completed')
+    const finalRun = service.list(f.taskId).find((run) => run.id === started.id)!
+    assert.equal(finalRun.prompt, preview.prompt)
+  } finally {
+    await service.close()
+    await f.close()
+  }
 })

@@ -33,6 +33,14 @@ export interface CodexStart {
   fullAccessConfirmed: boolean
   parentRunId?: string
   message?: string
+  includeComments?: boolean
+  includeTextAttachments?: boolean
+}
+export interface CodexPromptPreview {
+  prompt: string
+  includedComments: number
+  includedAttachments: string[]
+  skippedAttachments: string[]
 }
 export interface CodexRun {
   id: string

@@ -1,10 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronDown, Copy, Play, RefreshCw, ShieldAlert, Square, Terminal } from 'lucide-react'
+import { ChevronDown, Copy, Eye, Play, RefreshCw, ShieldAlert, Square, Terminal } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
 import { isSseLive, onServerEvent } from './sse'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
-import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexRun, type CodexRunStatus, type CodexStart } from './codex-types'
+import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexPromptPreview, type CodexRun, type CodexRunStatus, type CodexStart } from './codex-types'
 
 export interface CodexStatusSummary {
   count: number
@@ -47,6 +47,12 @@ export function CodexPanel({
   const [approval, setApproval] = useState<CodexApproval>('never')
   const [fullAccess, setFullAccess] = useState(false)
   const [continuing, setContinuing] = useState(false)
+  const [includeComments, setIncludeComments] = useState(false)
+  const [includeTextAttachments, setIncludeTextAttachments] = useState(false)
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [previewData, setPreviewData] = useState<CodexPromptPreview | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewError, setPreviewError] = useState('')
   const [message, setMessage] = useState('')
   const [attempt, setAttempt] = useState<CodexStart>()
   const [busy, setBusy] = useState(false)
@@ -125,6 +131,24 @@ export function CodexPanel({
     catch (error) { if (mounted.current) setError(error instanceof Error ? error.message : 'Codex 操作失败。') }
     finally { writing.current = false; if (mounted.current) setBusy(false) }
   }
+  const humanCommentCount = task.activity.filter((ev) => ev.kind === 'comment' && ev.source?.kind !== 'agent').length
+  const textAttachmentCount = (task.attachments ?? []).filter((file) => /\.(txt|md|log|csv|json)$/i.test(file.name)).length
+
+  useEffect(() => {
+    if (!previewOpen || continuing) return
+    let active = true
+    setPreviewLoading(true)
+    setPreviewError('')
+    void serviceRequest(`/api/tasks/${encodeURIComponent(task.id)}/codex/prompt-preview`, 'POST', {
+      includeComments,
+      includeTextAttachments,
+    })
+      .then((value) => { if (active) setPreviewData(value as CodexPromptPreview) })
+      .catch((err) => { if (active) setPreviewError(err instanceof Error ? err.message : '无法加载提示词预览。') })
+      .finally(() => { if (active) setPreviewLoading(false) })
+    return () => { active = false }
+  }, [previewOpen, continuing, task.id, task.version, includeComments, includeTextAttachments])
+
   const start = () => perform(async () => {
     const body: CodexStart = attempt ?? {
       operationId: crypto.randomUUID(), expectedVersion: task.version ?? 1,
@@ -133,7 +157,12 @@ export function CodexPanel({
       permission: continuing && current ? current.requested.permission : permission,
       approval: continuing && current ? current.requested.approval : approval,
       fullAccessConfirmed: fullAccess,
-      ...(continuing && current ? { parentRunId: current.id, message: message.trim() } : {}),
+      ...(continuing && current
+        ? { parentRunId: current.id, message: message.trim() }
+        : {
+          ...(includeComments ? { includeComments: true } : {}),
+          ...(includeTextAttachments ? { includeTextAttachments: true } : {}),
+        }),
     }
     setAttempt(body)
     try {
@@ -250,6 +279,57 @@ export function CodexPanel({
                     <ChevronDown size={14} />
                   </div>
                 </label>
+              </div>
+            )}
+
+            {!continuing && (
+              <div className="codex-context-box">
+                <div className="codex-context-checks">
+                  <label className="codex-check">
+                    <input
+                      type="checkbox"
+                      checked={includeComments}
+                      disabled={humanCommentCount === 0}
+                      onChange={(event) => setIncludeComments(event.target.checked)}
+                    />
+                    <span>附带最近人工评论（{humanCommentCount} 条）</span>
+                  </label>
+                  <label className="codex-check">
+                    <input
+                      type="checkbox"
+                      checked={includeTextAttachments}
+                      disabled={textAttachmentCount === 0}
+                      onChange={(event) => setIncludeTextAttachments(event.target.checked)}
+                    />
+                    <span>附带文本类附件正文（{textAttachmentCount} 个，限 UTF-8 文本）</span>
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className="text-button inline-tool-btn codex-preview-toggle"
+                  onClick={() => setPreviewOpen((open) => !open)}
+                >
+                  <Eye size={12} />
+                  {previewOpen ? '收起提示词预览' : '预览发送给 Codex 的完整提示词'}
+                </button>
+                {previewOpen && (
+                  <div className="codex-prompt-preview">
+                    {previewLoading && <p className="field-caption">正在生成提示词预览…</p>}
+                    {previewError && <p className="form-error">{previewError}</p>}
+                    {!previewLoading && previewData && (
+                      <>
+                        <div className="codex-preview-meta">
+                          <span>已附带评论：{previewData.includedComments} 条</span>
+                          <span>已附带附件：{previewData.includedAttachments.length} 个</span>
+                          {previewData.skippedAttachments.length > 0 && (
+                            <span>未附带：{previewData.skippedAttachments.join('、')}</span>
+                          )}
+                        </div>
+                        <pre className="codex-prompt-preview-pre">{previewData.prompt}</pre>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

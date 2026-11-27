@@ -1,9 +1,26 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { extname, join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ATTACHMENT_EXTENSIONS, MAX_ATTACHMENT_BYTES, type Attachment, type BoardData } from '../src/data.ts'
 import { BoardError } from './store.ts'
+
+export const DEFAULT_ORPHAN_GRACE_MS = 24 * 3_600_000
+export const TEXT_ATTACHMENT_EXTENSIONS = ['.txt', '.md', '.log', '.csv', '.json'] as const
+
+export interface OrphanAttachmentsReport {
+  totalOrphans: number
+  eligibleCount: number
+  eligibleBytes: number
+  protectedCount: number
+  graceHours: number
+}
+
+export interface OrphanSweepResult {
+  removedCount: number
+  freedBytes: number
+  remainingOrphans: number
+}
 
 const mimeTypes: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf' }
 const isId = (id: string) => /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)
@@ -114,5 +131,96 @@ export class AttachmentStore {
     response.once('close', () => stream.destroy())
     stream.once('error', () => response.destroy())
     stream.pipe(response)
+  }
+
+  async readTextExcerpt(id: string, maxBytes = 16 * 1024): Promise<{ text: string; truncated: boolean } | null> {
+    const attachment = await this.metadata(id)
+    const ext = extname(attachment.name).toLowerCase()
+    if (!TEXT_ATTACHMENT_EXTENSIONS.includes(ext as (typeof TEXT_ATTACHMENT_EXTENSIONS)[number])) return null
+    const file = await open(join(this.directory, `${id}.bin`), 'r')
+    try {
+      const length = Math.min(attachment.size, maxBytes)
+      const buffer = Buffer.alloc(length)
+      const { bytesRead } = await file.read(buffer, 0, length, 0)
+      const slice = buffer.subarray(0, bytesRead)
+      if (slice.includes(0)) return null
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(slice, { stream: attachment.size > maxBytes })
+        return { text, truncated: attachment.size > maxBytes }
+      } catch {
+        return null
+      }
+    } finally {
+      await file.close()
+    }
+  }
+
+  private async scanOrphans(board: BoardData, graceMs = DEFAULT_ORPHAN_GRACE_MS, now = Date.now()) {
+    const referenced = new Set<string>()
+    for (const task of [...board.tasks, ...(board.trashedTasks ?? [])]) {
+      for (const attachment of task.attachments ?? []) referenced.add(attachment.id)
+    }
+    const entries = await readdir(this.directory).catch(() => [] as string[])
+    const ids = new Set<string>()
+    for (const name of entries) {
+      const match = /^([a-f0-9-]{36})\.(bin|json)$/i.exec(name)
+      if (match && isId(match[1]) && !referenced.has(match[1])) ids.add(match[1])
+    }
+    const eligible: Array<{ id: string; bytes: number }> = []
+    let protectedCount = 0
+    for (const id of ids) {
+      const binPath = join(this.directory, `${id}.bin`)
+      const jsonPath = join(this.directory, `${id}.json`)
+      let createdAt = 0
+      let bytes = 0
+      try {
+        const meta = JSON.parse(await readFile(jsonPath, 'utf8')) as Partial<Attachment>
+        if (typeof meta.createdAt === 'number' && Number.isFinite(meta.createdAt)) createdAt = meta.createdAt
+      } catch { /* 回退到文件 mtime */ }
+      const binInfo = await stat(binPath).catch(() => undefined)
+      const jsonInfo = await stat(jsonPath).catch(() => undefined)
+      if (binInfo) {
+        bytes += binInfo.size
+        if (!createdAt) createdAt = binInfo.mtimeMs
+      }
+      if (jsonInfo) {
+        bytes += jsonInfo.size
+        if (!createdAt) createdAt = jsonInfo.mtimeMs
+      }
+      if (now - createdAt >= graceMs) eligible.push({ id, bytes })
+      else protectedCount += 1
+    }
+    return { totalOrphans: ids.size, eligible, protectedCount }
+  }
+
+  async inspectOrphans(board: BoardData, graceMs = DEFAULT_ORPHAN_GRACE_MS, now = Date.now()): Promise<OrphanAttachmentsReport> {
+    const scanned = await this.scanOrphans(board, graceMs, now)
+    return {
+      totalOrphans: scanned.totalOrphans,
+      eligibleCount: scanned.eligible.length,
+      eligibleBytes: scanned.eligible.reduce((sum, item) => sum + item.bytes, 0),
+      protectedCount: scanned.protectedCount,
+      graceHours: Math.max(0, Math.round(graceMs / 3_600_000)),
+    }
+  }
+
+  async sweepOrphans(board: BoardData, graceMs = DEFAULT_ORPHAN_GRACE_MS, now = Date.now()): Promise<OrphanSweepResult> {
+    const scanned = await this.scanOrphans(board, graceMs, now)
+    let removedCount = 0
+    let freedBytes = 0
+    for (const item of scanned.eligible) {
+      for (const ext of ['.bin', '.json']) {
+        await unlink(join(this.directory, `${item.id}${ext}`)).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error
+        })
+      }
+      removedCount += 1
+      freedBytes += item.bytes
+    }
+    return {
+      removedCount,
+      freedBytes,
+      remainingOrphans: scanned.protectedCount,
+    }
   }
 }

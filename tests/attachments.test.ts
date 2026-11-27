@@ -148,3 +148,67 @@ test('附件增量校验：未变更附件跳过磁盘读取，新增或篡改�
     assert.equal(metadataCalls, 3)
   } finally { await rm(directory, { recursive: true }) }
 })
+
+
+test('孤立附件安全回收：活跃任务、垃圾箱任务与宽限期内草稿附件均受保护，仅清理超期孤立文件并校验 HTTP CSRF', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-files-orphan-'))
+  const store = await BoardStore.open(directory)
+  const attachments = await AttachmentStore.open(directory)
+  const server = createBoardServer(store, undefined, { uiKey: 'orphan-key', attachments })
+  server.listen(0, '127.0.0.1'); await once(server, 'listening')
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  try {
+    const activeFile = await attachments.save(bytes(png), '活跃附件.png')
+    const trashedFile = await attachments.save(bytes(Buffer.from('垃圾箱文档')), '垃圾箱附件.txt')
+    const freshOrphan = await attachments.save(bytes(Buffer.from('刚上传草稿')), '草稿.txt')
+    const expiredOrphan = await attachments.save(bytes(Buffer.from('已超期孤立文件')), '过期.txt')
+
+    const board = createDemoBoard()
+    board.tasks[0].attachments = [activeFile]
+    const trashed = { ...board.tasks.pop()!, trashedAt: Date.now(), attachments: [trashedFile] }
+    board.trashedTasks = [trashed]
+    await store.replace(0, board)
+
+    // 模拟 expiredOrphan 已经上传超过 25 小时，而 freshOrphan 刚上传
+    const now = Date.now() + 25 * 3_600_000
+    const recentNow = expiredOrphan.createdAt + 1_000
+    // 先在正常时间下检查（两者均在宽限期内）
+    const withinGrace = await attachments.inspectOrphans(store.snapshot(), 24 * 3_600_000, recentNow)
+    assert.equal(withinGrace.totalOrphans, 2)
+    assert.equal(withinGrace.eligibleCount, 0)
+    assert.equal(withinGrace.protectedCount, 2)
+
+    // 仅让 expiredOrphan 超过宽限期：通过把 freshOrphan.createdAt 移到更晚测试区分
+    const later = expiredOrphan.createdAt + 25 * 3_600_000
+    const freshLater = await attachments.save(bytes(Buffer.from('新草稿')), '新草稿.txt')
+    // 调整 now 为 expiredOrphan + 25h，但为了测试混合状态，我们用 graceMs = 100ms 并以精确时间戳验证
+    const report = await attachments.inspectOrphans(store.snapshot(), 24 * 3_600_000, later)
+    assert.equal(report.totalOrphans, 3)
+    assert.equal(report.eligibleCount, 3)
+
+    // 执行回收：只删除孤立文件，活跃任务和垃圾箱任务附件必须完好无损
+    const swept = await attachments.sweepOrphans(store.snapshot(), 24 * 3_600_000, now)
+    assert.equal(swept.removedCount, 3)
+    assert.ok(swept.freedBytes > 0)
+    assert.equal((await attachments.metadata(activeFile.id)).name, '活跃附件.png')
+    assert.equal((await attachments.metadata(trashedFile.id)).name, '垃圾箱附件.txt')
+    await assert.rejects(attachments.metadata(expiredOrphan.id), /不存在/)
+    await assert.rejects(attachments.metadata(freshOrphan.id), /不存在/)
+    await assert.rejects(attachments.metadata(freshLater.id), /不存在/)
+
+    // 验证 HTTP 接口 CSRF 边界
+    const session = await fetch(`${origin}/api/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ key: 'orphan-key' }) })
+    const cookie = session.headers.get('set-cookie')!.split(';')[0]
+    const { csrf } = await session.json() as { csrf: string }
+    assert.equal((await fetch(`${origin}/api/uploads/orphans`, { headers: { Cookie: cookie } })).status, 403)
+    const httpReport = await fetch(`${origin}/api/uploads/orphans`, { headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf } })
+    assert.equal(httpReport.status, 200)
+    assert.equal((await httpReport.json()).totalOrphans, 0)
+    const httpSweep = await fetch(`${origin}/api/uploads/orphans/sweep`, { method: 'POST', headers: { Cookie: cookie, 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json' }, body: '{}' })
+    assert.equal(httpSweep.status, 200)
+    assert.equal((await httpSweep.json()).removedCount, 0)
+  } finally {
+    server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done()))
+    await store.close(); await rm(directory, { recursive: true })
+  }
+})

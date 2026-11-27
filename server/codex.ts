@@ -5,10 +5,11 @@ import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
 import { samePath, writeJsonAtomic } from './fs-atomic.ts'
 import { captureGitBaseline } from './git.ts'
+import type { AttachmentStore } from './attachments.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
-import type { CodexModel, CodexQueueSnapshot, CodexRun, CodexStart } from '../src/codex-types.ts'
+import type { CodexModel, CodexPromptPreview, CodexQueueSnapshot, CodexRun, CodexStart } from '../src/codex-types.ts'
 import type { GitBaseline } from '../src/git-types.ts'
-import { EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS, taskProject, type BoardData } from '../src/data.ts'
+import { EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS, taskProject, type BoardData, type Task } from '../src/data.ts'
 
 const reasoningEffortSchema = z.string().trim().min(1).max(100)
 export const codexStartSchema = z.object({
@@ -16,6 +17,12 @@ export const codexStartSchema = z.object({
   permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']), approval: z.enum(['never', 'on-request']),
   fullAccessConfirmed: z.boolean(), parentRunId: z.uuid().optional(), message: z.string().trim().min(1).max(10_000).optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
+  includeComments: z.boolean().optional(),
+  includeTextAttachments: z.boolean().optional(),
+}).strict()
+export const codexPromptPreviewSchema = z.object({
+  includeComments: z.boolean().optional(),
+  includeTextAttachments: z.boolean().optional(),
 }).strict()
 const active = (run: CodexRun) => ['starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
 const terminal = (run: CodexRun) => ['completed', 'failed', 'interrupted'].includes(run.status)
@@ -51,9 +58,10 @@ export class CodexService {
   private maxConcurrent: number
   private cooldownMs: number
   private maxStoredRuns: number
+  private attachments?: AttachmentStore
   private onRunFinished?: (run: CodexRun) => void
   private changeListeners = new Set<(event: { taskId?: string; runId?: string; status?: string }) => void>()
-  private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number, maxStoredRuns: number) {
+  private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number, maxStoredRuns: number, attachments?: AttachmentStore) {
     this.directory = directory
     this.runsDirectory = join(directory, 'runs')
     this.board = board
@@ -61,6 +69,7 @@ export class CodexService {
     this.maxConcurrent = maxConcurrent
     this.cooldownMs = cooldownMs
     this.maxStoredRuns = maxStoredRuns
+    this.attachments = attachments
   }
 
   onChanged(listener: (event: { taskId?: string; runId?: string; status?: string }) => void): () => void {
@@ -89,7 +98,7 @@ export class CodexService {
     directory: string,
     board: BoardStore,
     connect: CodexConnector = CodexRpc.connect,
-    options: { maxConcurrent?: number; cooldownMs?: number; maxStoredRuns?: number } = {},
+    options: { maxConcurrent?: number; cooldownMs?: number; maxStoredRuns?: number; attachments?: AttachmentStore } = {},
   ) {
     const service = new CodexService(
       join(directory, 'codex-runs'),
@@ -98,6 +107,7 @@ export class CodexService {
       options.maxConcurrent ?? MAX_IN_PROGRESS_TASKS,
       options.cooldownMs ?? EXECUTION_COOLDOWN_MS,
       Math.max(1, options.maxStoredRuns ?? DEFAULT_MAX_STORED_RUNS),
+      options.attachments,
     )
     await mkdir(service.runsDirectory, { recursive: true })
     const loaded = new Map<string, StoredRun>()
@@ -503,6 +513,98 @@ export class CodexService {
     return canonical
   }
 
+  private async buildInitialPrompt(
+    task: Task,
+    cwd: string,
+    options: { includeComments?: boolean; includeTextAttachments?: boolean } = {},
+  ): Promise<CodexPromptPreview> {
+    const parts: string[] = [
+      `请处理 Kanban 任务 ${task.id}：${task.title}`,
+      `项目目录：${cwd}`,
+      '\n任务需求：',
+      task.description || '未填写。',
+      '\n验收条件：',
+      ...task.checklist.map((item, index) => `${index + 1}. ${item.text}`),
+    ]
+
+    let includedComments = 0
+    if (options.includeComments) {
+      const humanComments = task.activity
+        .filter((ev) => ev.kind === 'comment' && ev.source?.kind !== 'agent')
+        .slice(-10)
+      if (humanComments.length > 0) {
+        const lines: string[] = []
+        let used = 0
+        const maxChars = 6_000
+        for (const comment of humanComments) {
+          const entry = `- [${new Date(comment.createdAt).toLocaleString('zh-CN')}] ${comment.text.trim()}`
+          if (used + entry.length > maxChars && lines.length > 0) break
+          lines.push(entry.slice(0, maxChars - used))
+          used += entry.length
+          includedComments += 1
+        }
+        parts.push('\n补充评论（人工最新留言）：', ...lines)
+      }
+    }
+
+    const includedAttachments: string[] = []
+    const skippedAttachments: string[] = []
+    if (options.includeTextAttachments && task.attachments?.length && this.attachments) {
+      const blocks: string[] = []
+      let totalChars = 0
+      const maxTotalChars = 32_000
+      for (const file of task.attachments) {
+        if (totalChars >= maxTotalChars) {
+          skippedAttachments.push(`${file.name}（超出总字数上限）`)
+          continue
+        }
+        try {
+          const excerpt = await this.attachments.readTextExcerpt(file.id, Math.min(16 * 1024, maxTotalChars - totalChars))
+          if (!excerpt) {
+            skippedAttachments.push(`${file.name}（非 UTF-8 文本类附件）`)
+            continue
+          }
+          includedAttachments.push(file.name)
+          blocks.push(`--- 附件：${file.name}${excerpt.truncated ? '（已截断）' : ''} ---\n${excerpt.text}`)
+          totalChars += excerpt.text.length
+        } catch {
+          skippedAttachments.push(`${file.name}（无法读取）`)
+        }
+      }
+      if (blocks.length > 0) {
+        parts.push('\n文本类附件正文（已按人工勾选附带）：', ...blocks)
+      }
+    }
+
+    parts.push('\n执行边界：仅围绕当前任务需求与验收条件开展工作，遵守所在项目自身的代码规范与约定。不要修改看板的原始需求、验收条件或执行权限，不要代替人工审查/验收或将任务标记为已完成。未经用户明确说明，不要执行 Git 提交、推送等操作。完成后简要说明改动内容、验证结果与剩余问题。')
+
+    if (task.attachments?.length) {
+      if (!options.includeTextAttachments) {
+        parts.push('\n本任务有附件，本次未自动传入文件正文；若需求依赖附件，请先向用户索取，不能假装已读取。')
+      } else if (skippedAttachments.length > 0) {
+        parts.push(`\n以下附件未传入正文（非文本或超限），请勿假装已读取：${skippedAttachments.join('、')}。`)
+      }
+    }
+
+    return {
+      prompt: parts.filter(Boolean).join('\n'),
+      includedComments,
+      includedAttachments,
+      skippedAttachments,
+    }
+  }
+
+  async previewPrompt(taskId: string, input: unknown): Promise<CodexPromptPreview> {
+    const parsed = codexPromptPreviewSchema.safeParse(input ?? {})
+    if (!parsed.success) throw new BoardError(400, 'codex_preview', '提示词预览参数无效。')
+    const board = this.board.snapshot()
+    const task = board.tasks.find((entry) => entry.id === taskId)
+    if (!task) throw new BoardError(404, 'task', '任务不存在。')
+    const project = taskProject(task, board.projects)
+    const cwd = project?.path || '（尚未设置项目目录）'
+    return this.buildInitialPrompt(task, cwd, parsed.data)
+  }
+
   async start(taskId: string, input: unknown): Promise<CodexRun> {
     const parsed = codexStartSchema.safeParse(input)
     if (!parsed.success) throw new BoardError(400, 'codex_input', '执行参数无效，请刷新任务后重试。')
@@ -534,12 +636,12 @@ export class CodexService {
         if (!model?.supportedReasoningEfforts?.some((option) => option.reasoningEffort === args.reasoningEffort)) throw new BoardError(400, 'codex_effort', '所选模型不支持该思考强度，请刷新模型后重新选择。')
       }
       if (!!parent !== !!args.message) throw new BoardError(400, 'codex_message', '继续会话需要补充消息；首次执行使用任务需求快照。')
-      const prompt = parent ? args.message! : [
-        `请处理 Kanban 任务 ${task.id}：${task.title}`, `项目目录：${cwd}`, '\n任务需求：', task.description || '未填写。',
-        '\n验收条件：', ...task.checklist.map((item, index) => `${index + 1}. ${item.text}`),
-        '\n执行边界：仅围绕当前任务需求与验收条件开展工作，遵守所在项目自身的代码规范与约定。不要修改看板的原始需求、验收条件或执行权限，不要代替人工审查/验收或将任务标记为已完成。未经用户明确说明，不要执行 Git 提交、推送等操作。完成后简要说明改动内容、验证结果与剩余问题。',
-        task.attachments?.length ? '\n本任务有附件，本次未自动传入文件正文；若需求依赖附件，请先向用户索取，不能假装已读取。' : '',
-      ].filter(Boolean).join('\n')
+      const prompt = parent
+        ? args.message!
+        : (await this.buildInitialPrompt(task, cwd, {
+          includeComments: args.includeComments,
+          includeTextAttachments: args.includeTextAttachments,
+        })).prompt
       const now = Date.now()
       const isAlreadyInProgress = task.status === 'in_progress'
       const slot = this.evaluateSlot(board, taskId, cwd, isAlreadyInProgress, now)

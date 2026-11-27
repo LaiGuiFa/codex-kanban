@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   ArrowLeft,
   ChevronDown,
   Folder,
+  HardDrive,
   ListChecks,
   Paperclip,
   RotateCcw,
@@ -11,9 +12,24 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { serviceRequest } from '../api'
 import { modelLabel, STATUSES, taskProject, type Project, type TrashedTask } from '../data'
 import type { CodexModel } from '../codex-types'
 import { ProjectDot, relativeTime, STATUS_ICONS, UrgencyMark } from './ui'
+
+interface OrphanReport {
+  totalOrphans: number
+  eligibleCount: number
+  eligibleBytes: number
+  protectedCount: number
+  graceHours: number
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+}
 
 export function TrashView({
   tasks,
@@ -38,6 +54,35 @@ export function TrashView({
   const [trashProject, setTrashProject] = useState('all')
   const [confirmPurgeId, setConfirmPurgeId] = useState<string | null>(null)
   const [confirmEmpty, setConfirmEmpty] = useState(false)
+  const [orphans, setOrphans] = useState<OrphanReport | null>(null)
+  const [orphanBusy, setOrphanBusy] = useState(false)
+  const [confirmSweep, setConfirmSweep] = useState(false)
+  const [sweepNotice, setSweepNotice] = useState('')
+
+  const loadOrphans = () => {
+    void serviceRequest('/api/uploads/orphans')
+      .then((value) => setOrphans(value as OrphanReport))
+      .catch(() => {})
+  }
+
+  useEffect(() => {
+    loadOrphans()
+  }, [tasks.length])
+
+  const sweepOrphans = async () => {
+    setOrphanBusy(true)
+    setSweepNotice('')
+    try {
+      const result = await serviceRequest('/api/uploads/orphans/sweep', 'POST', {}) as { removedCount: number; freedBytes: number; remainingOrphans: number }
+      setSweepNotice(result.removedCount > 0 ? `已清理 ${result.removedCount} 个孤立附件，释放 ${formatBytes(result.freedBytes)}。` : '当前没有超过宽限期的孤立附件可清理。')
+      setConfirmSweep(false)
+      loadOrphans()
+    } catch (error) {
+      setSweepNotice(error instanceof Error ? error.message : '孤立附件清理失败。')
+    } finally {
+      setOrphanBusy(false)
+    }
+  }
 
   const needle = trashQuery.trim().toLowerCase()
   const visible = tasks
@@ -102,6 +147,37 @@ export function TrashView({
           )}
         </div>
       </section>
+
+      {orphans && (orphans.totalOrphans > 0 || sweepNotice) && (
+        <section className="orphan-cleanup-bar" aria-label="孤立附件回收">
+          <div className="orphan-cleanup-info">
+            <HardDrive size={14} />
+            <span>
+              <strong>孤立附件存储：</strong>
+              可清理 <strong>{orphans.eligibleCount}</strong> 个（{formatBytes(orphans.eligibleBytes)}，超过 {orphans.graceHours} 小时未关联任何活跃/垃圾箱任务）
+              {orphans.protectedCount > 0 && `；另有 ${orphans.protectedCount} 个近期上传文件处于宽限保护期`}
+            </span>
+            {sweepNotice && <span className="orphan-sweep-notice" role="status">{sweepNotice}</span>}
+          </div>
+          <div className="orphan-cleanup-actions">
+            {orphans.eligibleCount > 0 && (
+              confirmSweep ? (
+                <div className="trash-inline-confirm" role="alert">
+                  <span>永久删除 {orphans.eligibleCount} 个过期孤立文件？</span>
+                  <button type="button" className="button secondary compact-btn" onClick={() => setConfirmSweep(false)}>取消</button>
+                  <button type="button" className="button danger compact-btn" disabled={disabled || orphanBusy} onClick={() => void sweepOrphans()}>
+                    确认清理
+                  </button>
+                </div>
+              ) : (
+                <button type="button" className="button secondary compact-btn" disabled={disabled || orphanBusy} onClick={() => setConfirmSweep(true)}>
+                  <Trash2 size={13} />清理过期孤立附件
+                </button>
+              )
+            )}
+          </div>
+        </section>
+      )}
 
       <section className="board-panel trash-panel" aria-label="垃圾箱任务列表">
         {tasks.length > 0 && (

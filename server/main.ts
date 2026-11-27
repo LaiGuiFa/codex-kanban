@@ -43,7 +43,7 @@ async function start() {
   const store = await BoardStore.open(directory)
   const agents = await AgentRegistry.open(directory)
   const attachments = await AttachmentStore.open(directory)
-  const codex = await CodexService.open(directory, store)
+  const codex = await CodexService.open(directory, store, undefined, { attachments })
   const supervisor = await SupervisorService.open(directory, store, { codex })
   const browsers = await BrowserRegistry.open(directory)
   const oneTimeKey = await OneTimeKeyStore.create(keyFile)
