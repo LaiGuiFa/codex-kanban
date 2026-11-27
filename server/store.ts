@@ -1,7 +1,8 @@
-import { link, mkdir, open, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, readFile, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createDemoBoard, isTaskProjectLocked, MAX_IN_PROGRESS_TASKS, taskProject, validateBoard, type BoardData } from '../src/data.ts'
+import { writeJsonAtomic } from './fs-atomic.ts'
 
 export const HUMAN_BOARD_REQUEST_LIMIT = 5_000_000
 const HUMAN_SAVE_ENVELOPE_RESERVE = 64
@@ -143,14 +144,7 @@ export class BoardStore {
           throw new BoardError(413, 'board_capacity', '台账容量已接近人工保存上限，已拒绝本次写入；请先清理或归档旧任务后再试。')
         }
       }
-      const temporary = join(this.directory, `board-${randomUUID()}.tmp`)
-      try {
-        const file = await open(temporary, 'wx')
-        try { await file.writeFile(JSON.stringify(next, null, 2)); await file.sync() } finally { await file.close() }
-        await rename(temporary, join(this.directory, 'board.json'))
-      } finally {
-        await unlink(temporary).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
-      }
+      await writeJsonAtomic(join(this.directory, 'board.json'), next)
       this.data = next
       const nextSnapshot = this.snapshot()
       for (const listener of this.listeners) {

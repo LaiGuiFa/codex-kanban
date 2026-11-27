@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readdir, readFile, realpath, rename, stat, unlink } from 'node:fs/promises'
-import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
+import { mkdir, readdir, readFile, realpath, stat, unlink } from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
+import { isPathInside, samePath, writeJsonAtomic, writeTextAtomic } from './fs-atomic.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
 import type { CodexService } from './codex.ts'
 import { projectGitOverview, projectGitPatch } from './git.ts'
@@ -44,15 +45,9 @@ const CONTEXT_TASKS_DIR_NAME = 'tasks'
 const CONTEXT_SUMMARY_REL = `${CONTEXT_DIR_NAME}/board-summary.json`
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9._-]+$/
 
-const samePath = (a: string, b: string) =>
-  process.platform === 'win32' ? normalize(a).toLowerCase() === normalize(b).toLowerCase() : normalize(a) === normalize(b)
 const messageText = (error: unknown) => (error instanceof Error ? error.message.slice(0, 2000) : '主管服务操作失败。')
 const statusLabel = (status: Status) => STATUSES.find((entry) => entry.id === status)?.label ?? status
 const shortSha256 = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 8)
-const isPathInside = (parentDir: string, targetPath: string) => {
-  const rel = relative(resolve(parentDir), resolve(targetPath))
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
-}
 
 function safeTaskFileName(taskId: string, usedNames: Set<string>): string {
   const normalizedKey = (name: string) => (process.platform === 'win32' ? name.toLowerCase() : name)
@@ -67,24 +62,6 @@ function safeTaskFileName(taskId: string, usedNames: Set<string>): string {
   const hashed = `task-${createHash('sha256').update(taskId).digest('hex').slice(0, 16)}.json`
   usedNames.add(normalizedKey(hashed))
   return hashed
-}
-
-async function writeJsonAtomic(filePath: string, payload: string): Promise<void> {
-  const temporary = `${filePath}.${randomUUID()}.tmp`
-  try {
-    const file = await open(temporary, 'wx', 0o600)
-    try {
-      await file.writeFile(payload, 'utf8')
-      await file.sync()
-    } finally {
-      await file.close()
-    }
-    await rename(temporary, filePath)
-  } finally {
-    await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error
-    })
-  }
 }
 
 const promptShortcutSchema = z.object({
@@ -382,14 +359,7 @@ export class SupervisorService {
   private persist(): Promise<void> {
     const snapshot = structuredClone(this.state)
     const result = this.saveQueue.then(async () => {
-      const temporary = join(this.directory, `${randomUUID()}.tmp`)
-      try {
-        const file = await open(temporary, 'wx', 0o600)
-        try { await file.writeFile(JSON.stringify(snapshot, null, 2)); await file.sync() } finally { await file.close() }
-        await rename(temporary, join(this.directory, 'state.json'))
-      } finally {
-        await unlink(temporary).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
-      }
+      await writeJsonAtomic(join(this.directory, 'state.json'), snapshot)
     })
     this.saveQueue = result.catch(() => undefined)
     return result
@@ -1411,7 +1381,7 @@ export class SupervisorService {
       const serialized = JSON.stringify(record.body, null, 2)
       const hash = shortSha256(serialized)
       if (!existingTaskFiles.has(record.fileName) || this.lastSyncedTaskHashes.get(record.fileName) !== hash) {
-        await writeJsonAtomic(targetPath, serialized)
+        await writeTextAtomic(targetPath, serialized)
         this.lastSyncedTaskHashes.set(record.fileName, hash)
       }
     }
@@ -1435,7 +1405,7 @@ export class SupervisorService {
     }, null, 2)
     const summaryHash = shortSha256(summarySerialized)
     if (!summaryExists || this.lastSyncedSummaryHash !== summaryHash) {
-      await writeJsonAtomic(summaryPath, summarySerialized)
+      await writeTextAtomic(summaryPath, summarySerialized)
       this.lastSyncedSummaryHash = summaryHash
     }
 

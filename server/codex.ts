@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import { mkdir, readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
-import { realpath, stat } from 'node:fs/promises'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
+import { samePath, writeJsonAtomic } from './fs-atomic.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
 import type { CodexModel, CodexQueueSnapshot, CodexRun, CodexStart } from '../src/codex-types.ts'
 import { EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS, taskProject, type BoardData } from '../src/data.ts'
@@ -16,7 +16,6 @@ export const codexStartSchema = z.object({
   reasoningEffort: reasoningEffortSchema.optional(),
 }).strict()
 const active = (run: CodexRun) => ['starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
-const samePath = (a: string, b: string) => process.platform === 'win32' ? normalize(a).toLowerCase() === normalize(b).toLowerCase() : normalize(a) === normalize(b)
 const messageText = (error: unknown) => error instanceof Error ? error.message.slice(0, 2000) : 'Codex 操作失败。'
 const MAX_OUTPUT = 64_000
 const MODEL_CACHE_TTL = 5 * 60_000
@@ -109,13 +108,8 @@ export class CodexService {
   }
   private async save(run: StoredRun) {
     const records = [...this.runs.values()].filter((entry) => entry.id !== run.id).concat(run)
-    const temporary = join(this.directory, `${randomUUID()}.tmp`)
-    try {
-      const file = await open(temporary, 'wx', 0o600)
-      try { await file.writeFile(JSON.stringify(records)); await file.sync() } finally { await file.close() }
-      await rename(temporary, join(this.directory, 'runs.json'))
-      this.runs.set(run.id, run)
-    } finally { await unlink(temporary).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error }) }
+    await writeJsonAtomic(join(this.directory, 'runs.json'), records, { pretty: false })
+    this.runs.set(run.id, run)
   }
   private get(id: string) {
     const run = this.runs.get(id)

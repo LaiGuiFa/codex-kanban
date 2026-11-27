@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { open, readFile, rename, unlink } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
+import { writeJsonAtomic } from './fs-atomic.ts'
 import { hasTaskId, isValidModelId, taskProject, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
 import type { AttachmentStore } from './attachments.ts'
 
@@ -68,21 +69,7 @@ export class AgentRegistry {
       const next = structuredClone(this.entries)
       const changed = change(next)
       if (changed === false) return false
-      const temporary = `${this.file}.${randomUUID()}.tmp`
-      try {
-        const file = await open(temporary, 'wx', 0o600)
-        try {
-          await file.writeFile(JSON.stringify(next, null, 2), 'utf8')
-          await file.sync()
-        } finally {
-          await file.close()
-        }
-        await rename(temporary, this.file)
-      } finally {
-        await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== 'ENOENT') throw error
-        })
-      }
+      await writeJsonAtomic(this.file, next)
       this.entries = next
       return true
     })

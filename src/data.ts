@@ -147,7 +147,7 @@ export function taskWithActivity(task: Task, kind: TaskActivity['kind'], text: s
 
 export function createDemoBoard(): BoardData {
   const projects: Project[] = [
-    { id: 'kanban', name: 'Kanban Web', path: 'E:\\dsh-taskboard-dev\\kanban', color: '#35967c' },
+    { id: 'kanban', name: 'Kanban Web', path: '', color: '#35967c' },
     { id: 'design', name: '设计系统', path: '', color: '#9981c3' },
     { id: 'docs', name: '文档站点', path: '', color: '#c29759' },
   ]

@@ -1,7 +1,8 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { BoardError } from './store.ts'
+import { writeJsonAtomic } from './fs-atomic.ts'
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 export const MAX_PAIRING_ATTEMPTS = 5
@@ -80,15 +81,7 @@ export class OneTimeKeyStore {
   private async persist(): Promise<void> {
     if (!this.filePath) return
     await mkdir(dirname(this.filePath), { recursive: true })
-    const temporary = `${this.filePath}.${randomUUID()}.tmp`
-    try {
-      await writeFile(temporary, JSON.stringify(this.record(), null, 2) + '\n', { flag: 'wx', mode: 0o600 })
-      await rename(temporary, this.filePath)
-    } finally {
-      await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') throw error
-      })
-    }
+    await writeJsonAtomic(this.filePath, this.record(), { pretty: true, trailingNewline: true })
   }
 
   redeem<T>(candidate: string, issue: () => Promise<T>): Promise<T> {
