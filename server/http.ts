@@ -13,6 +13,7 @@ import type { SupervisorService } from './supervisor.ts'
 import { BrowserRegistry } from './browsers.ts'
 import { OneTimeKeyStore } from './one-time-key.ts'
 import {
+  assertOrdinaryTaskMove,
   handleAddComment,
   handleRestoreTask,
   handleTaskTransition,
@@ -176,7 +177,8 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         json(response, 200, { csrf }); return
       }
       if (!session || session.expires < Date.now() || !browsers.has(session.browserId)) throw new BoardError(401, 'session', '网页会话已失效，正在尝试恢复浏览器认证；若已撤销，请重新配对。')
-      if (request.method !== 'GET' || url.pathname === '/api/board' || url.pathname === '/api/browsers' || url.pathname === '/api/supervisor' || url.pathname === '/api/agents' || url.pathname === '/api/uploads/orphans') {
+      const attachmentNavigation = (request.method === 'GET' || request.method === 'HEAD') && /^\/api\/(?:uploads\/[a-f0-9-]{36}|tasks\/[^/]+\/attachments\/[a-f0-9-]{36})$/.test(url.pathname)
+      if (!(request.method === 'GET' && url.pathname === '/api/events') && !attachmentNavigation) {
         const csrf = request.headers['x-kanban-csrf']
         if (typeof csrf !== 'string' || Buffer.byteLength(csrf) !== Buffer.byteLength(session.csrf) || !timingSafeEqual(Buffer.from(csrf), Buffer.from(session.csrf))) throw new BoardError(403, 'csrf', '网页请求验证失败，请刷新页面。')
       }
@@ -420,6 +422,13 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         const enteredReview: string[] = []
         const board = await store.replace(Number(body.expectedRevision), body.board, isImport, body.operationId, (current, next) => {
           options.codex?.assertBoardMutation(current, next)
+          if (!isImport) {
+            const previousById = new Map([...current.tasks, ...(current.trashedTasks ?? [])].map((task) => [task.id, task]))
+            for (const task of [...next.tasks, ...(next.trashedTasks ?? [])]) {
+              const previous = previousById.get(task.id)
+              if (previous) assertOrdinaryTaskMove(previous.status, task.status)
+            }
+          }
           if (!isImport && options.supervisor) {
             enteredReview.length = 0
             for (const task of next.tasks) {

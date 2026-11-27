@@ -1,0 +1,192 @@
+import { afterEach, beforeAll, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { ErrorBoundary } from '../src/components/ErrorBoundary'
+import { TaskDetail } from '../src/components/TaskDetail'
+import { SavingContext } from '../src/components/ui'
+import { CodexPanel } from '../src/CodexPanel'
+import { ReviewPanel } from '../src/ReviewPanel'
+import { useBoardWorkspace } from '../src/hooks/useBoardWorkspace'
+import { forgetBrowserAuthentication } from '../src/api'
+import { onServerEvent, setServerEventsEnabled } from '../src/sse'
+import { createDemoBoard } from '../src/data'
+import type { CodexRun } from '../src/codex-types'
+
+beforeAll(() => {
+  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
+  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
+})
+
+afterEach(() => {
+  cleanup()
+  setServerEventsEnabled(false)
+  forgetBrowserAuthentication()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+const demo = createDemoBoard()
+const task = { ...demo.tasks[0], status: 'todo' as const }
+const project = { ...demo.projects[0], path: 'C:\\test-project' }
+const run: CodexRun = {
+  id: 'run-test', taskId: task.id, projectId: task.projectId, taskVersion: 1,
+  title: task.title, cwd: project.path, createdAt: 1, updatedAt: 1, status: 'completed',
+  requested: { model: 'default', permission: 'read-only', approval: 'never' },
+  threadId: 'thread-test', prompt: '测试', output: '已完成', truncated: false, events: [], pendingApprovals: [],
+}
+
+function mockApi() {
+  forgetBrowserAuthentication()
+  localStorage.setItem('kanban-browser-key', 'a'.repeat(64))
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const path = String(input)
+    const value = path.includes('/session') ? { csrf: 'csrf-test' }
+      : path.endsWith('/runs') ? { runs: [run] }
+        : path.endsWith('/reviews') ? { reviews: [] }
+          : path.includes('/models') ? { models: [{ id: 'default', name: '默认', isDefault: true }] }
+            : path.endsWith('/board') ? { ...demo, revision: 1 }
+              : path.endsWith('/queue') ? { coolingSlots: [], queuedRuns: [] }
+                : path.endsWith('/supervisor') ? { busy: false, config: {}, messages: [], reviews: [], reworkCounts: {} }
+                  : {}
+    return new Response(JSON.stringify(value), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  return fetcher
+}
+
+function visibility(state: 'visible' | 'hidden') {
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(state)
+  fireEvent(document, new Event('visibilitychange'))
+}
+
+it('保存期间详情顶栏不可编辑或移入垃圾箱，隐藏执行页签不读取模型', async () => {
+  const fetcher = mockApi()
+  const edit = vi.fn()
+  const remove = vi.fn()
+  render(<SavingContext.Provider value={true}><TaskDetail
+    task={task} project={project} codexModels={[]} onModelsLoaded={vi.fn()}
+    onClose={vi.fn()} onEdit={edit} onDelete={remove} onMove={vi.fn()} decision={null}
+    onRequestDecision={vi.fn()} onCancelDecision={vi.fn()} onDecide={vi.fn()} onToggleChecklist={vi.fn()}
+    onComment={vi.fn()} reworkCount={0} maxReworkCycles={2} onOpenSupervisor={vi.fn()} onRefreshSupervisor={vi.fn()}
+  /></SavingContext.Provider>)
+  await waitFor(() => expect(fetcher.mock.calls.some(([path]) => String(path).endsWith('/runs'))).toBe(true))
+  const editButton = screen.getByRole('button', { name: '编辑' }) as HTMLButtonElement
+  const trashButton = screen.getAllByRole('button', { name: '移入垃圾箱' })[0] as HTMLButtonElement
+  expect(editButton.disabled).toBe(true)
+  expect(trashButton.disabled).toBe(true)
+  fireEvent.click(editButton)
+  fireEvent.click(trashButton)
+  expect(edit).not.toHaveBeenCalled()
+  expect(remove).not.toHaveBeenCalled()
+  expect(fetcher.mock.calls.some(([path]) => String(path).includes('/models'))).toBe(false)
+})
+
+it('复制线程 ID 只写剪贴板，不刷新执行记录或锁定面板', async () => {
+  const user = userEvent.setup()
+  const fetcher = mockApi()
+  const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+  render(<CodexPanel task={task} project={project} initialModels={[{ id: 'default', name: '默认', isDefault: true }]} />)
+  const button = await screen.findByRole('button', { name: '复制会话 ID' })
+  const before = fetcher.mock.calls.length
+  await user.click(button)
+  expect(copy).toHaveBeenCalledWith('thread-test')
+  expect(screen.getByRole('button', { name: '已复制' })).toBeTruthy()
+  expect(fetcher.mock.calls).toHaveLength(before)
+  expect((screen.getByRole('combobox', { name: '实际模型' }) as HTMLSelectElement).disabled).toBe(false)
+})
+
+it('未选中的执行/审查页签保留摘要但不轮询，页面隐藏后暂停，返回时同步', async () => {
+  vi.useFakeTimers()
+  const fetcher = mockApi()
+  const summary = vi.fn()
+  const Panels = ({ active }: { active: boolean }) => <>
+    <CodexPanel active={active} task={task} project={project} onStatusSummary={summary} initialModels={[{ id: 'default', name: '默认', isDefault: true }]} />
+    <ReviewPanel active={active} task={task} project={project} reworkCount={0} maxReworkCycles={2} onOpenSupervisor={vi.fn()} onRefreshSupervisor={vi.fn()} />
+  </>
+  const view = render(<Panels active={false} />)
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  expect(summary).toHaveBeenLastCalledWith({ count: 1, liveStatus: undefined, hasPendingApproval: false })
+  const count = () => fetcher.mock.calls.filter(([path]) => /\/(runs|reviews)$/.test(String(path))).length
+  const inactiveCount = count()
+  await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+  expect(count()).toBe(inactiveCount)
+  view.rerender(<Panels active={true} />)
+  await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+  expect(count()).toBeGreaterThan(inactiveCount)
+  visibility('hidden')
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  const hiddenCount = count()
+  await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+  expect(count()).toBe(hiddenCount)
+  visibility('visible')
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  expect(count()).toBeGreaterThan(hiddenCount)
+})
+
+it('看板、主管与队列后台轮询在页面隐藏时暂停并于返回后同步', async () => {
+  vi.useFakeTimers()
+  const fetcher = mockApi()
+  function Workspace() {
+    useBoardWorkspace({ browserSettingsOpen: false, supervisorOpen: false,
+      onClearDetailAndForm: vi.fn(), onCloseFormAndSelectProject: vi.fn(), onOpenDecision: vi.fn(), onClearDecision: vi.fn() })
+    return null
+  }
+  render(<Workspace />)
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  expect(fetcher.mock.calls.some(([path]) => String(path).endsWith('/queue'))).toBe(true)
+  visibility('hidden')
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  const hiddenCount = fetcher.mock.calls.length
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  expect(fetcher.mock.calls).toHaveLength(hiddenCount)
+  visibility('visible')
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  expect(fetcher.mock.calls.length).toBeGreaterThan(hiddenCount)
+})
+
+it('渲染异常显示可操作的恢复提示', () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  function Broken(): never { throw new Error('模拟组件异常') }
+  render(<ErrorBoundary><Broken /></ErrorBoundary>)
+  expect(screen.getByRole('alert').textContent).toContain('页面显示遇到问题')
+  expect(screen.getByRole('button', { name: '重新加载' })).toBeTruthy()
+})
+
+it('SSE CLOSED 重建采用有上限的指数退避，ready 后重置等待', async () => {
+  vi.useFakeTimers()
+  const instances: FakeSource[] = []
+  class FakeSource {
+    static CLOSED = 2
+    readyState = 1
+    listeners: Record<string, (event: { data: string }) => void> = {}
+    onerror: (() => void) | null = null
+    constructor(_url: string) { instances.push(this) }
+    addEventListener(type: string, fn: (event: { data: string }) => void) { this.listeners[type] = fn }
+    close() { this.readyState = FakeSource.CLOSED }
+  }
+  vi.stubGlobal('EventSource', FakeSource)
+  const status = vi.fn()
+  const unsubscribe = onServerEvent('status', status)
+  try {
+    setServerEventsEnabled(true)
+    for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+      const source = instances[instances.length - 1]
+      source.readyState = FakeSource.CLOSED
+      source.onerror?.()
+      const count = instances.length
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(instances).toHaveLength(count)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(instances).toHaveLength(count + 1)
+    }
+    instances[instances.length - 1].listeners.ready({ data: '{"revision":1}' })
+    expect(status).toHaveBeenLastCalledWith({ live: true })
+    const source = instances[instances.length - 1]
+    source.readyState = FakeSource.CLOSED
+    source.onerror?.()
+    const count = instances.length
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(instances).toHaveLength(count + 1)
+  } finally { unsubscribe() }
+})

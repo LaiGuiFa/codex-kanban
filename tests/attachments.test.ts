@@ -74,6 +74,13 @@ test('人工上传/保存/下载与标准 MCP 只读附件，元数据和项目�
     task.attachments = [attachment, document]
     const put = (value: unknown, expectedRevision = 1) => fetch(`${origin}/api/board`, { method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ operationId: randomUUID(), expectedRevision, board: value }) })
     assert.equal((await put(board)).status, 200)
+    for (const path of [`/api/uploads/${attachment.id}`, `/api/tasks/${task.id}/attachments/${attachment.id}`]) {
+      for (const method of ['GET', 'HEAD']) {
+        assert.equal((await fetch(`${origin}${path}`, { method, headers: { Cookie: cookie } })).status, 200)
+        assert.equal((await fetch(`${origin}${path}`, { method })).status, 401)
+      }
+    }
+    assert.equal((await fetch(`${origin}/api/uploads/orphans`, { headers: { Cookie: cookie } })).status, 403)
     const tampered = store.snapshot()
     tampered.tasks.find((entry) => entry.id === task.id)!.attachments![0].name = 'changed.png'
     assert.equal((await put(tampered, 2)).status, 400)

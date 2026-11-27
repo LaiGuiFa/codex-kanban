@@ -13,6 +13,7 @@ import {
   type TaskDraft,
 } from '../data'
 import { boardRequest, BoardRequestError, restartService, serviceRequest, taskActionRequest, type PairingKeyStatus } from '../api'
+import { usePageVisible } from './usePageVisible'
 import { isSseLive, onServerEvent, setServerEventsEnabled } from '../sse'
 import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
 import type { SupervisorState } from '../supervisor-types'
@@ -40,6 +41,7 @@ export function useBoardWorkspace(options: {
     onClearDecision,
   } = options
 
+  const pageVisible = usePageVisible()
   const [initial] = useState(loadBoard)
   const [data, setData] = useState<BoardData>(() => ({ ...initial.data, tasks: [], nextNumber: 1 }))
   const dataRef = useRef(data)
@@ -77,6 +79,7 @@ export function useBoardWorkspace(options: {
   }, [connected])
 
   useEffect(() => {
+    if (!pageVisible) return
     let active = true
     const sync = async (force = false) => {
       if (writing.current) return
@@ -108,7 +111,7 @@ export function useBoardWorkspace(options: {
     })
     const timer = setInterval(() => { void sync(false) }, sseLive ? 15_000 : 3_000)
     return () => { active = false; unsubscribeBoard(); clearInterval(timer) }
-  }, [sseLive])
+  }, [sseLive, pageVisible])
 
   const loadCodexModels = useCallback(async (opts: { projectId?: string; refresh?: boolean } = {}) => {
     setModelsLoading(true)
@@ -141,7 +144,7 @@ export function useBoardWorkspace(options: {
   }, [connected, loadCodexModels])
 
   useEffect(() => {
-    if (!connected) return
+    if (!connected || !pageVisible) return
     let active = true
     const syncSupervisor = () => {
       void serviceRequest('/api/supervisor')
@@ -153,10 +156,10 @@ export function useBoardWorkspace(options: {
     const intervalMs = sseLive ? 20_000 : (supervisorOpen || supervisorState?.busy ? 2_500 : 5_000)
     const timer = setInterval(syncSupervisor, intervalMs)
     return () => { active = false; unsubscribe(); clearInterval(timer) }
-  }, [connected, sseLive, supervisorOpen, supervisorState?.busy])
+  }, [connected, sseLive, supervisorOpen, supervisorState?.busy, pageVisible])
 
   useEffect(() => {
-    if (!connected) return
+    if (!connected || !pageVisible) return
     let active = true
     const syncQueue = () => {
       void serviceRequest('/api/codex/queue')
@@ -167,13 +170,13 @@ export function useBoardWorkspace(options: {
     const unsubscribe = onServerEvent('codex', () => syncQueue())
     const timer = setInterval(syncQueue, sseLive ? 15_000 : 3_000)
     return () => { active = false; unsubscribe(); clearInterval(timer) }
-  }, [connected, sseLive])
+  }, [connected, sseLive, pageVisible])
 
   useEffect(() => {
-    if (!queueStatus || (queueStatus.coolingSlots.length === 0 && !queueStatus.queuedRuns.some((entry) => entry.earliestStartAt))) return
+    if (!pageVisible || !queueStatus || (queueStatus.coolingSlots.length === 0 && !queueStatus.queuedRuns.some((entry) => entry.earliestStartAt))) return
     const timer = setInterval(() => setNowTick(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [queueStatus])
+  }, [queueStatus, pageVisible])
 
   useEffect(() => {
     if (!toast || toast.error) return

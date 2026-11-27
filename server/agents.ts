@@ -218,7 +218,7 @@ export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, 
       task.activity.push(event('report', body, { report }))
     }
     task.updatedAt = now
-  }, dedupOperationId, { enforceHumanSaveBudget: true })
+  }, dedupOperationId)
   // 创建重试时回调不会再次执行，用固定活动 ID 找回原任务。
   const task = resultId ? saved.tasks.find((task) => task.id === resultId) : saved.tasks.find((task) => task.activity.some((event) => event.id === mutation.operationId && event.source?.id === actor.id))
   return { applied: true, task: task && actor.projectIds.includes(task.projectId) ? task : null }

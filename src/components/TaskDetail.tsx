@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useContext, useState } from 'react'
 import {
   Bot,
   Check,
@@ -34,7 +34,7 @@ import { Attachments } from '../Attachments'
 import { GitDiff } from '../GitDiff'
 import { CodexPanel, type CodexStatusSummary } from '../CodexPanel'
 import { ReviewPanel, type ReviewStatusSummary } from '../ReviewPanel'
-import { Modal, ProjectDot, relativeTime, STATUS_ICONS, UrgencyMark } from './ui'
+import { Modal, ProjectDot, relativeTime, SavingContext, STATUS_ICONS, UrgencyMark } from './ui'
 import { TaskDecisionForm } from './TaskDecisionForm'
 import { TaskDiscussion } from './TaskDiscussion'
 
@@ -83,6 +83,7 @@ export function TaskDetail({
   onOpenSupervisor: (taskId: string) => void
   onRefreshSupervisor: () => Promise<void>
 }) {
+  const saving = useContext(SavingContext)
   const [showDiff, setShowDiff] = useState(false)
   const [activeTab, setActiveTab] = useState<DetailTab>('overview')
   const [codexSummary, setCodexSummary] = useState<CodexStatusSummary>({ count: 0, hasPendingApproval: false })
@@ -132,7 +133,7 @@ export function TaskDetail({
       }
       headerActions={
         <>
-          <button type="button" className="button secondary compact-btn" disabled={unavailable} onClick={onEdit}>
+          <button type="button" className="button secondary compact-btn" disabled={unavailable || saving} onClick={onEdit}>
             <Pencil size={13} />
             编辑
           </button>
@@ -141,7 +142,7 @@ export function TaskDetail({
             className="button secondary compact-btn detail-trash-header-btn"
             aria-label="移入垃圾箱"
             title="移入垃圾箱（可随时还原）"
-            disabled={unavailable}
+            disabled={unavailable || saving}
             onClick={onDelete}
           >
             <Trash2 size={13} />
@@ -291,6 +292,7 @@ export function TaskDetail({
                 key={task.id}
                 task={task}
                 project={project}
+                active={activeTab === 'codex'}
                 initialModels={codexModels}
                 onModelsLoaded={onModelsLoaded}
                 onStatusSummary={handleCodexSummary}
@@ -299,6 +301,7 @@ export function TaskDetail({
 
             <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'review'}>
               <ReviewPanel
+                active={activeTab === 'review'}
                 task={task}
                 project={project}
                 reworkCount={reworkCount}

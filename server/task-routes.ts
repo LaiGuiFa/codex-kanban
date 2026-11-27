@@ -17,6 +17,12 @@ import {
 const statusSchema = z.enum(['saved', 'todo', 'in_progress', 'in_review', 'in_acceptance', 'done'])
 const decisionSchema = z.enum(['review_pass', 'review_reject', 'acceptance_pass', 'acceptance_reject'])
 
+export function assertOrdinaryTaskMove(from: Status, to: Status): void {
+  if (from !== to && (to === 'done' || to === 'in_acceptance' || from === 'in_review' || from === 'in_acceptance')) {
+    throw new BoardError(409, 'workflow_decision_required', '待审查与待验收流转必须通过审查/验收确认提交。')
+  }
+}
+
 const checklistToggleSchema = z.object({
   expectedVersion: z.number().int().positive(),
   operationId: z.uuid(),
@@ -128,9 +134,7 @@ export async function handleTaskTransition(
     const now = Date.now()
     if (data.mode === 'move') {
       if (task.status === data.to) return false
-      if (data.to === 'done' || data.to === 'in_acceptance' || task.status === 'in_review' || task.status === 'in_acceptance') {
-        throw new BoardError(409, 'workflow_decision_required', '待审查与待验收流转必须通过审查/验收确认提交。')
-      }
+      assertOrdinaryTaskMove(task.status, data.to)
       const fromLabel = statusLabel(task.status)
       const toLabel = statusLabel(data.to)
       task.status = data.to

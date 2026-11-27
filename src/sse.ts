@@ -17,6 +17,7 @@ const listeners: { [K in EventKind]: Set<Listener<K>> } = {
 
 let source: EventSource | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let reconnectDelay = 1_000
 let enabled = false
 let live = false
 
@@ -29,10 +30,12 @@ function clearReconnectTimer() {
 
 function scheduleReconnect() {
   if (!enabled || reconnectTimer !== null) return
+  const delay = reconnectDelay
+  reconnectDelay = Math.min(reconnectDelay * 2, 30_000)
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
     if (enabled && !source) openSource()
-  }, 5_000)
+  }, delay)
 }
 
 function emit<K extends EventKind>(kind: K, payload: ServerEventMap[K]) {
@@ -57,6 +60,7 @@ function openSource() {
   const es = new EventSource('/api/events')
   source = es
   es.addEventListener('ready', (event) => {
+    reconnectDelay = 1_000
     setLive(true)
     const data = parseJson<{ revision?: number }>((event as MessageEvent<string>).data)
     if (typeof data?.revision === 'number') emit('board', { revision: data.revision })
@@ -99,12 +103,14 @@ function closeSource() {
 export function setServerEventsEnabled(next: boolean) {
   if (enabled === next) return
   enabled = next
+  reconnectDelay = 1_000
   if (enabled) openSource()
   else closeSource()
 }
 
 export function notifySessionRefreshed() {
   if (!enabled || live) return
+  reconnectDelay = 1_000
   clearReconnectTimer()
   if (source && source.readyState === EventSource.CLOSED) {
     source.close()

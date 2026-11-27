@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown, Copy, Eye, Play, RefreshCw, ShieldAlert, Square, Terminal } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
+import { usePageVisible } from './hooks/usePageVisible'
 import { isSseLive, onServerEvent } from './sse'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
 import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexPromptPreview, type CodexRun, type CodexRunStatus, type CodexStart } from './codex-types'
@@ -29,7 +30,9 @@ export function CodexPanel({
   onModelsLoaded,
   actionContainer = null,
   onStatusSummary,
+  active = true,
 }: {
+  active?: boolean
   task: Task
   project?: Project
   initialModels?: CodexModel[]
@@ -37,6 +40,7 @@ export function CodexPanel({
   actionContainer?: HTMLDivElement | null
   onStatusSummary?: (summary: CodexStatusSummary) => void
 }) {
+  const pageVisible = usePageVisible()
   const formId = useId()
   const [runs, setRuns] = useState<CodexRun[]>([])
   const [selected, setSelected] = useState('')
@@ -98,34 +102,35 @@ export function CodexPanel({
     if (reasoningEffort && !selectedEffort) setReasoningEffort('')
   }, [reasoningEffort, selectedEffort])
   useEffect(() => {
-    if (!project?.path || models.length > 0) return
-    let active = true
+    if (!active || !pageVisible || !project?.path || models.length > 0) return
+    let pending = true
     void serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}`)
       .then((value) => {
-        if (!active) return
+        if (!pending) return
         const next = (value as { models: CodexModel[] }).models
         setModels(next)
         onModelsLoaded?.(next)
       })
       .catch(() => { /* 详情页静默跳过，用户仍可点刷新模型查看原因。 */ })
-    return () => { active = false }
-  }, [project?.path, task.projectId, task.id])
+    return () => { pending = false }
+  }, [project?.path, task.projectId, task.id, active, pageVisible, models.length, onModelsLoaded])
   useEffect(() => onServerEvent('status', ({ live }) => setSseLive(live)), [])
   useEffect(() => {
     mounted.current = true
-    const sync = () => { if (!writing.current) void reload().catch((error) => { if (mounted.current) setError(error.message) }) }
+    const sync = () => { if (pageVisible && !writing.current) void reload().catch((error) => { if (mounted.current) setError(error.message) }) }
     sync()
     const unsubscribe = onServerEvent('codex', (event) => {
       if (!event.taskId || event.taskId === task.id) sync()
     })
-    const timer = setInterval(sync, sseLive ? 15_000 : 3_000)
+    const timer = active && pageVisible ? setInterval(sync, sseLive ? 15_000 : 3_000) : undefined
     return () => { mounted.current = false; generation.current++; unsubscribe(); clearInterval(timer) }
-  }, [endpoint, task.id, sseLive])
+  }, [endpoint, task.id, sseLive, active, pageVisible])
   useEffect(() => {
-    if (!current?.earliestStartAt || current.status !== 'queued') return
+    if (!active || !pageVisible || !current?.earliestStartAt || current.status !== 'queued') return
+    setNowTick(Date.now())
     const timer = setInterval(() => setNowTick(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [current?.earliestStartAt, current?.status])
+  }, [current?.earliestStartAt, current?.status, active, pageVisible])
   const perform = async (action: () => Promise<unknown>) => {
     if (writing.current) return
     writing.current = true; setBusy(true); setError(''); generation.current++
@@ -458,11 +463,13 @@ export function CodexPanel({
                 <button
                   type="button"
                   className="text-button inline-tool-btn"
-                  onClick={() => void perform(async () => {
-                    await navigator.clipboard.writeText(current.threadId!)
-                    setCopiedThread(true)
-                    setTimeout(() => setCopiedThread(false), 1800)
-                  })}
+                  onClick={() => {
+                    void navigator.clipboard.writeText(current.threadId!).then(() => {
+                      if (!mounted.current) return
+                      setCopiedThread(true)
+                      setTimeout(() => { if (mounted.current) setCopiedThread(false) }, 1800)
+                    }).catch(() => { if (mounted.current) setError('复制会话 ID 失败，请手动选择复制。') })
+                  }}
                 >
                   <Copy size={11} />{copiedThread ? '已复制' : '复制会话 ID'}
                 </button>

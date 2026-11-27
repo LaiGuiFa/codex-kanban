@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Bot, CheckCircle2, ChevronDown, FileSearch, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
 import { serviceRequest } from './api'
+import { usePageVisible } from './hooks/usePageVisible'
 import { isSseLive, onServerEvent } from './sse'
 import type { Project, Task } from './data'
 import type { CodeReviewRun, ReviewSeverity } from './supervisor-types'
@@ -26,7 +27,9 @@ export function ReviewPanel({
   onOpenSupervisor,
   onRefreshSupervisor,
   onStatusSummary,
+  active = true,
 }: {
+  active?: boolean
   task: Task
   project?: Project
   reworkCount: number
@@ -35,6 +38,7 @@ export function ReviewPanel({
   onRefreshSupervisor: () => Promise<void>
   onStatusSummary?: (summary: ReviewStatusSummary) => void
 }) {
+  const pageVisible = usePageVisible()
   const [reviews, setReviews] = useState<CodeReviewRun[]>([])
   const [selectedId, setSelectedId] = useState('')
   const [busy, setBusy] = useState(false)
@@ -69,16 +73,14 @@ export function ReviewPanel({
 
   useEffect(() => {
     mounted.current = true
-    const sync = () => { void reload().catch((err) => { if (mounted.current) setError(err instanceof Error ? err.message : '读取审查记录失败。') }) }
+    const sync = () => { if (pageVisible) void reload().catch((err) => { if (mounted.current) setError(err instanceof Error ? err.message : '读取审查记录失败。') }) }
     sync()
     const unsubscribe = onServerEvent('supervisor', (event) => {
-      if (!event.reviewTaskId || event.reviewTaskId === task.id) void reload().catch(() => {})
+      if (!event.reviewTaskId || event.reviewTaskId === task.id) sync()
     })
-    const timer = setInterval(() => {
-      void reload().catch(() => {})
-    }, sseLive ? 15_000 : (running ? 2_500 : 5_000))
+    const timer = active && pageVisible ? setInterval(sync, sseLive ? 15_000 : (running ? 2_500 : 5_000)) : undefined
     return () => { mounted.current = false; unsubscribe(); clearInterval(timer) }
-  }, [endpoint, running, task.id, sseLive])
+  }, [endpoint, running, task.id, sseLive, active, pageVisible])
 
   const startReview = async () => {
     if (busy || !canReview) return

@@ -58,6 +58,34 @@ test('失败写入不更新内存，队列后续仍能保存', async () => {
   } finally { await store.close(); await rm(directory, { recursive: true }) }
 })
 
+test('所有台账写入共用容量护栏，超限拒绝不更新版本或回执，旧超限台账仍允许删减', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-budget-'))
+  let store = await BoardStore.open(directory)
+  try {
+    const board = createDemoBoard()
+    const template = { ...board.tasks[0], status: 'todo' as const, description: '中'.repeat(3_000), activity: [], checklist: [] }
+    board.tasks = []
+    while (Buffer.byteLength(JSON.stringify(board)) < 4_940_000) board.tasks.push({ ...template, id: `seed-${board.tasks.length}` })
+    await store.replace(0, board)
+    const before = store.snapshot()
+    const persisted = await readFile(join(directory, 'board.json'), 'utf8')
+    await assert.rejects(store.mutate(undefined, (draft) => {
+      for (let i = 0; i < 20; i++) draft.tasks.push({ ...template, id: `extra-${i}` })
+    }, randomUUID()), { code: 'board_capacity' })
+    assert.deepEqual(store.snapshot(), before)
+    assert.equal(await readFile(join(directory, 'board.json'), 'utf8'), persisted)
+    await store.close()
+    const legacy = structuredClone(before)
+    for (let i = 0; i < 30; i++) legacy.tasks.push({ ...template, id: `legacy-${i}` })
+    await writeFile(join(directory, 'board.json'), JSON.stringify(legacy))
+    store = await BoardStore.open(directory)
+    await assert.rejects(store.mutate(undefined, (draft) => { draft.tasks[0].title += '增加体积' }), { code: 'board_capacity' })
+    const reduced = await store.mutate(undefined, (draft) => { draft.tasks.pop() })
+    assert.ok(Buffer.byteLength(JSON.stringify(reduced)) > 5_000_000)
+    assert.equal(reduced.tasks.length, legacy.tasks.length - 1)
+  } finally { await store.close(); await rm(directory, { recursive: true }) }
+})
+
 test('并发恢复死进程锁只有一个实例成功，孤立候选文件不阻碍启动', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'kanban-test-'))
   try {

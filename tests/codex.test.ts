@@ -260,10 +260,90 @@ test('项目编辑后已开始任务读取模型和继续执行沿用旧目录�
 test('权限不匹配时保留真实会话 ID，但绝不发送任务', async () => {
   const f = await fixture({ mismatch: true })
   try {
+    const before = f.board.snapshot()
     await f.service.start(f.taskId, f.args())
     const run = await waitFor(f.service, f.taskId, (run) => run.status === 'failed')
     assert.equal(run.threadId, 'thread-test'); assert.match(run.error!, /未发送任务/)
     assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+    assert.deepEqual(f.board.snapshot(), before)
+    assert.equal(f.service.queueSnapshot().inProgressCount, 0)
+  } finally { await f.close() }
+})
+
+test('执行中断连清理连接和审批，允许同步历史后继续执行', async () => {
+  const f = await fixture({ hold: true }, { cooldownMs: 0 })
+  try {
+    await f.service.start(f.taskId, f.args({ approval: 'on-request' }))
+    const started = await waitFor(f.service, f.taskId, (run) => run.status === 'running' && !!run.turnId)
+    f.mock.approve(42)
+    const waiting = await waitFor(f.service, f.taskId, (run) => run.status === 'waiting_approval')
+    f.mock.disconnect()
+    const disconnected = await waitFor(f.service, f.taskId, (run) => run.status === 'disconnected')
+    assert.deepEqual(disconnected.pendingApprovals, [])
+    await assert.rejects(f.service.decide(started.id, waiting.pendingApprovals[0].id, true), /审批已失效/)
+    await f.service.refresh(started.id)
+    assert.equal(f.service.list(f.taskId)[0].status, 'completed')
+    await f.service.start(f.taskId, f.args({ parentRunId: started.id, message: '继续执行', approval: 'on-request' }))
+    await waitFor(f.service, f.taskId, (run) => run.id !== started.id && !!run.turnId)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 2)
+  } finally { await f.close() }
+})
+
+test('任务进入进行中后、消息发送前断连，恢复原任务状态和活动', async () => {
+  const f = await fixture({ hold: true })
+  const before = f.board.snapshot().tasks[0]
+  let restoredTask!: () => void
+  const restoredTaskSaved = new Promise<void>((resolve) => { restoredTask = resolve })
+  const unsubscribe = f.board.onMutated((previous, next) => {
+    if (previous.tasks[0].status === 'todo' && next.tasks[0].status === 'in_progress') f.mock.disconnect()
+    if (previous.tasks[0].status === 'in_progress' && next.tasks[0].status === 'todo') restoredTask()
+  })
+  try {
+    await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (run) => run.status === 'failed')
+    await restoredTaskSaved
+    const restored = f.board.snapshot().tasks[0]
+    assert.equal(restored.status, before.status)
+    assert.equal(restored.updatedAt, before.updatedAt)
+    assert.deepEqual(restored.activity, before.activity)
+    assert.equal(f.service.queueSnapshot().coolingSlots.length, 0)
+    assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+  } finally { unsubscribe(); await f.close() }
+})
+
+test('连接等待期间任务已修改时拒绝发送，不覆盖人工状态', async () => {
+  const f = await fixture({ blockConnect: true })
+  try {
+    await f.service.start(f.taskId, f.args())
+    await f.mock.connectStarted
+    await f.board.mutate(undefined, (board) => { board.tasks[0].title = '人工更新' })
+    const before = f.board.snapshot()
+    f.mock.releaseConnect()
+    await waitFor(f.service, f.taskId, (run) => run.status === 'failed')
+    assert.deepEqual(f.board.snapshot(), before)
+    assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+  } finally { f.mock.releaseConnect(); await f.close() }
+})
+
+test('同一任务多次退出进行中只占一个冷却槽位，重新占用时不重复计数', async () => {
+  const f = await fixture({}, { maxConcurrent: 2, cooldownMs: 300_000 })
+  try {
+    for (let i = 0; i < 3; i++) {
+      await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'in_progress' })
+      await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'todo' })
+    }
+    assert.equal(f.service.queueSnapshot().coolingSlots.length, 1)
+    const secondPath = join(f.directory, 'second-project')
+    await mkdir(secondPath)
+    await f.board.mutate(undefined, (board) => {
+      board.projects.push({ ...board.projects[0], id: 'second', path: secondPath })
+      board.tasks[0].status = 'in_progress'
+      board.tasks.push({ ...structuredClone(board.tasks[0]), id: 'second-task', projectId: 'second', projectSnapshot: undefined, status: 'todo' })
+    })
+    const second = f.board.snapshot().tasks[1]
+    await f.service.start(second.id, f.args({ expectedVersion: second.version }))
+    await waitFor(f.service, second.id, (run) => run.status === 'completed')
+    assert.equal(f.service.queueSnapshot().inProgressCount, 2)
   } finally { await f.close() }
 })
 

@@ -52,6 +52,63 @@ async function startTestServer() {
   }
 }
 
+test('所有敏感 JSON GET 默认要求 CSRF，合法认证仍进入对应接口', async () => {
+  const env = await startTestServer()
+  try {
+    for (const path of ['/api/restart', '/api/board', '/api/codex/queue', '/api/codex/models', '/api/projects/kanban/codex/models', '/api/tasks/KB-001/codex/runs', '/api/tasks/KB-001/reviews', '/api/projects/kanban/git', '/api/projects/kanban/git/patch', '/api/uploads/orphans']) {
+      for (const token of [undefined, 'wrong-csrf']) {
+        const response = await fetch(`${env.origin}${path}`, { headers: { Cookie: env.cookie, ...(token ? { 'X-Kanban-CSRF': token } : {}) } })
+        assert.equal(response.status, 403, path)
+        assert.equal((await response.json() as { error: string }).error, 'csrf', path)
+      }
+      const allowed = await fetch(`${env.origin}${path}`, { headers: env.headers })
+      assert.notEqual(allowed.status, 401, path)
+      if (allowed.status === 403) assert.notEqual((await allowed.json() as { error: string }).error, 'csrf', path)
+    }
+  } finally { await env.close() }
+})
+
+test('整板 PUT 不能绕过审查/验收，覆盖活跃任务及垃圾箱的同 ID 流转', async () => {
+  const env = await startTestServer()
+  try {
+    const put = (board: ReturnType<typeof env.store.snapshot>) => fetch(`${env.origin}/api/board`, {
+      method: 'PUT', headers: env.headers,
+      body: JSON.stringify({ board, expectedRevision: env.store.snapshot().revision, operationId: randomUUID() }),
+    })
+    for (const [from, to] of [['todo', 'done'], ['in_progress', 'in_acceptance'], ['in_review', 'todo'], ['in_acceptance', 'done']] as const) {
+      for (const previousTrash of [false, true]) for (const nextTrash of [false, true]) {
+        await env.store.mutate(undefined, (board) => {
+          const task = { ...[...board.tasks, ...(board.trashedTasks ?? [])][0], status: from }
+          board.tasks = previousTrash ? [] : [task]
+          board.trashedTasks = previousTrash ? [{ ...task, trashedAt: Date.now() }] : []
+        })
+        const before = env.store.snapshot()
+        const next = structuredClone(before)
+        const task = { ...[...next.tasks, ...(next.trashedTasks ?? [])][0], status: to }
+        next.tasks = nextTrash ? [] : [task]
+        next.trashedTasks = nextTrash ? [{ ...task, trashedAt: Date.now() }] : []
+        const denied = await put(next)
+        assert.equal(denied.status, 409, `${from} -> ${to}, trash ${previousTrash} -> ${nextTrash}`)
+        assert.equal((await denied.json() as { error: string }).error, 'workflow_decision_required')
+        assert.deepEqual(env.store.snapshot(), before)
+      }
+    }
+    // 同状态移入、还原、内容修改及新建任务仍可用。
+    const same = env.store.snapshot()
+    same.tasks = [...same.trashedTasks!]
+    same.trashedTasks = []
+    assert.equal((await put(same)).status, 200)
+    const editing = env.store.snapshot()
+    editing.tasks[0].title = '正常编辑标题'
+    assert.equal((await put(editing)).status, 200)
+    for (const status of ['saved', 'todo', 'in_progress', 'in_review', 'in_acceptance', 'done'] as const) {
+      const next = env.store.snapshot()
+      next.tasks.push({ ...structuredClone(next.tasks[0]), id: `new-${status}`, status })
+      assert.equal((await put(next)).status, 200, status)
+    }
+  } finally { await env.close() }
+})
+
 test('SSE /api/events 校验会话与人机隔离，实时推送台账变更并在撤销凭证后立即断开', async () => {
   const env = await startTestServer()
   try {

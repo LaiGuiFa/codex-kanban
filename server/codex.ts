@@ -42,6 +42,7 @@ interface SlotCooldown { id: string; taskId: string; cwd: string; exitedAt: numb
 export class CodexService {
   private runs = new Map<string, StoredRun>()
   private cooldowns: SlotCooldown[] = []
+  private launchRollbacks = new Set<string>()
   private connections = new Map<string, CodexConnection>()
   private approvals = new Map<string, { runId: string; rpcId: number | string; method: string }>()
   private modelCache = new Map<string, { models: CodexModel[]; expiresAt: number }>()
@@ -248,8 +249,9 @@ export class CodexService {
       if (occupiedTaskIds.size >= this.maxConcurrent) {
         return { canStart: false, reason: `进行中任务已达 ${this.maxConcurrent} 个上限，等待前序任务退出进行中并间隔 5 分钟` }
       }
-      if (occupiedTaskIds.size + activeCooldowns.length >= this.maxConcurrent) {
-        const sorted = [...activeCooldowns].sort((a, b) => a.readyAt - b.readyAt)
+      const coolingSlots = activeCooldowns.filter((entry) => !occupiedTaskIds.has(entry.taskId))
+      if (occupiedTaskIds.size + coolingSlots.length >= this.maxConcurrent) {
+        const sorted = [...coolingSlots].sort((a, b) => a.readyAt - b.readyAt)
         return { canStart: false, earliestStartAt: sorted[0].readyAt, reason: '上一任务退出进行中后需间隔 5 分钟再启动下一任务' }
       }
     }
@@ -325,9 +327,12 @@ export class CodexService {
       if (prevTask.status !== 'in_progress') continue
       const currTask = next.tasks.find((entry) => entry.id === prevTask.id)
       if (!currTask || currTask.status !== 'in_progress') {
+        // 尚未发送消息的启动回退不占用执行冷却槽位。
+        if (this.launchRollbacks.has(prevTask.id)) continue
         exited = true
         if (this.cooldownMs > 0) {
           const project = taskProject(prevTask, previous.projects)
+          this.cooldowns = this.pruneCooldowns(now).filter((entry) => entry.taskId !== prevTask.id)
           this.cooldowns.push({
             id: randomUUID(),
             taskId: prevTask.id,
@@ -666,28 +671,20 @@ export class CodexService {
   private async launch(id: string, args: CodexStart) {
     let rpc: CodexConnection | undefined
     let submitted = false
+    let connectionFailure: Error | undefined
+    let launchChange: { version?: number; status: Task['status']; updatedAt: number; activityId: string } | undefined
     try {
       const run = this.get(id)
-      const afterLaunch = await this.board.mutate(undefined, (board) => {
-        const task = board.tasks.find((entry) => entry.id === run.taskId)
-        if (!task || task.version !== args.expectedVersion || !['todo', 'in_progress'].includes(task.status) || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
-        task.status = 'in_progress'; task.updatedAt = Date.now()
-        task.activity.push({ id: randomUUID(), kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: Date.now() })
-      })
-      const launchedVersion = afterLaunch.tasks.find((entry) => entry.id === run.taskId)?.version
-      const gitBaseline = run.gitBaseline ?? await captureGitBaseline(run.cwd)
-      if (launchedVersion !== undefined || (!run.gitBaseline && gitBaseline)) {
-        await this.change(id, (current) => {
-          if (launchedVersion !== undefined) current.postLaunchTaskVersion = launchedVersion
-          if (!current.gitBaseline && gitBaseline) current.gitBaseline = gitBaseline
-        })
-      }
       if (this.closing || this.get(id).status !== 'starting') return
       rpc = await this.connect(run.cwd, (message) => this.track(this.handle(id, message)), (error) => {
-        this.track(this.change(id, (current) => { if (active(current)) { current.status = 'disconnected'; current.error = error.message; current.pendingApprovals = [] } }).then(() => {}))
+        connectionFailure = error
+        this.connections.delete(id)
+        for (const [key, approval] of this.approvals) if (approval.runId === id) this.approvals.delete(key)
+        this.track(this.change(id, (current) => { if (active(current)) { current.status = submitted ? 'disconnected' : 'failed'; current.error = error.message; current.pendingApprovals = [] } }).then(() => { this.scheduleDispatch() }))
       })
+      if (connectionFailure) throw connectionFailure
       this.connections.set(id, rpc)
-      if (this.closing || this.get(id).status !== 'starting') { await rpc.close(); return }
+      if (this.closing || this.get(id).status !== 'starting') { this.connections.delete(id); await rpc.close(); return }
       const result = await rpc.request(run.threadId ? 'thread/resume' : 'thread/start', {
         ...(run.threadId ? { threadId: run.threadId } : { ephemeral: false }), cwd: run.cwd,
         model: args.model === 'default' ? null : args.model, approvalPolicy: args.approval, approvalsReviewer: 'user', sandbox: args.permission,
@@ -709,16 +706,51 @@ export class CodexService {
         await this.change(id, (current) => { current.priorTurnIds = history.thread.turns.map((turn: any) => turn.id) })
       }
       const policy = args.permission === 'read-only' ? { type: 'readOnly', networkAccess: false } : args.permission === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [run.cwd], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true } : { type: 'dangerFullAccess' }
+      const gitBaseline = run.gitBaseline ?? await captureGitBaseline(run.cwd)
+      const afterLaunch = await this.board.mutate(undefined, (board) => {
+        if (connectionFailure) throw connectionFailure
+        if (this.closing || this.get(id).status !== 'starting') throw new BoardError(503, 'closed', '服务已关闭或启动已取消，任务消息未发送。')
+        const task = board.tasks.find((entry) => entry.id === run.taskId)
+        if (!task || task.version !== args.expectedVersion || !['todo', 'in_progress'].includes(task.status) || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
+        launchChange = { status: task.status, updatedAt: task.updatedAt, activityId: randomUUID() }
+        task.status = 'in_progress'; task.updatedAt = Date.now()
+        task.activity.push({ id: launchChange.activityId, kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: Date.now() })
+      })
+      const launchedVersion = afterLaunch.tasks.find((entry) => entry.id === run.taskId)?.version
+      if (launchChange) launchChange.version = launchedVersion
       await this.change(id, (current) => {
+        if (connectionFailure) throw connectionFailure
         if (this.closing || current.status !== 'starting') throw new BoardError(503, 'closed', '服务已关闭或启动已取消，任务消息未发送。')
+        if (launchedVersion !== undefined) current.postLaunchTaskVersion = launchedVersion
+        if (!current.gitBaseline && gitBaseline) current.gitBaseline = gitBaseline
         current.turnPolicy = policy; current.status = 'running'; this.event(current, '模型、目录和线程权限已核对，准备发送本轮消息。')
       })
       submitted = true
       const started = await rpc.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: run.prompt }] })
       await this.change(id, (current) => { if (typeof started.turn?.id === 'string' && (!current.turnId || current.turnId === started.turn.id)) current.turnId = started.turn.id })
     } catch (error) {
-      try { await this.change(id, (current) => { if (!['completed', 'interrupted'].includes(current.status)) { current.status = submitted ? 'disconnected' : 'failed'; current.error = messageText(error); current.pendingApprovals = [] } }) }
-      finally { if (rpc) await rpc.close(); this.connections.delete(id); this.scheduleDispatch() }
+      try {
+        if (!submitted && launchChange?.version !== undefined) {
+          const restore = launchChange
+          const taskId = this.get(id).taskId
+          try {
+            await this.board.mutate(undefined, (board) => {
+              const task = board.tasks.find((entry) => entry.id === taskId)
+              if (!task || task.version !== restore.version || task.status !== 'in_progress') return false
+              this.launchRollbacks.add(taskId)
+              task.status = restore.status; task.updatedAt = restore.updatedAt
+              task.activity = task.activity.filter((entry) => entry.id !== restore.activityId)
+            })
+          } finally { this.launchRollbacks.delete(taskId) }
+        }
+        await this.change(id, (current) => { if (!['completed', 'interrupted'].includes(current.status)) { current.status = submitted ? 'disconnected' : 'failed'; current.error = messageText(error); current.pendingApprovals = [] } })
+      }
+      finally {
+        this.connections.delete(id)
+        for (const [key, approval] of this.approvals) if (approval.runId === id) this.approvals.delete(key)
+        this.scheduleDispatch()
+        if (rpc) await rpc.close()
+      }
     }
   }
 

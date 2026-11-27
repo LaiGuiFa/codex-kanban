@@ -174,6 +174,77 @@ test('extractJsonObject 支持 fenced JSON、纯 JSON 与前后夹杂文字', ()
   assert.equal(extractJsonObject('没有 JSON 内容'), undefined)
 })
 
+test('主管写盘失败保留原快照，后续并发配置更新不丢失', async () => {
+  const env = await setupEnv(() => JSON.stringify({ reply: 'ok' }))
+  try {
+    const statePath = join(env.directory, 'supervisor', 'state.json')
+    await mkdir(statePath)
+    const before = env.supervisor.snapshot()
+    await assert.rejects(env.supervisor.updateConfig({ enabled: false }))
+    assert.deepEqual(env.supervisor.snapshot(), before)
+    await assert.rejects(env.supervisor.chat({ message: '不应进入内存的消息' }))
+    assert.deepEqual(env.supervisor.snapshot(), before)
+    await rm(statePath, { recursive: true })
+    await Promise.all([
+      env.supervisor.updateConfig({ enabled: false }),
+      env.supervisor.updateConfig({ maxReworkCycles: 4 }),
+    ])
+    const after = env.supervisor.snapshot()
+    assert.equal(after.config.enabled, false)
+    assert.equal(after.config.maxReworkCycles, 4)
+    const disk = JSON.parse(await readFile(statePath, 'utf8'))
+    assert.deepEqual(disk.config, after.config)
+    assert.deepEqual(disk.messages, before.messages)
+  } finally { await env.close() }
+})
+
+test('对话初次保存尚未完成时阻止重置和重启，失败后释放门禁', async () => {
+  const env = await setupEnv(() => JSON.stringify({ reply: '正常回复' }))
+  try {
+    const chatting = env.supervisor.chat({ message: '正在保存的消息' })
+    await assert.rejects(env.supervisor.reset({ clearMessages: true }), /稍后再重置/)
+    assert.throws(() => env.supervisor.prepareRestart(), /稍候完成后再重启/)
+    await chatting
+    await env.supervisor.waitIdle()
+    assert.ok(env.supervisor.snapshot().messages.some((entry) => entry.text === '正在保存的消息'))
+    await env.supervisor.reset({ clearMessages: true })
+    assert.deepEqual(env.supervisor.snapshot().messages, [])
+    const statePath = join(env.directory, 'supervisor', 'state.json')
+    await rm(statePath)
+    await mkdir(statePath)
+    await assert.rejects(env.supervisor.chat({ message: '写盘失败' }))
+    await rm(statePath, { recursive: true })
+    await assert.doesNotReject(env.supervisor.reset())
+  } finally { await env.close() }
+})
+
+test('提案建卡成功但主管保存失败时重试不重复建卡，恢复已应用任务 ID', async () => {
+  const env = await setupEnv(() => JSON.stringify({ reply: '建议建卡', proposals: [{
+    kind: 'create_task', summary: '补充测试任务', title: '补充测试', projectId: 'kanban', description: '测试说明',
+  }] }))
+  try {
+    await env.supervisor.chat({ message: '给一个建卡提案' })
+    await env.supervisor.waitIdle()
+    const proposal = env.supervisor.snapshot().messages.flatMap((entry) => entry.proposals ?? [])[0]
+    assert.ok(proposal)
+    const before = env.board.snapshot().tasks.length
+    const statePath = join(env.directory, 'supervisor', 'state.json')
+    const original = await readFile(statePath)
+    await rm(statePath)
+    await mkdir(statePath)
+    await assert.rejects(env.supervisor.applyProposal(proposal.id))
+    assert.equal(env.board.snapshot().tasks.length, before + 1)
+    assert.equal(env.supervisor.snapshot().messages.flatMap((entry) => entry.proposals ?? [])[0].status, 'pending')
+    await rm(statePath, { recursive: true })
+    await writeFile(statePath, original)
+    const applied = await env.supervisor.applyProposal(proposal.id)
+    assert.equal(env.board.snapshot().tasks.length, before + 1)
+    const saved = applied.state.messages.flatMap((entry) => entry.proposals ?? [])[0]
+    assert.equal(saved.status, 'applied')
+    assert.equal(saved.appliedTaskId, applied.board.tasks.find((entry) => entry.title === '补充测试')!.id)
+  } finally { await env.close() }
+})
+
 test('自定义主管提示词兼容旧配置，并发追加和重启后保持内容且不触发对话', async () => {
   const env = await setupEnv(() => JSON.stringify({ reply: '保留原有对话' }))
   let reopened: SupervisorService | undefined
