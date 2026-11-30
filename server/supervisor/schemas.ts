@@ -97,10 +97,16 @@ export const supervisorTurnResponseSchema = z.object({
 
 export const reviewFindingSchema = z.object({
   severity: z.enum(['blocker', 'major', 'minor', 'suggestion']),
-  file: z.string().trim().max(500).optional(),
-  line: z.union([z.string().trim().max(50), z.number().transform((value) => String(value))]).optional(),
+  file: z.string().trim().min(1).max(500).refine((value) => !/^[\\/]|^[a-z]:|\x00/i.test(value) && !value.split(/[\\/]/).includes('..'), '问题位置必须是仓库相对路径。'),
+  line: z.union([z.string().trim().max(50), z.number().transform((value) => String(value))]).refine((value) => {
+    const match = /^([1-9]\d*)(?:-([1-9]\d*))?$/.exec(value)
+    return Boolean(match && Number.isSafeInteger(Number(match[1])) && (!match[2] || (Number.isSafeInteger(Number(match[2])) && Number(match[2]) >= Number(match[1]))))
+  }, '问题行号必须是正整数或有效的起止范围。'),
   issue: z.string().trim().min(1).max(2000),
   suggestion: z.string().trim().min(1).max(2000),
+  reason: z.string().trim().min(1).max(2000),
+  impact: z.string().trim().min(1).max(2000),
+  verification: z.string().trim().min(1).max(2000),
 })
 
 export const codeReviewReportSchema = z.object({
@@ -108,6 +114,7 @@ export const codeReviewReportSchema = z.object({
   summary: z.string().trim().min(1).max(4000),
   findings: z.array(reviewFindingSchema).max(50).default([]),
   verificationNotes: z.string().trim().max(4000).optional(),
+  limitations: z.string().trim().min(1).max(4000).default('本轮要求仅做静态只读审查；模型未单独提供实际覆盖限制，完整工具行为尚未经服务独立验证。'),
 })
 
 export interface PersistedSupervisor {

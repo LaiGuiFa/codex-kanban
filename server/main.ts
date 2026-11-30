@@ -44,7 +44,7 @@ async function start() {
   const agents = await AgentRegistry.open(directory)
   const attachments = await AttachmentStore.open(directory)
   const codex = await CodexService.open(directory, store, undefined, { attachments })
-  const supervisor = await SupervisorService.open(directory, store, { codex })
+  const supervisor = await SupervisorService.open(directory, store, { codex, reviewLogDirectory: resolve(root, 'review_log') })
   const browsers = await BrowserRegistry.open(directory)
   const oneTimeKey = await OneTimeKeyStore.create(keyFile)
   const prodMode = process.argv.includes('--prod') || process.env.KANBAN_MODE === 'prod' || process.env.NODE_ENV === 'production'

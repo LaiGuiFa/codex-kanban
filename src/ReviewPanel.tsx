@@ -5,6 +5,7 @@ import { usePageVisible } from './hooks/usePageVisible'
 import { isSseLive, onServerEvent } from './sse'
 import type { Project, Task } from './data'
 import type { CodeReviewRun, ReviewSeverity } from './supervisor-types'
+import { REVIEW_PRIORITY } from './supervisor-types'
 
 export interface ReviewStatusSummary {
   count: number
@@ -133,7 +134,7 @@ export function ReviewPanel({
           <p className="review-launch-desc">
             {!project?.path
               ? '请先为所属项目设置真实目录，再启动只读代码审查。'
-              : '以只读模式定位代码问题（不占 3 个进行中名额），结束后由全局主管决定退回待办或推入待验收。'}
+              : '仅静态只读审查，不运行项目或测试（不占 3 个进行中名额）；报告保存到 review_log，结束后由主管决定退回待办或推入待验收。'}
           </p>
           <button
             type="button"
@@ -191,12 +192,15 @@ export function ReviewPanel({
                     {current.report.findings.map((finding, idx) => (
                       <li key={idx} className={`finding-item severity-${finding.severity}`}>
                         <div className="finding-top">
-                          <span className={`severity-tag severity-${finding.severity}`}>{SEVERITY_LABELS[finding.severity]}</span>
+                          <span className={`severity-tag severity-${finding.severity}`}>P{REVIEW_PRIORITY[finding.severity]} · {SEVERITY_LABELS[finding.severity]}</span>
                           {(finding.file || finding.line) && (
                             <code>{[finding.file, finding.line].filter(Boolean).join(':')}</code>
                           )}
                         </div>
                         <p className="finding-issue">{finding.issue}</p>
+                        {finding.reason && <p>原因：{finding.reason}</p>}
+                        {finding.impact && <p>影响：{finding.impact}</p>}
+                        {finding.verification && <p>建议验证：{finding.verification}</p>}
                         <p className="finding-suggestion">建议：{finding.suggestion}</p>
                       </li>
                     ))}
@@ -205,8 +209,10 @@ export function ReviewPanel({
                 {current.report.verificationNotes && (
                   <p className="review-notes">验证覆盖观察：{current.report.verificationNotes}</p>
                 )}
+                {current.report.limitations && <p className="review-notes">审查限制：{current.report.limitations}</p>}
               </>
             )}
+            {current.reportPath && <p className="review-notes">报告已留存：<code>{current.reportPath}</code></p>}
             {current.output && (
               <details className="review-raw">
                 <summary>查看审查 Agent 原始输出</summary>

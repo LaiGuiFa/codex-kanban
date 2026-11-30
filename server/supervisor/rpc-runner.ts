@@ -41,11 +41,12 @@ export class ReadOnlyRpcRunner {
     developerInstructions: string
     prompt: string
     isClosing: () => boolean
-  }): Promise<{ threadId: string; effectiveModel: string; output: string }> {
+  }): Promise<{ threadId: string; effectiveModel: string; output: string; observedCommands: string[] }> {
     let rpc: CodexConnection | undefined
     let activeThreadId = options.resumeThreadId
     let turnId: string | undefined
     let output = ''
+    const observedCommands: string[] = []
     let settled = false
     let turnFailure: Error | undefined
 
@@ -81,6 +82,9 @@ export class ReadOnlyRpcRunner {
       if (turnId && eventTurnId && eventTurnId !== turnId) return
       if (message.method === 'item/completed') {
         const item = params.item
+        if (item?.type === 'commandExecution' && typeof item.command === 'string' && observedCommands.length < 100) {
+          observedCommands.push(item.command.slice(0, 2000))
+        }
         if (item?.type === 'agentMessage' && typeof item.text === 'string') {
           output = (output + (output ? '\n\n' : '') + item.text).slice(0, MAX_OUTPUT)
         }
@@ -152,7 +156,7 @@ export class ReadOnlyRpcRunner {
       if (typeof started.turn?.id === 'string') turnId = started.turn.id
       timer = setTimeout(() => finishErr(new Error('只读会话等待响应超时。')), this.turnTimeoutMs)
       await turnDone
-      return { threadId: activeThreadId!, effectiveModel, output }
+      return { threadId: activeThreadId!, effectiveModel, output, observedCommands }
     } finally {
       this.activeTurns.delete(finishErr)
       if (timer) clearTimeout(timer)

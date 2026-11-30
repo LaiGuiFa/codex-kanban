@@ -60,6 +60,7 @@ import {
 } from './prompts.ts'
 import { SupervisorContextSync } from './context-sync.ts'
 import { ReadOnlyRpcRunner, validProjectDirectory } from './rpc-runner.ts'
+import { writeReviewLog } from './review-log.ts'
 
 export interface SupervisorChangeEvent {
   unreadCount: number
@@ -84,6 +85,7 @@ export class SupervisorService {
   private busy = false
   private activeReason?: string
   private closing = false
+  private reviewLogDirectory: string
 
   private constructor(
     directory: string,
@@ -92,6 +94,7 @@ export class SupervisorService {
     codex?: CodexService,
     connect: CodexConnector = CodexRpc.connect,
     turnTimeoutMs = TURN_TIMEOUT_MS,
+    reviewLogDirectory = join(directory, 'review_log'),
   ) {
     this.directory = directory
     this.board = board
@@ -99,6 +102,7 @@ export class SupervisorService {
     this.codex = codex
     this.contextSync = new SupervisorContextSync(directory)
     this.rpcRunner = new ReadOnlyRpcRunner(connect, turnTimeoutMs)
+    this.reviewLogDirectory = reviewLogDirectory
   }
 
   onChanged(listener: (event: SupervisorChangeEvent) => void): () => void {
@@ -120,9 +124,10 @@ export class SupervisorService {
   static async open(
     directory: string,
     board: BoardStore,
-    options: { codex?: CodexService; connect?: CodexConnector; turnTimeoutMs?: number } = {},
+    options: { codex?: CodexService; connect?: CodexConnector; turnTimeoutMs?: number; reviewLogDirectory?: string } = {},
   ) {
     const dir = join(directory, 'supervisor')
+    const reviewLogDirectory = options.reviewLogDirectory ?? join(directory, 'review_log')
     await mkdir(dir, { recursive: true })
     let state: PersistedSupervisor = {
       config: { ...DEFAULT_SUPERVISOR_CONFIG },
@@ -145,6 +150,8 @@ export class SupervisorService {
           review.status = 'failed'
           review.error = '服务已重启，代码审查会话未完成，请重新发起审查。'
           review.updatedAt = Date.now()
+          try { review.reportPath = await writeReviewLog(reviewLogDirectory, review) }
+          catch (error) { review.error += ` 报告保存失败：${messageText(error)}` }
           recovered = true
         }
       }
@@ -153,7 +160,7 @@ export class SupervisorService {
         throw new Error('主管 Agent 状态文件损坏，已停止启动以避免覆盖。', { cause: error })
       }
     }
-    const service = new SupervisorService(dir, board, state, options.codex, options.connect ?? CodexRpc.connect, options.turnTimeoutMs ?? TURN_TIMEOUT_MS)
+    const service = new SupervisorService(dir, board, state, options.codex, options.connect ?? CodexRpc.connect, options.turnTimeoutMs ?? TURN_TIMEOUT_MS, reviewLogDirectory)
     if (recovered) await service.persist()
     options.codex?.setOnRunFinished((run) => service.onWorkerRunFinished(run))
     return service
@@ -652,6 +659,9 @@ export class SupervisorService {
   }
 
   private async executeCodeReview(reviewId: string, task: Task, cwd: string) {
+    const existing = this.state.reviews.find((entry) => entry.id === reviewId)
+    if (!existing) { this.activeReviewTasks.delete(task.id); return }
+    const completed = structuredClone(existing)
     try {
       const latestRun = (this.codex?.list(task.id) ?? [])[0]
       const baseline = this.codex?.taskGitBaseline?.(task.id) ?? latestRun?.gitBaseline
@@ -664,43 +674,38 @@ export class SupervisorService {
         prompt,
         isClosing: () => this.closing,
       })
+      completed.threadId = result.threadId
+      completed.effectiveModel = result.effectiveModel
+      completed.output = result.output.slice(0, MAX_OUTPUT)
+      completed.observedCommands = result.observedCommands
       const parsedRaw = extractJsonObject(result.output)
       const parsed = codeReviewReportSchema.safeParse(parsedRaw)
       let report: CodeReviewReport
       if (parsed.success) {
         const findings = parsed.data.findings as CodeReviewFinding[]
-        const hasSevereFinding = findings.some((item) => item.severity === 'blocker' || item.severity === 'major')
-        const inconsistentPass = parsed.data.verdict === 'pass' && hasSevereFinding
+        const inconsistentPass = parsed.data.verdict === 'pass' && findings.length > 0
         report = {
           verdict: inconsistentPass ? 'changes_requested' : parsed.data.verdict,
           summary: inconsistentPass
-            ? `【服务端一致性校正：审查结果包含阻塞/严重级别问题，已强制判定为需修改】${parsed.data.summary}`
+            ? `【服务端一致性校正：审查结果包含需处理的问题，已强制判定为需修改】${parsed.data.summary}`
             : parsed.data.summary,
           findings,
           verificationNotes: parsed.data.verificationNotes,
+          limitations: parsed.data.limitations,
         }
       } else {
-        report = {
-          verdict: 'changes_requested',
-          summary: '代码审查 Agent 未返回标准结构化 JSON 结论，请查看原始审查输出并人工复核。',
-          findings: [{
-            severity: 'major',
-            issue: '审查输出格式异常，无法自动确认通过。',
-            suggestion: '请检查代码审查原始输出，或重新运行一次代码审查。',
-          }],
-          verificationNotes: result.output.slice(0, 2000),
-        }
+        throw new Error('代码审查 Agent 未返回完整的结构化结论（原因、影响、建议验证等字段），请查看原始输出并人工复核，不能视为通过。')
       }
 
+      completed.status = 'completed'
+      completed.report = report
+      completed.updatedAt = Date.now()
+      // 先留存报告，成功后才交给主管闭环；落盘失败不得自动推进卡片。
+      completed.reportPath = await writeReviewLog(this.reviewLogDirectory, completed)
       await this.persist((draft) => {
         const review = draft.reviews.find((entry) => entry.id === reviewId)
         if (!review) return
-        review.status = 'completed'
-        review.threadId = result.threadId
-        review.effectiveModel = result.effectiveModel
-        review.output = result.output.slice(0, MAX_OUTPUT)
-        review.report = report
-        review.updatedAt = Date.now()
+        Object.assign(review, completed)
       }, task.id)
       const review = this.state.reviews.find((entry) => entry.id === reviewId)
 
@@ -750,13 +755,17 @@ export class SupervisorService {
         })
       }
     } catch (error) {
-      const text = messageText(error)
+      let text = messageText(error)
+      completed.status = 'failed'
+      completed.error = text
+      completed.updatedAt = Date.now()
+      if (completed.reportPath) completed.error += ` 本轮先前的模型结论报告：${completed.reportPath}`
+      try { completed.reportPath = await writeReviewLog(this.reviewLogDirectory, completed) }
+      catch (saveError) { text += ` 报告保存失败：${messageText(saveError)}`; completed.error = text }
       await this.persist((draft) => {
         const review = draft.reviews.find((entry) => entry.id === reviewId)
         if (review) {
-          review.status = 'failed'
-          review.error = text
-          review.updatedAt = Date.now()
+          Object.assign(review, completed)
         }
         if (this.closing) return
         draft.messages = [...draft.messages, {

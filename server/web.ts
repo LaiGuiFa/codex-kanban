@@ -39,9 +39,10 @@ function candidatePath(root: string, pathname: string): string {
 
 export async function createWebUi(root: string, directory: string, port: number, extraPrivateFiles: string[] = []) {
   const privateDirectory = await realpath(directory)
+  const reviewLogDirectory = await realpath(resolve(root, 'review_log')).catch(() => resolve(root, 'review_log'))
   const dataPattern = escapeGlob(directory)
   const privateFiles = new Set<string>([resolve(root, 'one_time_key.json')])
-  const denyFiles = ['**/one_time_key.json', '**/one_time_key.json.*.tmp']
+  const denyFiles = ['**/one_time_key.json', '**/one_time_key.json.*.tmp', '**/review_log/**']
   for (const file of extraPrivateFiles) {
     const resolved = resolve(file)
     privateFiles.add(resolved)
@@ -69,11 +70,17 @@ export async function createWebUi(root: string, directory: string, port: number,
         response.writeHead(403); response.end('Private data'); return
       }
       const candidate = candidatePath(root, path)
+      if (candidate.toLowerCase() === reviewLogDirectory.toLowerCase() || isPathInside(reviewLogDirectory, candidate)) {
+        response.writeHead(403); response.end('Private data'); return
+      }
       if (normalizedPrivateFiles.includes(normalizePath(candidate).toLowerCase())) {
         response.writeHead(403); response.end('Private data'); return
       }
       const actual = await realpath(candidate).catch(() => undefined)
       if (actual) {
+        if (actual.toLowerCase() === reviewLogDirectory.toLowerCase() || isPathInside(reviewLogDirectory, actual)) {
+          response.writeHead(403); response.end('Private data'); return
+        }
         if (normalizedPrivateFiles.includes(normalizePath(actual).toLowerCase())) {
           response.writeHead(403); response.end('Private data'); return
         }
@@ -101,6 +108,7 @@ export async function createStaticWebUi(root: string, distDirectory: string, dir
     throw new Error('生产静态产物不存在（缺少 dist/index.html），请先运行 npm run build。')
   }
   const canonicalPrivate = await realpath(directory)
+  const reviewLogDirectory = await realpath(resolve(root, 'review_log')).catch(() => resolve(root, 'review_log'))
   const privateFiles = new Set<string>([resolve(root, 'one_time_key.json')])
   for (const file of extraPrivateFiles) {
     const resolved = resolve(file)
@@ -110,6 +118,7 @@ export async function createStaticWebUi(root: string, distDirectory: string, dir
   }
   const normalizedPrivateFiles = [...privateFiles].map((file) => normalizePath(file).toLowerCase())
   const isBlocked = (actualPath: string) => {
+    if (actualPath.toLowerCase() === reviewLogDirectory.toLowerCase() || isPathInside(reviewLogDirectory, actualPath)) return true
     if (normalizedPrivateFiles.includes(normalizePath(actualPath).toLowerCase())) return true
     if (normalizePath(actualPath).toLowerCase() === normalizePath(canonicalPrivate).toLowerCase()) return true
     return isPathInside(canonicalPrivate, actualPath)

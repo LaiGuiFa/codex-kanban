@@ -17,6 +17,9 @@ test('默认/自定义含 glob 字符的数据目录不被静态服务公开，�
   await writeFile(join(root, 'safe.js'), 'export const message = "PUBLIC-MODULE"')
   await writeFile(join(root, 'one_time_key.json'), '{"key":"ONE-TIME-SECRET","createdAt":"2026-11-25T09:30:00+08:00","used":false}')
   await writeFile(join(directory, 'secret.txt'), 'PRIVATE-LEDGER')
+  await mkdir(join(root, 'review_log'))
+  await writeFile(join(root, 'review_log', 'report.md'), 'PRIVATE-REVIEW')
+  await symlink(join(root, 'review_log'), join(root, 'review-alias'), 'junction')
   const alias = join(root, 'linked-data')
   await symlink(directory, alias, 'junction')
   const store = await BoardStore.open(alias)
@@ -32,6 +35,11 @@ test('默认/自定义含 glob 字符的数据目录不被静态服务公开，�
     for (const path of ['/one_time_key.json', `/@fs/${root.replaceAll('\\', '/')}/one_time_key.json`, '/@id//one_time_key.json?raw&import', `/@id/${root.replaceAll('\\', '/')}/one_time_key.json?raw&import`]) {
       const response = await fetch(`${origin}${path}`)
       assert.equal((await response.text()).includes('ONE-TIME-SECRET'), false, path)
+    }
+    for (const path of ['/review_log/report.md', '/review_log/report.md?raw&import', '/review-alias/report.md', `/@fs/${root.replaceAll('\\', '/')}/review_log/report.md`, '/@id//review_log/report.md?raw&import']) {
+      const response = await fetch(`${origin}${path}`)
+      assert.equal(response.status, 403, path)
+      assert.equal((await response.text()).includes('PRIVATE-REVIEW'), false, path)
     }
     assert.equal(await (await fetch(`${origin}/favicon.svg`)).text(), '<svg></svg>')
     assert.equal((await (await fetch(`${origin}/safe.js`)).text()).includes('PUBLIC-MODULE'), true)

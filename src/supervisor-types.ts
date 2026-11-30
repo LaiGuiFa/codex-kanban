@@ -30,12 +30,17 @@ export const DEFAULT_SUPERVISOR_CONFIG: SupervisorConfig = {
 
 export type ReviewSeverity = 'blocker' | 'major' | 'minor' | 'suggestion'
 
+export const REVIEW_PRIORITY: Record<ReviewSeverity, number> = { blocker: 0, major: 1, minor: 2, suggestion: 3 }
+
 export interface CodeReviewFinding {
   severity: ReviewSeverity
   file?: string
   line?: string
   issue: string
   suggestion: string
+  reason?: string
+  impact?: string
+  verification?: string
 }
 
 export interface CodeReviewReport {
@@ -43,6 +48,7 @@ export interface CodeReviewReport {
   summary: string
   findings: CodeReviewFinding[]
   verificationNotes?: string
+  limitations?: string
 }
 
 export type CodeReviewStatus = 'running' | 'completed' | 'failed'
@@ -63,6 +69,8 @@ export interface CodeReviewRun {
   output: string
   report?: CodeReviewReport
   error?: string
+  reportPath?: string
+  observedCommands?: string[]
 }
 
 export type SupervisorProposalKind = 'optimize_task' | 'create_task'

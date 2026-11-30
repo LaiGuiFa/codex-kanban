@@ -472,6 +472,9 @@ test('专职代码审查 Agent 只做审查，有问题时由主管退回进行�
             line: '42',
             issue: 'token 为空字符串时未拦截',
             suggestion: '在入口增加 trim 非空校验并返回 401',
+            reason: '空 token 仍进入登录逻辑，入口未检查空字符串。',
+            impact: '未认证请求可能通过校验。',
+            verification: '建议人工使用空 token 请求登录入口，确认返回 401；本轮未执行。',
           }],
         })
       }
@@ -527,6 +530,16 @@ test('专职代码审查 Agent 只做审查，有问题时由主管退回进行�
     assert.equal(env.supervisor.snapshot().reworkCounts['KB-001'], 1)
     // 绝不自动启动执行 Agent 返工
     assert.equal(env.codex.list('KB-001').length, 0)
+
+    const rejectedReview = env.supervisor.listReviews('KB-001')[0]!
+    assert.ok(rejectedReview.reportPath)
+    const markdown = await readFile(rejectedReview.reportPath, 'utf8')
+    assert.match(markdown, /## \[P0\]/)
+    assert.match(markdown, /原因：空 token/)
+    assert.match(markdown, /影响：未认证/)
+    assert.match(markdown, /建议验证：/)
+    assert.match(markdown, /## 审查限制/)
+    assert.equal(env.supervisorMock.calls.find((call) => call.method === 'thread/start')?.params.ephemeral, true)
 
     // 模拟人工重新提交到 in_review 后再次审查通过
     await env.board.mutate(undefined, (draft) => {
@@ -1030,7 +1043,7 @@ test('[P2-7] 审查报告含 blocker/major 却返回 pass 时，服务端强制�
       return JSON.stringify({
         verdict: 'pass',
         summary: '模型误判为通过',
-        findings: [{ severity: 'blocker', file: 'server/http.ts', line: '99', issue: '缺少权限校验', suggestion: '补充鉴权' }],
+        findings: [{ severity: 'blocker', file: 'server/http.ts', line: '99', issue: '缺少权限校验', suggestion: '补充鉴权', reason: '未认证请求未被拦截', impact: '越权访问', verification: '人工检查无凭证请求应返回 401' }],
       })
     }
     if (prompt.includes('专职代码审查 Agent 已完成审查')) {
@@ -1057,6 +1070,60 @@ test('[P2-7] 审查报告含 blocker/major 却返回 pass 时，服务端强制�
   } finally {
     await env.close()
   }
+})
+
+test('审查缺少证据字段时保存失败报告并保留原始输出，不交给主管自动流转', async () => {
+  const env = await setupEnv(() => JSON.stringify({ verdict: 'pass', summary: '不完整报告', findings: [{ severity: 'major', issue: '缺少依据', suggestion: '处理' }] }))
+  try {
+    await env.board.mutate(undefined, (draft) => { draft.tasks[0].status = 'in_review' })
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+    const review = env.supervisor.listReviews('KB-001')[0]!
+    assert.equal(review.status, 'failed')
+    assert.match(review.output, /不完整报告/)
+    assert.match(await readFile(review.reportPath!, 'utf8'), /审查失败，不能视为通过/)
+    assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+    assert.equal(env.supervisorMock.calls.filter((call) => call.method === 'turn/start').length, 1)
+  } finally { await env.close() }
+})
+
+test('报告目录不可写时审查失败并阻止主管推进，状态明确提示报告保存失败', async () => {
+  const env = await setupEnv(() => JSON.stringify({ verdict: 'pass', summary: '静态审查无问题', findings: [] }))
+  try {
+    await writeFile(join(env.directory, 'review_log'), '模拟路径被普通文件占用')
+    await env.board.mutate(undefined, (draft) => { draft.tasks[0].status = 'in_review' })
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+    const review = env.supervisor.listReviews('KB-001')[0]!
+    assert.equal(review.status, 'failed')
+    assert.match(review.error!, /报告保存失败/)
+    assert.equal(review.reportPath, undefined)
+    assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+    assert.equal(env.supervisorMock.calls.filter((call) => call.method === 'turn/start').length, 1)
+  } finally { await env.close() }
+})
+
+test('MD 留存成功但台账保存失败时，另存失败说明并让最终记录指向失败报告', async () => {
+  const env = await setupEnv(() => JSON.stringify({ verdict: 'pass', summary: '模型静态结论', findings: [] }))
+  try {
+    await env.board.mutate(undefined, (draft) => { draft.tasks[0].status = 'in_review' })
+    const service = env.supervisor as any
+    const persist = service.persist.bind(service)
+    let writes = 0
+    service.persist = (...args: unknown[]) => ++writes === 2 ? Promise.reject(new Error('模拟结论台账落盘失败')) : persist(...args)
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+    const review = env.supervisor.listReviews('KB-001')[0]!
+    assert.equal(review.status, 'failed')
+    assert.equal((await readdir(join(env.directory, 'review_log'))).length, 2)
+    const markdown = await readFile(review.reportPath!, 'utf8')
+    assert.match(markdown, /审查失败，不能视为通过/)
+    assert.match(markdown, /模拟结论台账落盘失败/)
+    assert.match(markdown, /先前的模型结论报告/)
+    assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+    const disk = JSON.parse(await readFile(join(env.directory, 'supervisor', 'state.json'), 'utf8'))
+    assert.equal(disk.reviews[0].reportPath, review.reportPath)
+  } finally { await env.close() }
 })
 
 test('[P2-8] 关闭在途主管会话立即取消等待，且重启门禁拦截运行中的主管会话并可安全回滚', async () => {

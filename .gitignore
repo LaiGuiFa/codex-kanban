@@ -15,3 +15,4 @@ dist/
 one_time_key.json
 one_time_key.json.*.tmp
 coverage/
+review_log/

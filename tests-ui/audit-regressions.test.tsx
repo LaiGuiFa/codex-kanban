@@ -60,6 +60,27 @@ function visibility(state: 'visible' | 'hidden') {
   fireEvent(document, new Event('visibilitychange'))
 }
 
+it('新审查报告显示原因、影响、建议验证、限制与留存路径，旧报告仍可查看', async () => {
+  mockApi()
+  const reviews = [
+    { id: 'new', status: 'completed', createdAt: 2, model: 'test', reportPath: 'E:\\kanban\\review_log\\报告.md', report: {
+      verdict: 'changes_requested', summary: '发现越权问题', limitations: '仅静态审查，未运行测试。',
+      findings: [{ severity: 'major', file: 'auth.ts', line: '10-12', issue: '权限缺失', reason: '空 token 未被拦截', impact: '未认证用户可访问', verification: '人工检查空 token 返回 401', suggestion: '增加检查' }],
+    } },
+    { id: 'old', status: 'completed', createdAt: 1, model: 'test', report: { verdict: 'pass', summary: '旧版审查结论', findings: [] } },
+  ]
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(String(input).includes('/session') ? { csrf: 'csrf-test' } : { reviews }), { status: 200, headers: { 'Content-Type': 'application/json' } })))
+  render(<ReviewPanel task={task} project={project} reworkCount={0} maxReworkCycles={2} onOpenSupervisor={vi.fn()} onRefreshSupervisor={vi.fn()} />)
+  expect(await screen.findByText('原因：空 token 未被拦截')).toBeTruthy()
+  expect(screen.getByText('影响：未认证用户可访问')).toBeTruthy()
+  expect(screen.getByText('建议验证：人工检查空 token 返回 401')).toBeTruthy()
+  expect(screen.getByText('P1 · 严重')).toBeTruthy()
+  expect(screen.getByText(/审查限制：仅静态审查/)).toBeTruthy()
+  expect(screen.getByText('E:\\kanban\\review_log\\报告.md')).toBeTruthy()
+  fireEvent.change(screen.getByRole('combobox', { name: '选择历史审查记录' }), { target: { value: 'old' } })
+  expect(await screen.findByText('旧版审查结论')).toBeTruthy()
+})
+
 it('保存期间详情顶栏不可编辑或移入垃圾箱，隐藏执行页签不读取模型', async () => {
   const fetcher = mockApi()
   const edit = vi.fn()
