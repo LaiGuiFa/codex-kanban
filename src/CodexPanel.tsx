@@ -70,6 +70,9 @@ export function CodexPanel({
   const generation = useRef(0)
   const endpoint = `/api/tasks/${encodeURIComponent(task.id)}/codex/runs`
   const current = runs.find((run) => run.id === selected) ?? runs[0]
+  const currentId = current?.id
+  const currentPermission = current?.requested.permission
+  const currentApproval = current?.requested.approval
   const activeRun = runs.find(live)
   const hasLive = Boolean(activeRun)
   const canStart = loaded && !hasLive && ['todo', 'in_progress'].includes(task.status) && !!project?.path
@@ -98,6 +101,12 @@ export function CodexPanel({
     setModel(initialTaskModel(task.modelId))
     setReasoningEffort('')
   }, [task.id, task.modelId])
+  useEffect(() => {
+    if (!currentId || !currentPermission || !currentApproval) return
+    setPermission(currentPermission)
+    setApproval(currentApproval)
+    setFullAccess(false)
+  }, [currentId, currentPermission, currentApproval])
   useEffect(() => {
     if (reasoningEffort && !selectedEffort) setReasoningEffort('')
   }, [reasoningEffort, selectedEffort])
@@ -161,8 +170,8 @@ export function CodexPanel({
       operationId: crypto.randomUUID(), expectedVersion: task.version ?? 1,
       model: continuing && current ? current.requested.model : model,
       ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
-      permission: continuing && current ? current.requested.permission : permission,
-      approval: continuing && current ? current.requested.approval : approval,
+      permission,
+      approval,
       fullAccessConfirmed: fullAccess,
       ...(continuing && current
         ? { parentRunId: current.id, message: message.trim() }
@@ -186,8 +195,7 @@ export function CodexPanel({
     }
   })
   const action = (name: string, body: unknown = {}) => perform(() => serviceRequest(`/api/codex/runs/${current!.id}/${name}`, 'POST', body))
-  const effectivePermission = continuing && current ? current.requested.permission : permission
-  const submitDisabled = busy || (!attempt && (!canStart || (effectivePermission === 'danger-full-access' && !fullAccess) || (continuing && !message.trim())))
+  const submitDisabled = busy || (!attempt && (!canStart || (permission === 'danger-full-access' && !fullAccess) || (continuing && !message.trim())))
   const submitButton = (
     <button type="submit" form={formId} className="button primary" disabled={submitDisabled}>
       <Play size={14} />
@@ -235,59 +243,61 @@ export function CodexPanel({
                 />
                 <div>
                   <strong>继续当前选中的历史会话</strong>
-                  <span>沿用模型（{current.requested.model}）、思考强度（{reasoningEffortLabel(current.requested.reasoningEffort)}）与权限设置</span>
+                  <span>沿用模型（{current.requested.model}）与思考强度（{reasoningEffortLabel(current.requested.reasoningEffort)}）；本轮执行权限和审批策略可在下方调整</span>
                 </div>
               </label>
             )}
 
-            {!continuing && (
-              <div className="codex-param-grid">
-                <label className="field">
-                  <span>实际模型</span>
-                  <div className="select-wrap">
-                    <select value={model} onChange={(event) => { setModel(event.target.value); setReasoningEffort('') }}>
-                      <option value="default">跟随 Codex 默认模型{models.find((entry) => entry.isDefault) ? `（${models.find((entry) => entry.isDefault)!.name}）` : ''}</option>
-                      {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}
-                      {model !== 'default' && !models.some((entry) => entry.id === model) && <option value={model}>{model}</option>}
-                    </select>
-                    <ChevronDown size={14} />
-                  </div>
-                </label>
+            <div className="codex-param-grid">
+              {!continuing && (
+                <>
+                  <label className="field">
+                    <span>实际模型</span>
+                    <div className="select-wrap">
+                      <select value={model} onChange={(event) => { setModel(event.target.value); setReasoningEffort('') }}>
+                        <option value="default">跟随 Codex 默认模型{models.find((entry) => entry.isDefault) ? `（${models.find((entry) => entry.isDefault)!.name}）` : ''}</option>
+                        {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}
+                        {model !== 'default' && !models.some((entry) => entry.id === model) && <option value={model}>{model}</option>}
+                      </select>
+                      <ChevronDown size={14} />
+                    </div>
+                  </label>
 
-                <label className="field">
-                  <span>思考强度</span>
-                  <div className="select-wrap">
-                    <select value={selectedEffort} disabled={supportedEfforts.length === 0} onChange={(event) => setReasoningEffort(event.target.value)}>
-                      <option value="">跟随 Codex 配置</option>
-                      {supportedEfforts.map((option) => <option key={option.reasoningEffort} value={option.reasoningEffort} title={option.description}>{reasoningEffortLabel(option.reasoningEffort)}</option>)}
-                    </select>
-                    <ChevronDown size={14} />
-                  </div>
-                  {supportedEfforts.length === 0 && <span className="field-caption">点右上角「刷新模型」加载可用档位</span>}
-                </label>
+                  <label className="field">
+                    <span>思考强度</span>
+                    <div className="select-wrap">
+                      <select value={selectedEffort} disabled={supportedEfforts.length === 0} onChange={(event) => setReasoningEffort(event.target.value)}>
+                        <option value="">跟随 Codex 配置</option>
+                        {supportedEfforts.map((option) => <option key={option.reasoningEffort} value={option.reasoningEffort} title={option.description}>{reasoningEffortLabel(option.reasoningEffort)}</option>)}
+                      </select>
+                      <ChevronDown size={14} />
+                    </div>
+                    {supportedEfforts.length === 0 && <span className="field-caption">点右上角「刷新模型」加载可用档位</span>}
+                  </label>
+                </>
+              )}
 
-                <label className="field">
-                  <span>执行权限</span>
-                  <div className="select-wrap">
-                    <select value={permission} onChange={(event) => { setPermission(event.target.value as CodexPermission); setFullAccess(false) }}>
-                      {Object.entries(CODEX_PERMISSIONS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-                    </select>
-                    <ChevronDown size={14} />
-                  </div>
-                </label>
+              <label className="field">
+                <span>执行权限</span>
+                <div className="select-wrap">
+                  <select value={permission} onChange={(event) => { setPermission(event.target.value as CodexPermission); setFullAccess(false) }}>
+                    {Object.entries(CODEX_PERMISSIONS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
+              </label>
 
-                <label className="field">
-                  <span>审批策略</span>
-                  <div className="select-wrap">
-                    <select value={approval} onChange={(event) => setApproval(event.target.value as CodexApproval)}>
-                      <option value="never">禁止提权（越界操作自动拒绝）</option>
-                      <option value="on-request">按需向人工申请审批</option>
-                    </select>
-                    <ChevronDown size={14} />
-                  </div>
-                </label>
-              </div>
-            )}
+              <label className="field">
+                <span>审批策略</span>
+                <div className="select-wrap">
+                  <select value={approval} onChange={(event) => setApproval(event.target.value as CodexApproval)}>
+                    <option value="never">禁止提权（越界操作自动拒绝）</option>
+                    <option value="on-request">按需向人工申请审批</option>
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
+              </label>
+            </div>
 
             {!continuing && (
               <div className="codex-context-checks">
@@ -312,7 +322,7 @@ export function CodexPanel({
               </div>
             )}
 
-            {effectivePermission === 'danger-full-access' && (
+            {permission === 'danger-full-access' && (
               <label className="codex-check codex-warning">
                 <input required type="checkbox" checked={fullAccess} onChange={(event) => setFullAccess(event.target.checked)} />
                 <span>我明确允许本次全权限执行，理解其可修改项目外文件并访问网络。</span>

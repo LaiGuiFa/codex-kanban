@@ -555,7 +555,13 @@ test('Codex 限制额外字段、过期版本、人工状态、全权限确认�
     await assert.rejects(f.service.start(f.taskId, f.args()), /同一项目/)
     await f.service.stop(run.id)
     await waitFor(f.service, f.taskId, (run) => run.status === 'interrupted')
-    await assert.rejects(f.service.start(f.taskId, f.args({ parentRunId: run.id, message: '不允许静默提权', permission: 'danger-full-access', fullAccessConfirmed: true })), /沿用|同一任务/)
+    await assert.rejects(f.service.start(f.taskId, f.args({ parentRunId: run.id, message: '不允许静默提权', permission: 'danger-full-access' })), /全权限必须/)
+    await f.service.start(f.taskId, f.args({ parentRunId: run.id, message: '人工确认后继续执行', permission: 'danger-full-access', approval: 'on-request', fullAccessConfirmed: true }))
+    const continued = await waitFor(f.service, f.taskId, (entry) => entry.parentRunId === run.id && !!entry.turnId)
+    assert.equal(continued.threadId, run.threadId)
+    assert.equal(continued.requested.permission, 'danger-full-access')
+    assert.equal(continued.requested.approval, 'on-request')
+    assert.deepEqual(continued.turnPolicy, { type: 'dangerFullAccess' })
   } finally { await f.close() }
 })
 

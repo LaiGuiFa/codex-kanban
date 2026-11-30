@@ -635,7 +635,8 @@ export class CodexService {
       }
       const parent = args.parentRunId ? this.get(args.parentRunId) : undefined
       const requested = { model: args.model, permission: args.permission, approval: args.approval, ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}) }
-      if (parent && (parent.taskId !== taskId || !parent.threadId || active(parent) || parent.status === 'queued' || !samePath(parent.cwd, cwd) || JSON.stringify(parent.requested) !== JSON.stringify(requested))) throw new BoardError(409, 'codex_resume', '继续会话必须使用同一任务、目录、模型、思考强度和权限，且上一轮已结束。')
+      // 续聊允许人工调整本轮权限和审批策略，其他会话关联条件仍保持一致。
+      if (parent && (parent.taskId !== taskId || !parent.threadId || active(parent) || parent.status === 'queued' || !samePath(parent.cwd, cwd) || parent.requested.model !== requested.model || parent.requested.reasoningEffort !== requested.reasoningEffort)) throw new BoardError(409, 'codex_resume', '继续会话必须使用同一任务、目录、模型和思考强度，且上一轮已结束。')
       const branches = await assertTaskBranch(cwd, task.targetBranch)
       if (parent && branches.state !== 'non_git' && (parent.targetBranch ?? (parent.gitBaseline?.head ? parent.gitBaseline.branch : undefined)) !== task.targetBranch) {
         throw new BoardError(409, 'codex_resume_branch', '旧会话的目标分支与任务不一致或缺少可靠分支记录，不能继续该会话。请确认任务目标分支后发起新一轮执行。')
