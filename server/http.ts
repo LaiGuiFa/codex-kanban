@@ -6,7 +6,7 @@ import { handleMcp } from './mcp.ts'
 import { z } from 'zod'
 import type { AttachmentStore } from './attachments.ts'
 import { taskProject, validateBoard, type BoardData } from '../src/data.ts'
-import { projectGitOverview, projectGitPatch } from './git.ts'
+import { projectGitBranches, projectGitOverview, projectGitPatch } from './git.ts'
 import type { GitMode } from '../src/git-types.ts'
 import type { CodexService } from './codex.ts'
 import type { SupervisorService } from './supervisor.ts'
@@ -333,6 +333,18 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           }
         }
         throw new BoardError(405, 'method', '请求方法不支持。')
+      }
+      const gitBranches = /^\/api\/projects\/([^/]+)\/git\/branches$/.exec(url.pathname)
+      if (gitBranches && request.method === 'GET') {
+        if ([...url.searchParams.keys()].some((key) => key !== 'taskId')) throw new BoardError(400, 'git_query', '分支查询参数无效。')
+        const board = store.snapshot()
+        const projectId = decodeParam(gitBranches[1])
+        const taskId = url.searchParams.get('taskId')
+        const task = taskId === null ? undefined : board.tasks.find((entry) => entry.id === taskId && entry.projectId === projectId)
+        if (taskId !== null && !task) throw new BoardError(404, 'task', '任务不存在或不属于此项目。')
+        const project = task ? taskProject(task, board.projects) : board.projects.find((entry) => entry.id === projectId)
+        if (!project) throw new BoardError(404, 'project', '项目不存在。')
+        json(response, 200, await projectGitBranches(project.path)); return
       }
       const gitView = /^\/api\/projects\/([^/]+)\/git$/.exec(url.pathname)
       if (gitView && request.method === 'GET') {

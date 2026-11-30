@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { once } from 'node:events'
 import { CodexService } from '../server/codex.ts'
 import { AttachmentStore } from '../server/attachments.ts'
@@ -76,6 +78,146 @@ async function waitFor(service: CodexService, taskId: string, check: (run: Codex
   }
   assert.fail(JSON.stringify(service.list(taskId)))
 }
+
+const execGit = promisify(execFile)
+const branchGit = (cwd: string, ...args: string[]) => execGit('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { cwd, windowsHide: true })
+async function prepareBranches(f: Awaited<ReturnType<typeof fixture>>, bind = true) {
+  await branchGit(f.directory, 'init', '-q', '-b', 'main')
+  await branchGit(f.directory, '-c', 'user.name=Kanban test', '-c', 'user.email=kanban-test@example.invalid', 'commit', '-qm', 'branch fixture', '--allow-empty')
+  await branchGit(f.directory, 'branch', 'other')
+  if (bind) await f.board.mutate(undefined, (board) => { board.tasks[0].targetBranch = 'main' })
+}
+
+test('KB-017：旧 Git 任务需明确绑定，首次及继续执行均拒绝分支不符、分离 HEAD 和已删除分支', async () => {
+  const f = await fixture()
+  try {
+    await prepareBranches(f, false)
+    await assert.rejects(f.service.start(f.taskId, f.args()), /明确确认并保存目标分支/)
+    assert.equal(f.service.list(f.taskId).length, 0)
+    await f.board.mutate(undefined, (board) => { board.tasks[0].targetBranch = 'other' })
+    await assert.rejects(f.service.start(f.taskId, f.args()), /当前分支「main」.*目标分支「other」/)
+    assert.equal(f.mock.calls.length, 0)
+    await f.board.mutate(undefined, (board) => { board.tasks[0].targetBranch = 'main' })
+    const first = await f.service.start(f.taskId, f.args())
+    const completed = await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    assert.equal(first.targetBranch, 'main')
+    assert.equal(completed.targetBranch, 'main')
+    const persisted = JSON.parse(await readFile(join(f.directory, 'codex-runs', 'runs', `${first.id}.json`), 'utf8'))
+    assert.equal(persisted.targetBranch, 'main')
+    await branchGit(f.directory, 'checkout', '-q', 'other')
+    const continuation = () => f.service.start(f.taskId, f.args({ parentRunId: first.id, message: '继续检查' }))
+    await assert.rejects(continuation(), /当前分支「other」.*目标分支「main」/)
+    await branchGit(f.directory, 'checkout', '--detach', '-q', 'HEAD')
+    await assert.rejects(continuation(), /分离 HEAD/)
+    await branchGit(f.directory, 'checkout', '-q', 'other')
+    await branchGit(f.directory, 'branch', '-D', 'main')
+    await assert.rejects(continuation(), /不存在或已删除/)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 1)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'thread/resume').length, 0)
+    await assert.rejects(f.board.mutate(undefined, (board) => { board.tasks[0].targetBranch = 'other' }), /目标分支已锁定/)
+  } finally { await f.close() }
+})
+
+test('KB-017：无提交及读取失败均在连接 Codex 前阻止，非 Git 原流程无需绑定', async () => {
+  const f = await fixture()
+  try {
+    await branchGit(f.directory, 'init', '-q', '-b', 'main')
+    await assert.rejects(f.service.start(f.taskId, f.args()), /尚无提交/)
+    await writeFile(join(f.directory, '.git', 'HEAD'), 'broken\n')
+    await assert.rejects(f.service.start(f.taskId, f.args()), /无法读取.*Git/)
+    assert.equal(f.mock.calls.length, 0)
+    assert.equal(f.service.list(f.taskId).length, 0)
+  } finally { await f.close() }
+  const plain = await fixture()
+  try {
+    await plain.service.start(plain.taskId, plain.args())
+    await waitFor(plain.service, plain.taskId, (run) => run.status === 'completed')
+    assert.equal(plain.board.snapshot().tasks[0].targetBranch, undefined)
+  } finally { await plain.close() }
+})
+
+test('KB-017：排队后人工切分支，实际派发前阻止且沿用原并发限制', async () => {
+  const f = await fixture({ hold: true }, { maxConcurrent: 1, cooldownMs: 0 })
+  try {
+    await prepareBranches(f)
+    await f.board.mutate(undefined, (board) => { board.tasks.push({ ...board.tasks[0], id: 'branch-queued' }) })
+    await f.service.start(f.taskId, f.args())
+    const first = await waitFor(f.service, f.taskId, (run) => run.status === 'running' && !!run.turnId)
+    const queued = await f.service.start('branch-queued', f.args({ expectedVersion: f.board.snapshot().tasks[1].version! }))
+    assert.equal(queued.status, 'queued')
+    assert.equal(queued.targetBranch, 'main')
+    await branchGit(f.directory, 'checkout', '-q', 'other')
+    f.mock.send('turn/completed', { turn: { id: first.turnId, status: 'completed' } })
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'in_review' })
+    const blocked = await waitFor(f.service, 'branch-queued', (run) => run.status === 'failed')
+    assert.match(blocked.error!, /当前分支「other」.*目标分支「main」/)
+    assert.equal(f.board.snapshot().tasks[1].status, 'todo')
+    assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 1)
+    assert.equal(f.mock.paths.length, 1)
+    assert.equal(f.service.queueSnapshot().maxConcurrent, 1)
+  } finally { await f.close() }
+})
+
+test('KB-017：连接等待期间切换分支，发送前复查且不覆盖工作区内容', async () => {
+  const f = await fixture({ blockConnect: true })
+  try {
+    await prepareBranches(f)
+    await writeFile(join(f.directory, 'user-changes.txt'), '人工未提交内容\n')
+    await f.service.start(f.taskId, f.args())
+    await f.mock.connectStarted
+    await branchGit(f.directory, 'checkout', '-q', 'other')
+    f.mock.releaseConnect()
+    const blocked = await waitFor(f.service, f.taskId, (run) => run.status === 'failed')
+    assert.match(blocked.error!, /当前分支「other」.*目标分支「main」/)
+    assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+    assert.equal(f.board.snapshot().tasks[0].status, 'todo')
+    assert.equal(await readFile(join(f.directory, 'user-changes.txt'), 'utf8'), '人工未提交内容\n')
+    assert.equal((await branchGit(f.directory, 'branch', '--show-current')).stdout.trim(), 'other')
+  } finally { f.mock.releaseConnect(); await f.close() }
+})
+
+test('KB-017：旧会话无可靠分支记录时禁止续聊，允许确认分支后新开执行', async () => {
+  const f = await fixture()
+  let reopened: CodexService | undefined
+  try {
+    await prepareBranches(f)
+    const first = await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    await f.service.close()
+    const file = join(f.directory, 'codex-runs', 'runs', `${first.id}.json`)
+    const legacy = JSON.parse(await readFile(file, 'utf8'))
+    delete legacy.targetBranch
+    delete legacy.gitBaseline
+    await writeFile(file, JSON.stringify(legacy))
+    reopened = await CodexService.open(f.directory, f.board, f.mock.connect)
+    await assert.rejects(reopened.start(f.taskId, f.args({ parentRunId: first.id, message: '继续' })), /缺少可靠分支记录/)
+    const fresh = await reopened.start(f.taskId, f.args())
+    const completed = await waitFor(reopened, f.taskId, (run) => run.id === fresh.id && run.status === 'completed')
+    assert.equal(completed.targetBranch, 'main')
+    assert.equal(f.mock.calls.filter((call) => call.method === 'thread/resume').length, 0)
+  } finally { await reopened?.close(); await f.close() }
+})
+
+test('KB-017：同分支可续聊，已执行任务退回待办后仍禁止改绑及清除', async () => {
+  const f = await fixture({}, { cooldownMs: 0 })
+  try {
+    await prepareBranches(f)
+    const first = await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (run) => run.status === 'completed')
+    await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'todo' })
+    for (const targetBranch of ['other', undefined]) {
+      await assert.rejects(f.board.mutate(undefined, (board) => { board.tasks[0].targetBranch = targetBranch }), /目标分支已锁定/)
+    }
+    const second = await f.service.start(f.taskId, f.args({ parentRunId: first.id, message: '继续同分支检查' }))
+    const completed = await waitFor(f.service, f.taskId, (run) => run.id === second.id && run.status === 'completed')
+    assert.equal(completed.targetBranch, 'main')
+    assert.equal(completed.gitBaseline?.branch, 'main')
+    assert.equal(f.mock.calls.filter((call) => call.method === 'thread/resume').length, 1)
+    assert.equal(f.mock.calls.filter((call) => call.method === 'turn/start').length, 2)
+    assert.equal((await branchGit(f.directory, 'branch', '--show-current')).stdout.trim(), 'main')
+  } finally { await f.close() }
+})
 
 test('重启门禁复用执行状态判断，活动和结果未知会话均拒绝，完成后允许', async () => {
   const f = await fixture({ hold: true })

@@ -411,6 +411,10 @@ export function TaskDetail({
                   {modelLabel(task.modelId, codexModels)}
                 </span>
               </div>
+              <div className="sidebar-prop-item">
+                <span className="sidebar-prop-label">目标分支</span>
+                <span className="sidebar-prop-value">{task.targetBranch ?? '未绑定（Git 项目执行前需编辑确认）'}</span>
+              </div>
             </div>
           </section>
 

@@ -1,4 +1,9 @@
 export type GitMode = 'staged' | 'unstaged' | 'untracked'
+export interface GitBranches {
+  state: 'ready' | 'non_git' | 'unborn' | 'detached'
+  currentBranch: string | null
+  branches: string[]
+}
 export type GitFileBaselineStatus = 'task_new' | 'task_modified' | 'preexisting'
 export interface GitStat { added: number | null; deleted: number | null }
 export interface GitBaselineEntry {

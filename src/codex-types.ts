@@ -50,6 +50,7 @@ export interface CodexRun {
   postLaunchTaskVersion?: number
   title: string
   cwd: string
+  targetBranch?: string
   createdAt: number
   updatedAt: number
   status: CodexRunStatus

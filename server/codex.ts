@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
 import { samePath, writeJsonAtomic } from './fs-atomic.ts'
-import { captureGitBaseline } from './git.ts'
+import { assertTaskBranch, captureGitBaseline } from './git.ts'
 import type { AttachmentStore } from './attachments.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
 import type { CodexModel, CodexPromptPreview, CodexQueueSnapshot, CodexRun, CodexStart } from '../src/codex-types.ts'
@@ -31,7 +31,7 @@ const MAX_OUTPUT = 64_000
 const MODEL_CACHE_TTL = 5 * 60_000
 const DEFAULT_MAX_STORED_RUNS = 200
 const storedRunSchema = z.object({
-  id: z.uuid(), taskId: z.string(), projectId: z.string(), taskVersion: z.number().int().positive(), title: z.string(), cwd: z.string(), fingerprint: z.string(),
+  id: z.uuid(), taskId: z.string(), projectId: z.string(), taskVersion: z.number().int().positive(), title: z.string(), cwd: z.string(), targetBranch: z.string().min(1).max(1000).optional(), fingerprint: z.string(),
   createdAt: z.number(), updatedAt: z.number(), requested: z.object({ model: z.string(), permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']), approval: z.enum(['never', 'on-request']), reasoningEffort: reasoningEffortSchema.optional() }),
   prompt: z.string(), output: z.string(), truncated: z.boolean(), events: z.array(z.object({ time: z.number(), text: z.string() })), pendingApprovals: z.array(z.object({ id: z.uuid(), method: z.string(), details: z.string() })),
   status: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'completed', 'failed', 'interrupted', 'disconnected']), priorTurnIds: z.array(z.string()).optional(), threadId: z.string().optional(), turnId: z.string().optional(),
@@ -636,6 +636,10 @@ export class CodexService {
       const parent = args.parentRunId ? this.get(args.parentRunId) : undefined
       const requested = { model: args.model, permission: args.permission, approval: args.approval, ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}) }
       if (parent && (parent.taskId !== taskId || !parent.threadId || active(parent) || parent.status === 'queued' || !samePath(parent.cwd, cwd) || JSON.stringify(parent.requested) !== JSON.stringify(requested))) throw new BoardError(409, 'codex_resume', '继续会话必须使用同一任务、目录、模型、思考强度和权限，且上一轮已结束。')
+      const branches = await assertTaskBranch(cwd, task.targetBranch)
+      if (parent && branches.state !== 'non_git' && (parent.targetBranch ?? (parent.gitBaseline?.head ? parent.gitBaseline.branch : undefined)) !== task.targetBranch) {
+        throw new BoardError(409, 'codex_resume_branch', '旧会话的目标分支与任务不一致或缺少可靠分支记录，不能继续该会话。请确认任务目标分支后发起新一轮执行。')
+      }
       if (args.reasoningEffort) {
         const model = (await this.fetchModels(cwd)).find((entry) => args.model === 'default' ? entry.isDefault : entry.id === args.model)
         if (!model?.supportedReasoningEfforts?.some((option) => option.reasoningEffort === args.reasoningEffort)) throw new BoardError(400, 'codex_effort', '所选模型不支持该思考强度，请刷新模型后重新选择。')
@@ -653,6 +657,7 @@ export class CodexService {
       const hasEarlierQueued = !isAlreadyInProgress && this.queuedRunsSorted().length > 0
       const shouldQueue = !slot.canStart || hasEarlierQueued
       const record: StoredRun = { id: args.operationId, fingerprint, taskId, projectId: project.id, taskVersion: task.version!, title: task.title, cwd,
+        ...(task.targetBranch !== undefined ? { targetBranch: task.targetBranch } : {}),
         createdAt: now, updatedAt: now, status: shouldQueue ? 'queued' : 'starting', requested,
         parentRunId: parent?.id, threadId: parent?.threadId, prompt, output: '', truncated: false,
         events: shouldQueue ? [{ time: now, text: `已加入执行排队：${slot.reason ?? '等待前序排队任务启动'}。` }] : [],
@@ -676,6 +681,8 @@ export class CodexService {
     try {
       const run = this.get(id)
       if (this.closing || this.get(id).status !== 'starting') return
+      await this.projectPath(run.cwd)
+      await assertTaskBranch(run.cwd, run.targetBranch)
       rpc = await this.connect(run.cwd, (message) => this.track(this.handle(id, message)), (error) => {
         connectionFailure = error
         this.connections.delete(id)
@@ -711,7 +718,7 @@ export class CodexService {
         if (connectionFailure) throw connectionFailure
         if (this.closing || this.get(id).status !== 'starting') throw new BoardError(503, 'closed', '服务已关闭或启动已取消，任务消息未发送。')
         const task = board.tasks.find((entry) => entry.id === run.taskId)
-        if (!task || task.version !== args.expectedVersion || !['todo', 'in_progress'].includes(task.status) || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
+        if (!task || task.version !== args.expectedVersion || task.targetBranch !== run.targetBranch || !['todo', 'in_progress'].includes(task.status) || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
         launchChange = { status: task.status, updatedAt: task.updatedAt, activityId: randomUUID() }
         task.status = 'in_progress'; task.updatedAt = Date.now()
         task.activity.push({ id: launchChange.activityId, kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: Date.now() })
@@ -725,6 +732,8 @@ export class CodexService {
         if (!current.gitBaseline && gitBaseline) current.gitBaseline = gitBaseline
         current.turnPolicy = policy; current.status = 'running'; this.event(current, '模型、目录和线程权限已核对，准备发送本轮消息。')
       })
+      // 连接、排队和权限核对期间都可能发生人工切分支，发送前再次读取。
+      await assertTaskBranch(run.cwd, run.targetBranch)
       submitted = true
       const started = await rpc.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: run.prompt }] })
       await this.change(id, (current) => { if (typeof started.turn?.id === 'string' && (!current.turnId || current.turnId === started.turn.id)) current.turnId = started.turn.id })

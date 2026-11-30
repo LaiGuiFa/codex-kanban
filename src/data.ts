@@ -94,6 +94,7 @@ export interface Task {
   description: string
   projectId: string
   projectSnapshot?: Project
+  targetBranch?: string
   modelId: string
   urgency: Urgency
   status: Status
@@ -116,7 +117,7 @@ export interface BoardData {
   projects: Project[]
   nextNumber: number
 }
-export type TaskDraft = Pick<Task, 'title' | 'description' | 'projectId' | 'modelId' | 'urgency' | 'checklist' | 'attachments'>
+export type TaskDraft = Pick<Task, 'title' | 'description' | 'projectId' | 'targetBranch' | 'modelId' | 'urgency' | 'checklist' | 'attachments'>
 
 export function hasTaskId(board: Pick<BoardData, 'tasks' | 'trashedTasks'>, id: string): boolean {
   return board.tasks.some((task) => task.id === id) || (board.trashedTasks ?? []).some((task) => task.id === id)
@@ -317,6 +318,7 @@ export function validateBoard(value: unknown): BoardData {
       !Number.isFinite(new Date(t.createdAt).getTime()) || !Number.isFinite(new Date(t.updatedAt).getTime()) ||
       (t.version !== undefined && (!Number.isSafeInteger(t.version) || t.version < 1))) throw new Error('invalid task')
     if (t.projectSnapshot !== undefined && (!validProject(t.projectSnapshot) || t.projectSnapshot.id !== t.projectId)) throw new Error('invalid task project')
+    if (t.targetBranch !== undefined && (typeof t.targetBranch !== 'string' || !t.targetBranch || t.targetBranch.length > 1000 || /[\x00-\x20\x7f]/.test(t.targetBranch))) throw new Error('invalid target branch')
     const checklist = t.checklist === undefined ? [] : t.checklist
     const attachments = t.attachments ?? []
     if (!Array.isArray(attachments) || attachments.length > MAX_TASK_ATTACHMENTS) throw new Error('invalid attachments')

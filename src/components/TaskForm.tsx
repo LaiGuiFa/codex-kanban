@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
@@ -26,6 +26,8 @@ import {
   type TaskDraft,
 } from '../data'
 import type { CodexModel } from '../codex-types'
+import type { GitBranches } from '../git-types'
+import { serviceRequest } from '../api'
 import { Attachments } from '../Attachments'
 import { Modal, STATUS_ICONS, UrgencyMark } from './ui'
 
@@ -60,6 +62,7 @@ export function TaskForm({
     title: task?.title ?? '',
     description: task?.description ?? '',
     projectId: task?.projectId ?? initialProject ?? projects[0]?.id ?? '',
+    targetBranch: task?.targetBranch,
     modelId: task?.modelId ?? 'default',
     urgency: task?.urgency ?? 'normal',
     checklist: task?.checklist.map((item) => ({ ...item })) ?? [],
@@ -68,9 +71,37 @@ export function TaskForm({
   const [checklistOpen, setChecklistOpen] = useState(() => (task?.checklist.length ?? 0) > 0)
   const [attachmentsOpen, setAttachmentsOpen] = useState(() => (task?.attachments?.length ?? 0) > 0)
   const [error, setError] = useState('')
+  const [branchInfo, setBranchInfo] = useState<{ key: string; value?: GitBranches; error?: string }>()
+  const [branchRefresh, setBranchRefresh] = useState(0)
+  const [branchConfirmed, setBranchConfirmed] = useState(false)
   const form = useRef<HTMLFormElement>(null)
   const lockedProject = task && isTaskProjectLocked(task) ? taskProject(task, projects) : undefined
   const selectedProject = lockedProject ?? projects.find((p) => p.id === draft.projectId)
+  const branchLocked = !!lockedProject && task?.targetBranch !== undefined
+  const branchKey = `${draft.projectId}\0${selectedProject?.path ?? ''}`
+  const branches = branchInfo?.key === branchKey ? branchInfo.value : undefined
+  const branchesLoading = !branches && !(branchInfo?.key === branchKey && branchInfo.error)
+  useEffect(() => {
+    let active = true
+    setBranchInfo({ key: branchKey })
+    const projectId = draft.projectId
+    const endpoint = `/api/projects/${encodeURIComponent(projectId)}/git/branches${task?.projectId === projectId ? `?taskId=${encodeURIComponent(task.id)}` : ''}`
+    const request = selectedProject?.path ? serviceRequest(endpoint) : Promise.resolve({ state: 'non_git', currentBranch: null, branches: [] })
+    void request.then((value) => {
+      if (!active) return
+      const info = value as GitBranches
+      setBranchInfo({ key: branchKey, value: info })
+      setDraft((current) => {
+        if (info.state === 'non_git') return current
+        if (current.targetBranch !== undefined) return current
+        // 新任务默认当前分支；旧任务还需人工勾选确认，不能只靠默认值绑定。
+        return { ...current, targetBranch: info.currentBranch && info.branches.includes(info.currentBranch) ? info.currentBranch : undefined }
+      })
+    }).catch((error) => {
+      if (active) setBranchInfo({ key: branchKey, error: error instanceof Error ? error.message : '无法读取分支信息，请检查项目目录和 Git 状态。' })
+    })
+    return () => { active = false }
+  }, [branchKey, branchRefresh, draft.projectId, selectedProject?.path, task?.id, task?.projectId, task?.targetBranch, branchLocked])
   const targetStatus = STATUSES.find((s) => s.id === initialStatus)!
   const TargetStatusIcon = STATUS_ICONS[initialStatus]
 
@@ -85,6 +116,22 @@ export function TaskForm({
   }
   const submit = (status: Status) => {
     if (!form.current?.reportValidity()) return
+    if (branchesLoading) {
+      setError('正在读取分支信息，请稍后再保存。')
+      return
+    }
+    if (branchInfo?.error) {
+      setError(branchInfo.error)
+      return
+    }
+    if ((branches?.state === 'ready' && !draft.targetBranch) || (draft.targetBranch !== undefined && !branches?.branches.includes(draft.targetBranch) && !branchLocked)) {
+      setError('请选择有效的已有本地分支后保存；不会自动切换或创建分支。')
+      return
+    }
+    if (task && task.targetBranch === undefined && draft.targetBranch !== undefined && !branchConfirmed) {
+      setError('请明确确认旧任务的目标分支后保存。')
+      return
+    }
     if (!draft.title.trim()) {
       setError('请输入任务标题，标题不能只有空格。')
       return
@@ -284,7 +331,11 @@ export function TaskForm({
                   所属项目 <em>*</em>
                 </span>
                 <div className="select-wrap">
-                  <select required disabled={!!lockedProject} value={draft.projectId} onChange={(e) => set('projectId', e.target.value)}>
+                  <select required disabled={!!lockedProject} value={draft.projectId} onChange={(e) => {
+                    setDraft((current) => ({ ...current, projectId: e.target.value, targetBranch: undefined }))
+                    setBranchConfirmed(false)
+                    setError('')
+                  }}>
                     {(lockedProject ? [lockedProject] : projects).map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
@@ -300,6 +351,40 @@ export function TaskForm({
                   </span>
                 )}
               </label>
+
+              <div className="field">
+                <div className="field-label-row">
+                  <label htmlFor="task-target-branch">目标分支</label>
+                  <button type="button" className="text-button model-refresh-button" disabled={branchesLoading} onClick={() => setBranchRefresh((value) => value + 1)}>
+                    <RefreshCw size={11} />刷新分支
+                  </button>
+                </div>
+                {branchesLoading && <span className="field-caption" role="status">正在读取 Git 分支…</span>}
+                {branchInfo?.key === branchKey && branchInfo.error && <span className="form-error" role="alert">{branchInfo.error}</span>}
+                {branches && branches.state !== 'non_git' && <>
+                  <span className="field-caption">当前分支：{branches.currentBranch ?? '分离 HEAD'}</span>
+                  <div className="select-wrap">
+                    <select id="task-target-branch" disabled={branchLocked} value={draft.targetBranch ?? ''} onChange={(e) => { set('targetBranch', e.target.value || undefined); setBranchConfirmed(false) }}>
+                      <option value="">请选择已有本地分支</option>
+                      {draft.targetBranch && !branches.branches.includes(draft.targetBranch) && <option value={draft.targetBranch}>{draft.targetBranch}（已删除或不可用）</option>}
+                      {branches.branches.map((branch) => <option key={branch} value={branch}>{branch}</option>)}
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                  {draft.targetBranch && !branches.branches.includes(draft.targetBranch) && <span className="form-error" role="alert">目标分支不存在或已删除，执行将被阻止。请人工恢复分支或调整未执行任务设置。</span>}
+                  {branches.state === 'unborn' && <span className="field-caption">当前分支尚无提交。可保存需求；执行前请人工准备已有提交的分支并确认任务设置。</span>}
+                  {branches.state === 'detached' && <span className="field-caption">当前处于分离 HEAD。可选择目标分支保存；执行前必须人工切换到该分支。</span>}
+                  {draft.targetBranch && branches.currentBranch && draft.targetBranch !== branches.currentBranch && <span className="field-caption">当前分支与目标分支不同，执行前请人工切换。</span>}
+                  {branchLocked && <span className="field-caption locked-caption"><Lock size={11} />已开始任务的目标分支已锁定，需换分支时请另建任务。</span>}
+                  {task && task.targetBranch === undefined && draft.targetBranch && <label className="field-caption">
+                    <input type="checkbox" checked={branchConfirmed} onChange={(e) => setBranchConfirmed(e.target.checked)} />
+                    我已确认将旧任务绑定到所选目标分支
+                  </label>}
+                  <span className="field-caption">仅绑定已有本地分支，不自动切换分支或创建 worktree。</span>
+                </>}
+                {branches?.state === 'non_git' && <span className="field-caption">{draft.targetBranch ? `任务绑定「${draft.targetBranch}」，但目录已不是 Git 仓库，执行将被阻止。` : '非 Git 项目，无需选择分支。'}</span>}
+                {branches?.state === 'non_git' && draft.targetBranch && !branchLocked && <button type="button" className="text-button" onClick={() => set('targetBranch', undefined)}>确认改为非 Git 任务，清除分支绑定</button>}
+              </div>
 
               <fieldset className="field urgency-field">
                 <legend>紧急程度</legend>

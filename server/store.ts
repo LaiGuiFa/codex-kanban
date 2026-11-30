@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createDemoBoard, isTaskProjectLocked, MAX_IN_PROGRESS_TASKS, taskProject, validateBoard, type BoardData } from '../src/data.ts'
 import { writeJsonAtomic } from './fs-atomic.ts'
+import { assertTaskBranch } from './git.ts'
 
 export const HUMAN_BOARD_REQUEST_LIMIT = 5_000_000
 const HUMAN_SAVE_ENVELOPE_RESERVE = 64
@@ -109,6 +110,9 @@ export class BoardStore {
       const previousById = new Map([...this.data.tasks, ...(this.data.trashedTasks ?? [])].map((entry) => [entry.id, entry]))
       for (const task of [...draft.tasks, ...(draft.trashedTasks ?? [])]) {
         const previous = previousById.get(task.id)
+        if (previous?.targetBranch !== undefined && previous.targetBranch !== task.targetBranch && isTaskProjectLocked(previous)) {
+          throw new BoardError(409, 'task_branch_locked', '已开始任务的目标分支已锁定，不能修改或清除。请人工切换到绑定分支；需使用其他分支时请另建任务。')
+        }
         if (previous && isTaskProjectLocked(previous)) {
           const project = taskProject(previous, this.data.projects)!
           if (task.projectId !== previous.projectId || task.projectSnapshot &&
@@ -124,6 +128,10 @@ export class BoardStore {
             throw new BoardError(409, 'task_project_locked', '任务项目快照与当前项目不一致，请刷新后重试。')
           }
           if (!task.projectSnapshot && project) task.projectSnapshot = { ...project }
+        }
+        const path = taskProject(task, draft.projects)?.path ?? ''
+        if (task.targetBranch !== undefined && (!previous || previous.targetBranch !== task.targetBranch || task.projectId !== previous.projectId || path !== taskProject(previous, this.data.projects)?.path)) {
+          await assertTaskBranch(path, task.targetBranch, false)
         }
       }
       const next = validateBoard(draft)
