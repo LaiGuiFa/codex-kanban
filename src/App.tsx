@@ -493,15 +493,15 @@ export function App() {
                     </div>
                   </div>
 
-                  {queueStatus && (queueStatus.queuedRuns.length > 0 || queueStatus.coolingSlots.length > 0) && (
+                  {queueStatus && (queueStatus.queuedRuns.length > 0 || queueStatus.coolingSlots.length > 0 || queueStatus.nextReadyAt) && (
                     <div className="execution-queue-bar" role="status">
                       <span className="queue-bar-stat">
                         <Clock3 size={13} />
                         进行中并发：{queueStatus.inProgressCount}/{queueStatus.maxConcurrent}
                       </span>
-                      {queueStatus.coolingSlots.length > 0 && queueStatus.nextReadyAt && (
+                      {queueStatus.nextReadyAt && (
                         <span className="queue-bar-cooldown">
-                          间隔冷却中（{queueStatus.coolingSlots.length} 个空位）：预计 <strong>{formatCooldown(queueStatus.nextReadyAt, nowTick)}</strong> 后可启动下一任务
+                          执行间隔等待中：预计 <strong>{formatCooldown(queueStatus.nextReadyAt, nowTick)}</strong> 后可启动下一任务
                         </span>
                       )}
                       {queueStatus.queuedRuns.length > 0 && (

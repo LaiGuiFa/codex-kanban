@@ -57,7 +57,7 @@ function fake(options: { mismatch?: boolean; hold?: boolean; uncertain?: boolean
   return { connect, connectStarted, calls, paths, answers, send, releaseConnect: () => releaseConnect(), disconnect: () => disconnect(new Error('模拟连接中断')), approve: (id: number, method = 'item/commandExecution/requestApproval') => notify({ id, method, params: { threadId: 'thread-test', turnId: `turn-${turn}`, command: 'echo test', cwd } }) }
 }
 
-async function fixture(options: Parameters<typeof fake>[0] = {}, serviceOptions: { maxConcurrent?: number; cooldownMs?: number } = {}) {
+async function fixture(options: Parameters<typeof fake>[0] = {}, serviceOptions: { maxConcurrent?: number; cooldownMs?: number; startIntervalMs?: number } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'kanban-codex-'))
   const board = await BoardStore.open(directory)
   const data = createDemoBoard()
@@ -65,7 +65,7 @@ async function fixture(options: Parameters<typeof fake>[0] = {}, serviceOptions:
   data.tasks = [{ ...data.tasks[0], projectId: 'kanban', status: 'todo' }]
   await board.replace(0, data)
   const mock = fake(options)
-  const service = await CodexService.open(directory, board, mock.connect, serviceOptions)
+  const service = await CodexService.open(directory, board, mock.connect, { startIntervalMs: 0, ...serviceOptions })
   const args = (changes: Partial<CodexStart> = {}): CodexStart => ({ operationId: randomUUID(), expectedVersion: board.snapshot().tasks[0].version!, model: 'test-model', permission: 'read-only', approval: 'never', fullAccessConfirmed: false, ...changes })
   const taskId = data.tasks[0].id
   return { directory, board, mock, service, args, taskId, close: async () => { await service.close(); await board.close(); await rm(directory, { recursive: true }) } }
@@ -467,21 +467,16 @@ test('连接等待期间任务已修改时拒绝发送，不覆盖人工状态',
   } finally { f.mock.releaseConnect(); await f.close() }
 })
 
-test('同一任务多次退出进行中只占一个冷却槽位，重新占用时不重复计数', async () => {
+test('同一任务多次满载退出只占一个冷却槽位，进行中任务可复用名额', async () => {
   const f = await fixture({}, { maxConcurrent: 2, cooldownMs: 300_000 })
   try {
+    await f.board.mutate(undefined, (board) => { board.tasks.push({ ...board.tasks[0], id: 'occupied-task', status: 'in_progress' }) })
     for (let i = 0; i < 3; i++) {
       await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'in_progress' })
       await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'todo' })
     }
     assert.equal(f.service.queueSnapshot().coolingSlots.length, 1)
-    const secondPath = join(f.directory, 'second-project')
-    await mkdir(secondPath)
-    await f.board.mutate(undefined, (board) => {
-      board.projects.push({ ...board.projects[0], id: 'second', path: secondPath })
-      board.tasks[0].status = 'in_progress'
-      board.tasks.push({ ...structuredClone(board.tasks[0]), id: 'second-task', projectId: 'second', projectSnapshot: undefined, status: 'todo' })
-    })
+    await f.board.mutate(undefined, (board) => { board.tasks[0].status = 'in_progress' })
     const second = f.board.snapshot().tasks[1]
     await f.service.start(second.id, f.args({ expectedVersion: second.version }))
     await waitFor(f.service, second.id, (run) => run.status === 'completed')
@@ -541,7 +536,7 @@ test('续会话忽略旧轮次迟到事件', async () => {
   } finally { await f.close() }
 })
 
-test('Codex 限制额外字段、过期版本、人工状态、全权限确认和项目并发', async () => {
+test('Codex 限制额外字段、过期版本、人工状态、全权限确认和同任务重复执行', async () => {
   const f = await fixture({ hold: true })
   try {
     for (const changes of [{ cwd: 'C:\\' }, { actor: 'human' }, { expectedVersion: 100 }, { permission: 'danger-full-access' }, { parentRunId: randomUUID(), message: '伪造关联' }]) await assert.rejects(f.service.start(f.taskId, { ...f.args(), ...changes }))
@@ -552,7 +547,7 @@ test('Codex 限制额外字段、过期版本、人工状态、全权限确认�
     await f.service.start(f.taskId, f.args({ permission: 'workspace-write' }))
     const run = await waitFor(f.service, f.taskId, (run) => !!run.turnId)
     assert.deepEqual(run.turnPolicy, { type: 'workspaceWrite', writableRoots: [f.directory], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true })
-    await assert.rejects(f.service.start(f.taskId, f.args()), /同一项目/)
+    await assert.rejects(f.service.start(f.taskId, f.args()), /同一任务/)
     await f.service.stop(run.id)
     await waitFor(f.service, f.taskId, (run) => run.status === 'interrupted')
     await assert.rejects(f.service.start(f.taskId, f.args({ parentRunId: run.id, message: '不允许静默提权', permission: 'danger-full-access' })), /全权限必须/)
@@ -607,7 +602,7 @@ test('发送结果未知时阻止重复执行，可同步真实历史，重启�
   try {
     const run = await f.service.start(f.taskId, f.args())
     await waitFor(f.service, f.taskId, (run) => run.status === 'disconnected')
-    await assert.rejects(f.service.start(f.taskId, f.args()), /同一项目/)
+    await assert.rejects(f.service.start(f.taskId, f.args()), /同一任务/)
     await f.service.refresh(run.id)
     assert.equal(f.service.list(f.taskId)[0].status, 'completed')
     assert.equal(f.service.list(f.taskId)[0].output, '测试回复')

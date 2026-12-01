@@ -125,7 +125,7 @@ async function setupEnv(
 
   const workerMock = createMockCodex(options.workerResponder ?? (() => '已完成代码修改，共修改 2 个文件并通过单测。'))
   const supervisorMock = createMockCodex(supervisorResponder, options.supervisorMockOptions)
-  const codex = await CodexService.open(directory, board, workerMock.connect, { cooldownMs: 0 })
+  const codex = await CodexService.open(directory, board, workerMock.connect, { cooldownMs: 0, startIntervalMs: 0 })
   const supervisor = await SupervisorService.open(directory, board, { codex, connect: supervisorMock.connect, turnTimeoutMs: 5000, reviewCooldownMs: 0 })
 
   const startWorker = async (taskId: string, permission: CodexStart['permission'] = 'workspace-write') => {
@@ -1252,7 +1252,7 @@ test('并发会话上限为 3、进行中最多 3 个、退出后冷却间隔再
   })
 
   // 用 220ms 模拟 5 分钟冷却间隔，验证严格等待后再启动
-  const codex = await CodexService.open(directory, board, workerConnect, { cooldownMs: 220 })
+  const codex = await CodexService.open(directory, board, workerConnect, { cooldownMs: 220, startIntervalMs: 0 })
   const supervisor = await SupervisorService.open(directory, board, { codex, connect: supervisorMock.connect, turnTimeoutMs: 5000 })
   await supervisor.updateConfig({ enabled: false }) // 本测试手动控制移出进行中以精确验证冷却计时
 

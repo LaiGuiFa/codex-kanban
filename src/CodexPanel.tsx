@@ -385,7 +385,7 @@ export function CodexPanel({
                   {hasLive ? '已有进行中或排队中的会话，请先在下方操作。' : '需设置项目目录，且任务处于「待办」或「进行中」。'}
                 </span>
               ) : (
-                <span>全局最多 3 个并发进行中任务（超出或冷却中自动排队）；只读与工作区写入默认禁用网络。</span>
+                <span>所有项目共用 3 个名额，同项目可并行；前两个可立即启动，之后间隔 3 分钟，满载释放名额后冷却 5 分钟。只读与工作区写入默认禁用网络。</span>
               )}
             </div>
             {actionContainer ? createPortal(submitButton, actionContainer) : submitButton}
@@ -445,7 +445,7 @@ export function CodexPanel({
 
           {current.status === 'queued' && (
             <div className="codex-queue-notice">
-              <p>{current.queueReason ?? '等待前序任务退出进行中并完成 5 分钟冷却后自动开始。'}</p>
+              <p>{current.queueReason ?? '等待全局执行名额和启动间隔满足后自动开始。'}</p>
               {current.earliestStartAt && <p>预计冷却倒计时：<strong>{formatCountdown(current.earliestStartAt, nowTick)}</strong></p>}
             </div>
           )}

@@ -9,7 +9,7 @@ import type { AttachmentStore } from './attachments.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
 import type { CodexModel, CodexPromptPreview, CodexQueueSnapshot, CodexRun, CodexStart } from '../src/codex-types.ts'
 import type { GitBaseline } from '../src/git-types.ts'
-import { EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS, taskProject, type BoardData, type Task } from '../src/data.ts'
+import { EXECUTION_COOLDOWN_MS, EXECUTION_START_INTERVAL_MS, MAX_IN_PROGRESS_TASKS, taskProject, type BoardData, type Task } from '../src/data.ts'
 
 const reasoningEffortSchema = z.string().trim().min(1).max(100)
 export const codexStartSchema = z.object({
@@ -43,6 +43,7 @@ interface SlotCooldown { id: string; taskId: string; cwd: string; exitedAt: numb
 export class CodexService {
   private runs = new Map<string, StoredRun>()
   private cooldowns: SlotCooldown[] = []
+  private startInterval?: { runId: string; readyAt?: number }
   private launchRollbacks = new Set<string>()
   private connections = new Map<string, CodexConnection>()
   private approvals = new Map<string, { runId: string; rpcId: number | string; method: string }>()
@@ -59,17 +60,19 @@ export class CodexService {
   private connect: CodexConnector
   private maxConcurrent: number
   private cooldownMs: number
+  private startIntervalMs: number
   private maxStoredRuns: number
   private attachments?: AttachmentStore
   private onRunFinished?: (run: CodexRun) => void
   private changeListeners = new Set<(event: { taskId?: string; runId?: string; status?: string }) => void>()
-  private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number, maxStoredRuns: number, attachments?: AttachmentStore) {
+  private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number, startIntervalMs: number, maxStoredRuns: number, attachments?: AttachmentStore) {
     this.directory = directory
     this.runsDirectory = join(directory, 'runs')
     this.board = board
     this.connect = connect
     this.maxConcurrent = maxConcurrent
     this.cooldownMs = cooldownMs
+    this.startIntervalMs = startIntervalMs
     this.maxStoredRuns = maxStoredRuns
     this.attachments = attachments
   }
@@ -100,7 +103,7 @@ export class CodexService {
     directory: string,
     board: BoardStore,
     connect: CodexConnector = CodexRpc.connect,
-    options: { maxConcurrent?: number; cooldownMs?: number; maxStoredRuns?: number; attachments?: AttachmentStore } = {},
+    options: { maxConcurrent?: number; cooldownMs?: number; startIntervalMs?: number; maxStoredRuns?: number; attachments?: AttachmentStore } = {},
   ) {
     const service = new CodexService(
       join(directory, 'codex-runs'),
@@ -108,6 +111,7 @@ export class CodexService {
       connect,
       options.maxConcurrent ?? MAX_IN_PROGRESS_TASKS,
       options.cooldownMs ?? EXECUTION_COOLDOWN_MS,
+      options.startIntervalMs ?? EXECUTION_START_INTERVAL_MS,
       Math.max(1, options.maxStoredRuns ?? DEFAULT_MAX_STORED_RUNS),
       options.attachments,
     )
@@ -232,28 +236,45 @@ export class CodexService {
       .sort((a, b) => (a.queuedAt ?? a.createdAt) - (b.queuedAt ?? b.createdAt))
   }
 
-  private evaluateSlot(board: BoardData, taskId: string, cwd: string, isAlreadyInProgress: boolean, now = Date.now()): { canStart: boolean; earliestStartAt?: number; reason?: string } {
-    const activeCooldowns = this.pruneCooldowns(now)
-    const liveRuns = [...this.runs.values()].filter(active)
-    if (liveRuns.some((entry) => samePath(entry.cwd, cwd))) {
-      return { canStart: false, reason: '同项目已有任务执行中，等待其退出进行中并完成 5 分钟冷却' }
+  private occupiedTaskIds(board: BoardData) {
+    const ids = new Set(board.tasks.filter((task) => task.status === 'in_progress').map((task) => task.id))
+    for (const run of this.runs.values()) if (active(run)) ids.add(run.taskId)
+    return ids
+  }
+
+  private pendingStartInterval(now = Date.now()) {
+    const run = this.startInterval && this.runs.get(this.startInterval.runId)
+    if (this.startInterval && (this.startInterval.readyAt !== undefined
+      ? this.startInterval.readyAt <= now
+      : !run || !active(run))) this.startInterval = undefined
+    return this.startInterval
+  }
+
+  private reserveStartInterval(runId: string, isAlreadyInProgress: boolean) {
+    // 前两个名额可连续启动；第二个及之后的新任务实际发送消息后开始计时。
+    if (!isAlreadyInProgress && this.startIntervalMs > 0 && this.occupiedTaskIds(this.board.snapshot()).size >= 2) {
+      this.startInterval = { runId }
     }
+  }
+
+  private evaluateSlot(board: BoardData, isAlreadyInProgress: boolean, now = Date.now()): { canStart: boolean; earliestStartAt?: number; reason?: string } {
+    const activeCooldowns = this.pruneCooldowns(now)
     if (!isAlreadyInProgress) {
-      const projectCooldowns = activeCooldowns.filter((entry) => entry.cwd && samePath(entry.cwd, cwd))
-      if (projectCooldowns.length > 0) {
-        const earliestStartAt = Math.max(...projectCooldowns.map((entry) => entry.readyAt))
-        return { canStart: false, earliestStartAt, reason: '同项目上一任务退出进行中未满 5 分钟间隔，冷却中' }
-      }
-      const occupiedTaskIds = new Set<string>()
-      for (const task of board.tasks) if (task.status === 'in_progress') occupiedTaskIds.add(task.id)
-      for (const run of liveRuns) occupiedTaskIds.add(run.taskId)
+      const occupiedTaskIds = this.occupiedTaskIds(board)
       if (occupiedTaskIds.size >= this.maxConcurrent) {
         return { canStart: false, reason: `进行中任务已达 ${this.maxConcurrent} 个上限，等待前序任务退出进行中并间隔 5 分钟` }
+      }
+      const startInterval = this.pendingStartInterval(now)
+      if (startInterval && startInterval.readyAt === undefined) {
+        return { canStart: false, reason: '等待前序任务完成启动后开始计算 3 分钟间隔' }
       }
       const coolingSlots = activeCooldowns.filter((entry) => !occupiedTaskIds.has(entry.taskId))
       if (occupiedTaskIds.size + coolingSlots.length >= this.maxConcurrent) {
         const sorted = [...coolingSlots].sort((a, b) => a.readyAt - b.readyAt)
-        return { canStart: false, earliestStartAt: sorted[0].readyAt, reason: '上一任务退出进行中后需间隔 5 分钟再启动下一任务' }
+        return { canStart: false, earliestStartAt: Math.max(sorted[0].readyAt, startInterval?.readyAt ?? 0), reason: '全局名额满载后释放的名额需从退出进行中起冷却 5 分钟' }
+      }
+      if (startInterval) {
+        return { canStart: false, earliestStartAt: startInterval.readyAt, reason: '前序任务启动后未满 3 分钟，等待全局启动间隔' }
       }
     }
     return { canStart: true }
@@ -278,7 +299,7 @@ export class CodexService {
     const map = new Map<string, { position: number; earliestStartAt?: number; reason: string }>()
     queued.forEach((run, index) => {
       const task = board.tasks.find((entry) => entry.id === run.taskId)
-      const evaluated = this.evaluateSlot(board, run.taskId, run.cwd, task?.status === 'in_progress', now)
+      const evaluated = this.evaluateSlot(board, task?.status === 'in_progress', now)
       map.set(run.id, {
         position: index + 1,
         earliestStartAt: evaluated.earliestStartAt,
@@ -294,7 +315,7 @@ export class CodexService {
     const { board, queued, map } = this.buildQueueMeta(now)
     const liveRuns = [...this.runs.values()].filter(active)
     const inProgressCount = board.tasks.filter((task) => task.status === 'in_progress').length
-    const nextReadyAt = activeCooldowns.length > 0 ? Math.min(...activeCooldowns.map((entry) => entry.readyAt)) : undefined
+    const nextReadyAt = this.evaluateSlot(board, false, now).earliestStartAt
     return {
       maxConcurrent: this.maxConcurrent,
       cooldownMs: this.cooldownMs,
@@ -323,6 +344,8 @@ export class CodexService {
   private handleBoardMutated(previous: BoardData, next: BoardData) {
     if (this.closing) return
     const now = Date.now()
+    const occupied = this.occupiedTaskIds(previous)
+    const wasFull = occupied.size + this.pruneCooldowns(now).filter((entry) => !occupied.has(entry.taskId)).length >= this.maxConcurrent
     let exited = false
     for (const prevTask of previous.tasks) {
       if (prevTask.status !== 'in_progress') continue
@@ -331,7 +354,7 @@ export class CodexService {
         // 尚未发送消息的启动回退不占用执行冷却槽位。
         if (this.launchRollbacks.has(prevTask.id)) continue
         exited = true
-        if (this.cooldownMs > 0) {
+        if (wasFull && this.cooldownMs > 0) {
           const project = taskProject(prevTask, previous.projects)
           this.cooldowns = this.pruneCooldowns(now).filter((entry) => entry.taskId !== prevTask.id)
           this.cooldowns.push({
@@ -359,15 +382,19 @@ export class CodexService {
     const board = this.board.snapshot()
     const canStartAny = queued.some((run) => {
       const task = board.tasks.find((entry) => entry.id === run.taskId)
-      return !task || !['todo', 'in_progress'].includes(task.status) || task.version !== run.taskVersion || this.evaluateSlot(board, run.taskId, run.cwd, task.status === 'in_progress', now).canStart
+      return !task || !['todo', 'in_progress'].includes(task.status) || task.version !== run.taskVersion || this.evaluateSlot(board, task.status === 'in_progress', now).canStart
     })
     if (canStartAny) {
       this.track(this.dispatchQueue())
       return
     }
-    const activeCooldowns = this.pruneCooldowns(now)
-    if (activeCooldowns.length > 0) {
-      const nextReadyAt = Math.min(...activeCooldowns.map((entry) => entry.readyAt))
+    const deadlines = queued.flatMap((run) => {
+      const task = board.tasks.find((entry) => entry.id === run.taskId)
+      const readyAt = this.evaluateSlot(board, task?.status === 'in_progress', now).earliestStartAt
+      return readyAt === undefined ? [] : [readyAt]
+    })
+    if (deadlines.length > 0) {
+      const nextReadyAt = Math.min(...deadlines)
       const delay = Math.max(10, nextReadyAt - now)
       this.dispatchTimer = setTimeout(() => {
         this.dispatchTimer = undefined
@@ -398,15 +425,16 @@ export class CodexService {
           await this.save(failed)
           continue
         }
-        const evaluated = this.evaluateSlot(board, current.taskId, current.cwd, task.status === 'in_progress', Date.now())
+        const evaluated = this.evaluateSlot(board, task.status === 'in_progress', Date.now())
         if (!evaluated.canStart) continue
         const starting = structuredClone(current)
         const args = starting.queuedArgs!
         delete starting.queuedArgs
         starting.status = 'starting'
         starting.updatedAt = Date.now()
-        this.event(starting, '排队与 5 分钟间隔冷却已结束，开始启动 Codex 执行。')
+        this.event(starting, '全局执行名额与启动间隔条件已满足，开始启动 Codex 执行。')
         await this.save(starting)
+        this.reserveStartInterval(starting.id, task.status === 'in_progress')
         this.track(this.launch(starting.id, args))
       }
       this.scheduleDispatch()
@@ -650,7 +678,7 @@ export class CodexService {
       const project = taskProject(task, board.projects)!
       const cwd = await this.projectPath(project.path)
       if ([...this.runs.values()].some((entry) => entry.taskId === taskId && (active(entry) || entry.status === 'queued'))) {
-        throw new BoardError(409, 'codex_busy', '同一任务或同一项目已有执行、排队或结果未知的会话，请先停止或同步历史。')
+        throw new BoardError(409, 'codex_busy', '同一任务已有执行、排队或结果未知的会话，请先停止或同步历史。')
       }
       const parent = args.parentRunId ? this.get(args.parentRunId) : undefined
       const requested = { model: args.model, permission: args.permission, approval: args.approval, ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}) }
@@ -677,7 +705,7 @@ export class CodexService {
         : context.prompt
       const now = Date.now()
       const isAlreadyInProgress = task.status === 'in_progress'
-      const slot = this.evaluateSlot(board, taskId, cwd, isAlreadyInProgress, now)
+      const slot = this.evaluateSlot(board, isAlreadyInProgress, now)
       const hasEarlierQueued = !isAlreadyInProgress && this.queuedRunsSorted().length > 0
       const shouldQueue = !slot.canStart || hasEarlierQueued
       const record: StoredRun = { id: args.operationId, fingerprint, taskId, projectId: project.id, taskVersion: task.version!, title: task.title, cwd,
@@ -690,7 +718,10 @@ export class CodexService {
         ...(shouldQueue ? { queuedAt: now, queuedArgs: args } : {}) }
       await this.save(record)
       if (shouldQueue) this.scheduleDispatch()
-      else this.track(this.launch(record.id, args))
+      else {
+        this.reserveStartInterval(record.id, isAlreadyInProgress)
+        this.track(this.launch(record.id, args))
+      }
       return record
     })
     const { map } = this.buildQueueMeta()
@@ -766,6 +797,11 @@ export class CodexService {
       // 连接、排队和权限核对期间都可能发生人工切分支，发送前再次读取。
       await assertTaskBranch(run.cwd, run.targetBranch)
       submitted = true
+      if (this.startInterval?.runId === id) {
+        this.startInterval.readyAt = Date.now() + this.startIntervalMs
+        this.emitChanged({})
+        this.scheduleDispatch()
+      }
       const started = await rpc.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: run.prompt }, ...imageInputs] })
       await this.change(id, (current) => { if (typeof started.turn?.id === 'string' && (!current.turnId || current.turnId === started.turn.id)) current.turnId = started.turn.id })
     } catch (error) {
@@ -853,6 +889,7 @@ export class CodexService {
     if (finishedRun) {
       this.connections.delete(id)
       if (rpc) await rpc.close()
+      this.scheduleDispatch()
       this.notifyRunFinished(finishedRun)
     }
   }
@@ -915,6 +952,7 @@ export class CodexService {
         current.error = current.status === 'disconnected' ? '历史显示执行尚未结束，请在桌面端检查；不会重复发送。' : turn.error?.message
         this.event(current, '已从真实会话同步历史，没有发送新消息。')
       })
+      if (terminal(updated)) this.scheduleDispatch()
       if (wasDisconnected && ['completed', 'interrupted', 'failed'].includes(updated.status)) this.notifyRunFinished(updated)
     } finally { await rpc.close() }
   }
