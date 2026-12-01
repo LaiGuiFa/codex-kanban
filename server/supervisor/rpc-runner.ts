@@ -22,6 +22,17 @@ export async function validProjectDirectory(path: string): Promise<string> {
   return canonical
 }
 
+export class ReadOnlyTurnError extends Error {
+  readonly partialResult: {
+    threadId?: string; effectiveModel?: string; output: string; observedCommands: string[]
+  }
+
+  constructor(error: unknown, partialResult: ReadOnlyTurnError['partialResult']) {
+    super(error instanceof Error ? error.message : '只读会话执行失败。', { cause: error })
+    this.partialResult = partialResult
+  }
+}
+
 export class ReadOnlyRpcRunner {
   private connect: CodexConnector
   private turnTimeoutMs: number
@@ -38,17 +49,20 @@ export class ReadOnlyRpcRunner {
     model: string
     resumeThreadId?: string
     allowFallbackToNewThread: boolean
+    resetTimeoutOnActivity?: boolean
     developerInstructions: string
     prompt: string
     isClosing: () => boolean
   }): Promise<{ threadId: string; effectiveModel: string; output: string; observedCommands: string[] }> {
     let rpc: CodexConnection | undefined
     let activeThreadId = options.resumeThreadId
+    let effectiveModel: string | undefined
     let turnId: string | undefined
     let output = ''
     const observedCommands: string[] = []
     let settled = false
     let turnFailure: Error | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
 
     let resolveTurn!: () => void
     let rejectTurn!: (error: Error) => void
@@ -65,6 +79,13 @@ export class ReadOnlyRpcRunner {
     const finishErr = (error: Error) => {
       if (!settled) { settled = true; turnFailure = error; rejectTurn(error) }
     }
+    const resetTimer = () => {
+      if (timer) clearTimeout(timer)
+      if (settled) return
+      timer = setTimeout(() => finishErr(new Error(options.resetTimeoutOnActivity
+        ? '只读会话长时间未收到本轮活动，等待响应超时。'
+        : '只读会话等待响应超时。')), this.turnTimeoutMs)
+    }
 
     const onMessage = (message: RpcMessage) => {
       // 主管和审查 Agent 严禁提权审批，任何审批请求一律拒绝。
@@ -77,9 +98,10 @@ export class ReadOnlyRpcRunner {
       const eventTurnId = params.turnId ?? params.turn?.id
       if (message.method === 'turn/started') {
         if (typeof eventTurnId === 'string' && !turnId) turnId = eventTurnId
-        return
       }
       if (turnId && eventTurnId && eventTurnId !== turnId) return
+      // 审查仍有本轮推理、输出或工具活动时继续等待；其他会话和旧轮次不能续期。
+      if (timer && options.resetTimeoutOnActivity && eventTurnId === turnId && typeof eventTurnId === 'string') resetTimer()
       if (message.method === 'item/completed') {
         const item = params.item
         if (item?.type === 'commandExecution' && typeof item.command === 'string' && observedCommands.length < 100) {
@@ -97,7 +119,6 @@ export class ReadOnlyRpcRunner {
     }
 
     this.activeTurns.add(finishErr)
-    let timer: ReturnType<typeof setTimeout> | undefined
     try {
       if (options.isClosing()) throw new Error('看板服务正在关闭，未启动只读会话。')
       rpc = await this.connect(options.cwd, onMessage, (error) => finishErr(error))
@@ -143,7 +164,7 @@ export class ReadOnlyRpcRunner {
         throw new Error('只读会话权限核验失败（模型、目录或只读边界与请求不符），未发送消息。')
       }
       activeThreadId = threadResult.thread.id
-      const effectiveModel = threadResult.model
+      effectiveModel = threadResult.model
       if (turnFailure) throw turnFailure
       const started = await rpc.request('turn/start', {
         threadId: activeThreadId,
@@ -154,9 +175,12 @@ export class ReadOnlyRpcRunner {
         input: [{ type: 'text', text: options.prompt }],
       })
       if (typeof started.turn?.id === 'string') turnId = started.turn.id
-      timer = setTimeout(() => finishErr(new Error('只读会话等待响应超时。')), this.turnTimeoutMs)
+      resetTimer()
       await turnDone
-      return { threadId: activeThreadId!, effectiveModel, output, observedCommands }
+      return { threadId: activeThreadId!, effectiveModel: effectiveModel!, output, observedCommands }
+    } catch (error) {
+      // 失败也保留已取得的诊断信息，不能把已建立的会话误报为“未建立”。
+      throw new ReadOnlyTurnError(error, { threadId: activeThreadId, effectiveModel, output, observedCommands: [...observedCommands] })
     } finally {
       this.activeTurns.delete(finishErr)
       if (timer) clearTimeout(timer)

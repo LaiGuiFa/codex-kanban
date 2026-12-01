@@ -59,7 +59,7 @@ import {
   SUPERVISOR_SYSTEM_INSTRUCTIONS,
 } from './prompts.ts'
 import { SupervisorContextSync } from './context-sync.ts'
-import { ReadOnlyRpcRunner, validProjectDirectory } from './rpc-runner.ts'
+import { ReadOnlyRpcRunner, ReadOnlyTurnError, validProjectDirectory } from './rpc-runner.ts'
 import { writeReviewLog } from './review-log.ts'
 
 export interface SupervisorChangeEvent {
@@ -670,6 +670,7 @@ export class SupervisorService {
         cwd,
         model: this.state.config.reviewerModel,
         allowFallbackToNewThread: false,
+        resetTimeoutOnActivity: true,
         developerInstructions: REVIEWER_SYSTEM_INSTRUCTIONS,
         prompt,
         isClosing: () => this.closing,
@@ -755,6 +756,7 @@ export class SupervisorService {
         })
       }
     } catch (error) {
+      if (error instanceof ReadOnlyTurnError) Object.assign(completed, error.partialResult)
       let text = messageText(error)
       completed.status = 'failed'
       completed.error = text
