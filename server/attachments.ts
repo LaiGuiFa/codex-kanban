@@ -156,6 +156,15 @@ export class AttachmentStore {
     }
   }
 
+  async imagePath(id: string): Promise<string> {
+    const attachment = await this.metadata(id)
+    if (!attachment.mimeType.startsWith('image/')) throw new BoardError(400, 'attachment_image', '附件不是图片。')
+    const path = join(this.directory, `${id}.bin`)
+    const file = await open(path, 'r')
+    await file.close()
+    return path
+  }
+
   private collectReferencedIds(board: BoardData): Set<string> {
     const referenced = new Set<string>()
     for (const task of [...board.tasks, ...(board.trashedTasks ?? [])]) {

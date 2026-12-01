@@ -836,12 +836,17 @@ test('Codex 执行上下文可选纳入人工评论与文本类附件，且提�
 
     const preview = await service.previewPrompt(f.taskId, { includeComments: true, includeTextAttachments: true })
     assert.equal(preview.includedComments, 1)
-    assert.deepEqual(preview.includedAttachments, ['spec.md'])
-    assert.equal(preview.skippedAttachments.length, 1)
+    assert.deepEqual(preview.includedAttachments, ['ui.png', 'spec.md'])
+    assert.deepEqual(preview.imageAttachments, [imgFile])
+    assert.equal(preview.skippedAttachments.length, 0)
     assert.match(preview.prompt, /人工补充：请兼容空列表场景/)
     assert.equal(preview.prompt.includes('Agent 内部备注不应自动混入'), false)
     assert.match(preview.prompt, /接口字段约定：status=ok/)
     assert.match(preview.prompt, /ui\.png/)
+    const automatic = await service.previewPrompt(f.taskId, {})
+    assert.deepEqual(automatic.includedAttachments, ['ui.png'])
+    assert.match(automatic.skippedAttachments[0], /spec\.md/)
+    assert.doesNotMatch(automatic.prompt, /向用户索取/)
 
     const taskVersion = f.board.snapshot().tasks.find((entry) => entry.id === f.taskId)!.version!
     const started = await service.start(f.taskId, f.args({
@@ -852,8 +857,39 @@ test('Codex 执行上下文可选纳入人工评论与文本类附件，且提�
     await waitFor(service, f.taskId, (run) => run.id === started.id && run.status === 'completed')
     const finalRun = service.list(f.taskId).find((run) => run.id === started.id)!
     assert.equal(finalRun.prompt, preview.prompt)
+    const sent = f.mock.calls.find((call) => call.method === 'turn/start')!.params
+    assert.deepEqual(sent.input, [{ type: 'text', text: preview.prompt }, { type: 'localImage', path: join(f.directory, 'uploads', `${imgFile.id}.bin`) }])
+    assert.deepEqual(finalRun.imageAttachments, [imgFile])
+    assert.equal(sent.sandboxPolicy.type, 'readOnly')
+    const next = await service.start(f.taskId, f.args({ parentRunId: started.id, message: '继续按图核对' }))
+    await waitFor(service, f.taskId, (run) => run.id === next.id && run.status === 'completed')
+    assert.deepEqual(f.mock.calls.filter((call) => call.method === 'turn/start').at(-1)!.params.input.slice(1), sent.input.slice(1))
   } finally {
     await service.close()
     await f.close()
   }
+})
+
+test('图片读取失败会阻止启动，连接期间文件丢失也不会发送任务或改变任务状态', async () => {
+  const f = await fixture({ blockConnect: true })
+  const attachments = await AttachmentStore.open(f.directory)
+  await f.service.close()
+  const service = await CodexService.open(f.directory, f.board, f.mock.connect, { attachments })
+  try {
+    async function* bytes() { yield Buffer.from('89504e470d0a1a0a', 'hex') }
+    const image = await attachments.save(bytes(), '原型.png')
+    await f.board.mutate(undefined, (board) => { board.tasks[0].attachments = [image] })
+    const started = await service.start(f.taskId, f.args())
+    await f.mock.connectStarted
+    await rm(join(f.directory, 'uploads', `${image.id}.bin`))
+    f.mock.releaseConnect()
+    const failed = await waitFor(service, f.taskId, (run) => run.id === started.id && run.status === 'failed')
+    assert.match(failed.error!, /原型\.png/)
+    assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+    assert.equal(f.board.snapshot().tasks[0].status, 'todo')
+    const preview = await service.previewPrompt(f.taskId, {})
+    assert.deepEqual(preview.imageAttachments, [])
+    assert.match(preview.skippedAttachments[0], /图片无法读取/)
+    await assert.rejects(service.start(f.taskId, f.args()), /任务图片无法读取/)
+  } finally { f.mock.releaseConnect(); await service.close(); await f.close() }
 })

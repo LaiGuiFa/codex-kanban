@@ -1,4 +1,5 @@
 import type { GitBaseline } from './git-types.ts'
+import type { Attachment } from './data.ts'
 
 export const CODEX_PERMISSIONS = {
   'read-only': '只读',
@@ -41,6 +42,7 @@ export interface CodexPromptPreview {
   includedComments: number
   includedAttachments: string[]
   skippedAttachments: string[]
+  imageAttachments: Attachment[]
 }
 export interface CodexRun {
   id: string
@@ -61,6 +63,7 @@ export interface CodexRun {
   turnId?: string
   parentRunId?: string
   prompt: string
+  imageAttachments?: Attachment[]
   output: string
   truncated: boolean
   events: { time: number; text: string }[]

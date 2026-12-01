@@ -149,6 +149,7 @@ export function CodexPanel({
   }
   const humanCommentCount = task.activity.filter((ev) => ev.kind === 'comment' && ev.source?.kind !== 'agent').length
   const textAttachmentCount = (task.attachments ?? []).filter((file) => /\.(txt|md|log|csv|json)$/i.test(file.name)).length
+  const imageAttachmentCount = (task.attachments ?? []).filter((file) => file.mimeType.startsWith('image/')).length
 
   useEffect(() => {
     if (!previewOpen || continuing) return
@@ -299,6 +300,7 @@ export function CodexPanel({
               </label>
             </div>
 
+            {imageAttachmentCount > 0 && <p className="field-caption">任务图片 {imageAttachmentCount} 张将自动附带到本轮执行（首次及续聊均附带）。</p>}
             {!continuing && (
               <div className="codex-context-checks">
                 <label className="codex-check">
@@ -363,6 +365,7 @@ export function CodexPanel({
                       <div className="codex-preview-meta">
                         <span>已附带评论：{previewData.includedComments} 条</span>
                         <span>已附带附件：{previewData.includedAttachments.length} 个</span>
+                        {(previewData.imageAttachments?.length ?? 0) > 0 && <span>其中图片：{previewData.imageAttachments.length} 张（作为图片输入发送）</span>}
                         {previewData.skippedAttachments.length > 0 && (
                           <span>未附带：{previewData.skippedAttachments.join('、')}</span>
                         )}

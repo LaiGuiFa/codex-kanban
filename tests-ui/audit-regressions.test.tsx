@@ -117,6 +117,26 @@ it('复制线程 ID 只写剪贴板，不刷新执行记录或锁定面板', asy
   expect((screen.getByRole('combobox', { name: '实际模型' }) as HTMLSelectElement).disabled).toBe(false)
 })
 
+it('图片自动附带提示在首次和续聊显示，预览列明图片输入', async () => {
+  mockApi()
+  const image = { id: 'image-test', name: '原型.png', size: 100, mimeType: 'image/png', createdAt: 1 }
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const path = String(input)
+    const value = path.includes('/session') ? { csrf: 'csrf-test' }
+      : path.endsWith('/runs') ? { runs: [run] }
+        : path.endsWith('/prompt-preview') ? { prompt: '任务图片：原型.png', includedComments: 0, includedAttachments: ['原型.png'], skippedAttachments: [], imageAttachments: [image] }
+          : { models: [{ id: 'default', name: '默认', isDefault: true }] }
+    return new Response(JSON.stringify(value), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }))
+  render(<CodexPanel task={{ ...task, attachments: [image] }} project={project} initialModels={[{ id: 'default', name: '默认', isDefault: true }]} />)
+  expect(await screen.findByText(/任务图片 1 张将自动附带/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: '预览发送给 Codex 的完整提示词' }))
+  expect(await screen.findByText('其中图片：1 张（作为图片输入发送）')).toBeTruthy()
+  expect(screen.getByText('任务图片：原型.png')).toBeTruthy()
+  fireEvent.click(screen.getByRole('checkbox', { name: /继续当前选中的历史会话/ }))
+  expect(screen.getByText(/任务图片 1 张将自动附带/)).toBeTruthy()
+})
+
 it('未选中的执行/审查页签保留摘要但不轮询，页面隐藏后暂停，返回时同步', async () => {
   vi.useFakeTimers()
   const fetcher = mockApi()
