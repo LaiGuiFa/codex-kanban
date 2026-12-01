@@ -20,6 +20,12 @@ import {
   handleToggleChecklist,
   handleTrashTask,
 } from './task-routes.ts'
+import {
+  assertProjectCanBeTrashed,
+  handlePurgeProject,
+  handleRestoreProject,
+  handleTrashProject,
+} from './project-routes.ts'
 
 interface ServiceOptions { oneTimeKey?: OneTimeKeyStore; uiKey?: string; agents?: AgentRegistry; attachments?: AttachmentStore; codex?: CodexService; supervisor?: SupervisorService; browsers?: BrowserRegistry; onRestart?: () => void }
 
@@ -421,6 +427,19 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
               : await handleRestoreTask(ctx, taskId, body)
         json(response, 200, board); return
       }
+      const projectAction = /^\/api\/projects\/([^/]+)\/(trash|restore|purge)$/.exec(url.pathname)
+      if (projectAction) {
+        if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
+        const projectId = decodeParam(projectAction[1])
+        const ctx = { store, codex: options.codex, supervisor: options.supervisor }
+        const body = await readJson(request, 20_000)
+        const board = projectAction[2] === 'trash'
+          ? await handleTrashProject(ctx, projectId, body)
+          : projectAction[2] === 'restore'
+            ? await handleRestoreProject(ctx, projectId, body)
+            : await handlePurgeProject(ctx, projectId, body)
+        json(response, 200, board); return
+      }
       if ((url.pathname === '/api/board' && request.method === 'PUT') || (url.pathname === '/api/import' && request.method === 'POST')) {
         const body = await readJson(request)
         if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0) throw new BoardError(400, 'revision', '缺少有效台账版本。')
@@ -435,6 +454,8 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         const board = await store.replace(Number(body.expectedRevision), body.board, isImport, body.operationId, (current, next) => {
           options.codex?.assertBoardMutation(current, next)
           if (!isImport) {
+            assertProjectCanBeTrashed(current, next)
+            options.supervisor?.assertBoardMutation(current, next)
             const previousById = new Map([...current.tasks, ...(current.trashedTasks ?? [])].map((task) => [task.id, task]))
             for (const task of [...next.tasks, ...(next.trashedTasks ?? [])]) {
               const previous = previousById.get(task.id)

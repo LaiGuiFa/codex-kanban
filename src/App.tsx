@@ -61,6 +61,7 @@ export function App() {
   const [detailId, setDetailId] = useState<string | null>(null)
   const [decision, setDecision] = useState<{ taskId: string; kind: TaskDecision } | null>(null)
   const [projectForm, setProjectForm] = useState<{ project?: Project } | null>(null)
+  const [confirmTrashProject, setConfirmTrashProject] = useState<Project | null>(null)
   const [agentSettings, setAgentSettings] = useState(false)
   const [browserSettings, setBrowserSettings] = useState(false)
   const [supervisorOpen, setSupervisorOpen] = useState(false)
@@ -96,10 +97,18 @@ export function App() {
 
   const handleClearDecision = useCallback(() => setDecision(null), [])
 
+  const handleProjectTrashed = useCallback((trashedProjectId: string) => {
+    setProjectId((current) => (current === trashedProjectId ? 'all' : current))
+    setProjectForm((current) => (current?.project?.id === trashedProjectId ? null : current))
+    setConfirmTrashProject((current) => (current?.id === trashedProjectId ? null : current))
+    setForm((current) => (current?.task?.projectId === trashedProjectId ? null : current))
+  }, [])
+
   const workspace = useBoardWorkspace({
     browserSettingsOpen: browserSettings,
     supervisorOpen,
     onClearDetailAndForm: handleClearDetailAndForm,
+    onProjectTrashed: handleProjectTrashed,
     onCloseFormAndSelectProject: handleCloseFormAndSelectProject,
     onOpenDecision: handleOpenDecision,
     onClearDecision: handleClearDecision,
@@ -145,11 +154,51 @@ export function App() {
     trashTask,
     restoreTask,
     purgeTask,
+    trashProject,
+    restoreProject,
+    purgeProject,
     emptyTrash,
   } = workspace
 
   const trashedTasks = data.trashedTasks ?? []
+  const trashedProjects = data.trashedProjects ?? []
+  const trashedTotalCount = trashedTasks.length + trashedProjects.length
   const activeProject = data.projects.find((p) => p.id === projectId)
+
+  const getProjectTrashBlocker = useCallback((project: Project): string | undefined => {
+    const inProgress = data.tasks.filter((t) => t.projectId === project.id && t.status === 'in_progress')
+    if (inProgress.length > 0) {
+      return `项目「${project.name}」有 ${inProgress.length} 个进行中的任务（${inProgress.map((t) => t.id).join('、')}），请先完成或移出「进行中」后再移入垃圾箱。`
+    }
+    const queued = (queueStatus?.queuedRuns ?? []).filter((entry) => entry.projectId === project.id)
+    if (queued.length > 0) {
+      return `项目「${project.name}」有任务正在排队执行（${queued.map((entry) => entry.taskId).join('、')}），请先取消排队后再移入垃圾箱。`
+    }
+    const activeReviews = (supervisorState?.reviews ?? []).filter(
+      (review) => review.projectId === project.id && (review.status === 'running' || review.status === 'queued'),
+    )
+    if (activeReviews.length > 0) {
+      return `项目「${project.name}」有任务正在排队或执行代码审查（${[...new Set(activeReviews.map((r) => r.taskId))].join('、')}），请等待审查结束后再移入垃圾箱。`
+    }
+    return undefined
+  }, [data.tasks, queueStatus, supervisorState])
+
+  const requestTrashProject = (project: Project) => {
+    const blocker = getProjectTrashBlocker(project)
+    if (blocker) {
+      setToast({ text: blocker, error: true })
+      return
+    }
+    setConfirmTrashProject(project)
+  }
+
+  const openNewTask = useCallback((status: Status = 'todo') => {
+    if (data.projects.length === 0) {
+      setToast({ text: '暂无活跃项目，请先新建项目或从垃圾箱还原项目。', error: true })
+      return
+    }
+    setForm({ status })
+  }, [data.projects.length, setToast])
   const liveDetail = data.tasks.find((t) => t.id === detailId)
   const detailSnapshot = useRef<Task | undefined>(undefined)
   if (liveDetail) detailSnapshot.current = liveDetail
@@ -175,15 +224,15 @@ export function App() {
     )
 
   useEffect(() => {
-    if (form || detailId || projectForm) {
+    if (form || detailId || projectForm || confirmTrashProject) {
       setToast((current) => (current?.error ? null : current))
     }
-  }, [form, detailId, projectForm, setToast])
+  }, [form, detailId, projectForm, confirmTrashProject, setToast])
 
   useKeyboardShortcuts({
-    disabled: Boolean(form || detailId || projectForm || agentSettings || browserSettings || pairingModalOpen || supervisorOpen),
+    disabled: Boolean(form || detailId || projectForm || confirmTrashProject || agentSettings || browserSettings || pairingModalOpen || supervisorOpen),
     searchRef,
-    onNewTask: useCallback(() => setForm({ status: 'todo' }), []),
+    onNewTask: useCallback(() => openNewTask('todo'), [openNewTask]),
   })
 
   const handlePaired = () => {
@@ -226,7 +275,7 @@ export function App() {
       <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
         <Sidebar
           data={data}
-          trashedCount={trashedTasks.length}
+          trashedCount={trashedTotalCount}
           section={section}
           projectId={projectId}
           sidebarOpen={sidebarOpen}
@@ -242,6 +291,8 @@ export function App() {
           onOpenTrash={openTrash}
           onNewProject={() => setProjectForm({})}
           onEditProject={(project) => setProjectForm({ project })}
+          onTrashProject={requestTrashProject}
+          getProjectTrashBlocker={getProjectTrashBlocker}
           onDragTrashOver={() => { setDropStatus(null); setDropTrash(true) }}
           onDragTrashLeave={() => setDropTrash(false)}
           onDropTrash={(id) => {
@@ -338,11 +389,14 @@ export function App() {
               <TrashView
                 tasks={trashedTasks}
                 projects={data.projects}
+                trashedProjects={trashedProjects}
                 codexModels={codexModels}
                 disabled={!connected || saving}
                 onBack={() => setSection('tasks')}
                 onRestore={(id) => { void restoreTask(id) }}
                 onPurge={(id) => { void purgeTask(id) }}
+                onRestoreProject={(id) => { void restoreProject(id) }}
+                onPurgeProject={(id) => { void purgeProject(id) }}
                 onEmpty={() => { void emptyTrash() }}
               />
             ) : (
@@ -354,14 +408,25 @@ export function App() {
                       <h1>{activeProject?.name ?? '全部任务'}</h1>
                       <span className="title-badge">{projectTasks.length}</span>
                       {activeProject && (
-                        <button
-                          type="button"
-                          className="text-button workspace-edit-project"
-                          disabled={!connected || saving}
-                          onClick={() => setProjectForm({ project: activeProject })}
-                        >
-                          <Pencil size={12} />编辑项目
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="text-button workspace-edit-project"
+                            disabled={!connected || saving}
+                            onClick={() => setProjectForm({ project: activeProject })}
+                          >
+                            <Pencil size={12} />编辑项目
+                          </button>
+                          <button
+                            type="button"
+                            className={`text-button workspace-trash-project ${getProjectTrashBlocker(activeProject) ? 'is-blocked' : ''}`}
+                            disabled={!connected || saving}
+                            title={getProjectTrashBlocker(activeProject) ?? `将项目 ${activeProject.name} 移入垃圾箱`}
+                            onClick={() => requestTrashProject(activeProject)}
+                          >
+                            <Trash2 size={12} />移入垃圾箱
+                          </button>
+                        </>
                       )}
                     </div>
                     {activeProject && (
@@ -392,7 +457,7 @@ export function App() {
                       </div>
                     </div>
 
-                    <button className="button primary new-task-button" onClick={() => setForm({ status: 'todo' })}>
+                    <button className="button primary new-task-button" onClick={() => openNewTask('todo')}>
                       <Plus size={16} />
                       <span>新建任务</span>
                       <kbd>N</kbd>
@@ -481,14 +546,14 @@ export function App() {
 
                       <button
                         type="button"
-                        className={`toolbar-trash-btn ${trashedTasks.length > 0 ? 'has-items' : ''}`}
-                        aria-label={`打开垃圾箱（${trashedTasks.length} 项任务）`}
+                        className={`toolbar-trash-btn ${trashedTotalCount > 0 ? 'has-items' : ''}`}
+                        aria-label={`打开垃圾箱（${trashedTotalCount} 项）`}
                         title="打开垃圾箱"
                         onClick={openTrash}
                       >
                         <Trash2 size={13} />
                         <span>垃圾箱</span>
-                        {trashedTasks.length > 0 && <span className="toolbar-trash-badge">{trashedTasks.length}</span>}
+                        {trashedTotalCount > 0 && <span className="toolbar-trash-badge">{trashedTotalCount}</span>}
                       </button>
                     </div>
                   </div>
@@ -556,7 +621,7 @@ export function App() {
                       onMoveTask={(id, status) => { void moveTask(id, status) }}
                       onOpenTask={setDetailId}
                       onTrashTask={(id) => { void trashTask(id) }}
-                      onQuickAdd={(status) => setForm({ status })}
+                      onQuickAdd={(status) => openNewTask(status)}
                       onResetFilters={resetFilters}
                     />
                   ) : (
@@ -568,7 +633,7 @@ export function App() {
                       onOpenTask={setDetailId}
                       onTrashTask={(id) => { void trashTask(id) }}
                       onResetFilters={resetFilters}
-                      onNewTask={() => setForm({ status: 'todo' })}
+                      onNewTask={() => openNewTask('todo')}
                     />
                   )}
 
@@ -676,8 +741,11 @@ export function App() {
         {projectForm && (
           <ProjectForm
             project={projectForm.project}
+            taskCount={projectForm.project ? data.tasks.filter((t) => t.projectId === projectForm.project!.id).length : 0}
+            trashBlocker={projectForm.project ? getProjectTrashBlocker(projectForm.project) : undefined}
             onClose={() => setProjectForm(null)}
             feedback={toast?.error ? toast.text : undefined}
+            onTrash={projectForm.project ? () => { void trashProject(projectForm.project!.id) } : undefined}
             onSave={async (name, path) => {
               const editing = projectForm.project
               if (editing && !data.projects.some((p) => p.id === editing.id && p.name === editing.name && p.path === editing.path && p.color === editing.color)) {
@@ -701,6 +769,49 @@ export function App() {
               }
             }}
           />
+        )}
+        {confirmTrashProject && (
+          <Modal
+            title="将项目移入垃圾箱"
+            onClose={() => setConfirmTrashProject(null)}
+            className="project-modal"
+            feedback={toast?.error ? toast.text : undefined}
+          >
+            <div className="modal-body">
+              <div className="project-trash-summary">
+                <span className="project-dot-mark" style={{ backgroundColor: confirmTrashProject.color }} />
+                <strong>{confirmTrashProject.name}</strong>
+              </div>
+              <p className="modal-intro">
+                {(() => {
+                  const count = data.tasks.filter((t) => t.projectId === confirmTrashProject.id).length
+                  return count > 0
+                    ? `该项目下的全部 ${count} 项任务卡片将一并移入垃圾箱，并在垃圾箱内按项目分类保存。`
+                    : '该项目下暂无活跃任务卡片，移入后将在垃圾箱内按项目分类保存。'
+                })()}
+              </p>
+              <p className="field-caption">移入垃圾箱不会永久删除数据，可随时在垃圾箱中还原整个项目或单个任务。</p>
+            </div>
+            <footer className="modal-footer">
+              <button className="button secondary" type="button" onClick={() => setConfirmTrashProject(null)}>
+                取消
+              </button>
+              <button
+                className="button danger"
+                type="button"
+                disabled={!connected || saving}
+                onClick={() => {
+                  const target = confirmTrashProject
+                  void trashProject(target.id).then((ok) => {
+                    if (ok) setConfirmTrashProject(null)
+                  })
+                }}
+              >
+                <Trash2 size={14} />
+                确认移入垃圾箱
+              </button>
+            </footer>
+          </Modal>
         )}
         {agentSettings && <Modal title="Agent 工具" onClose={() => setAgentSettings(false)} className="agent-modal"><AgentSettings projects={data.projects} onBusyChange={setSaving} /></Modal>}
         {browserSettings && (
@@ -753,7 +864,7 @@ export function App() {
             />
           </Modal>
         )}
-        {toast && (!toast.error || (!form && !detail && !projectForm)) && (
+        {toast && (!toast.error || (!form && !detail && !projectForm && !confirmTrashProject)) && (
           <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
             {toast.error ? <Circle size={16} /> : <CircleCheck size={16} />}
             <span>{toast.text}</span>

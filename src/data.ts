@@ -70,6 +70,9 @@ export interface Project {
   path: string
   color: string
 }
+export interface TrashedProject extends Project {
+  trashedAt: number
+}
 export interface ChecklistItem {
   id: string
   text: string
@@ -116,6 +119,7 @@ export interface BoardData {
   tasks: Task[]
   trashedTasks?: TrashedTask[]
   projects: Project[]
+  trashedProjects?: TrashedProject[]
   nextNumber: number
 }
 export type TaskDraft = Pick<Task, 'title' | 'description' | 'projectId' | 'targetBranch' | 'modelId' | 'urgency' | 'checklist' | 'attachments'>
@@ -135,8 +139,10 @@ export function isTaskProjectLocked(task: Task): boolean {
       event.text.startsWith('Agent 将任务从 ') && (event.text.includes(` ${status.id} `) || event.text.includes(` ${status.id}。`))))
 }
 
-export function taskProject(task: Task, projects: Project[]): Project | undefined {
-  return task.projectSnapshot ?? projects.find((project) => project.id === task.projectId)
+export function taskProject(task: Task, projects: Project[], trashedProjects: Project[] = []): Project | undefined {
+  return task.projectSnapshot
+    ?? projects.find((project) => project.id === task.projectId)
+    ?? trashedProjects.find((project) => project.id === task.projectId)
 }
 
 export function taskWithActivity(task: Task, kind: TaskActivity['kind'], text: string, now = Date.now()): Task {
@@ -289,10 +295,17 @@ export function createDemoBoard(): BoardData {
 
 const STORAGE_KEY = 'kanban-web-board-v1'
 
+const FORBIDDEN_PROJECT_IDS = new Set(['__proto__', 'constructor', 'prototype'])
+
 function validProject(p: Project): boolean {
-  return !!p && typeof p.id === 'string' && !!p.id &&
+  return !!p && typeof p.id === 'string' && !!p.id && p.id.length <= 100 && !/[\x00-\x1f]/.test(p.id) &&
+    !FORBIDDEN_PROJECT_IDS.has(p.id) &&
     typeof p.name === 'string' && !!p.name.trim() && p.name.length <= 40 &&
     typeof p.path === 'string' && p.path.length <= 1000 && typeof p.color === 'string' && /^#[0-9a-f]{6}$/i.test(p.color)
+}
+
+export function pickProjectFields(p: Project): Project {
+  return { id: p.id, name: p.name, path: p.path, color: p.color }
 }
 
 export function validateBoard(value: unknown): BoardData {
@@ -302,18 +315,32 @@ export function validateBoard(value: unknown): BoardData {
     (data.revision !== undefined && (!Number.isSafeInteger(data.revision) || data.revision < 0))) throw new Error('invalid board')
   if (data.operations !== undefined && (!Array.isArray(data.operations) || data.operations.length > 100 ||
     data.operations.some((id) => typeof id !== 'string' || !/^[\da-f-]{36}$/i.test(id)))) throw new Error('invalid operations')
-  const projects = new Set<string>()
+  const activeProjects = new Set<string>()
+  const allProjects = new Set<string>()
+  const projects: Project[] = []
   for (const p of data.projects) {
-    if (!validProject(p) || projects.has(p.id)) throw new Error('invalid project')
-    projects.add(p.id)
+    if (!validProject(p) || allProjects.has(p.id)) throw new Error('invalid project')
+    activeProjects.add(p.id)
+    allProjects.add(p.id)
+    projects.push(pickProjectFields(p))
   }
+  if (data.trashedProjects !== undefined && !Array.isArray(data.trashedProjects)) throw new Error('invalid trashed projects')
+  const trashedProjects = data.trashedProjects === undefined
+    ? undefined
+    : data.trashedProjects.map((p): TrashedProject => {
+      if (!validProject(p) || allProjects.has(p.id) || !Number.isFinite(p.trashedAt) || !Number.isFinite(new Date(p.trashedAt).getTime())) {
+        throw new Error('invalid trashed project')
+      }
+      allProjects.add(p.id)
+      return { ...pickProjectFields(p), trashedAt: p.trashedAt }
+    })
   if (data.trashedTasks !== undefined && !Array.isArray(data.trashedTasks)) throw new Error('invalid trashed tasks')
   const ids = new Set<string>()
   const attachmentIds = new Set<string>()
-  const validateTaskEntry = <T extends Task>(t: T): T => {
+  const validateTaskEntry = <T extends Task>(t: T, allowedProjects: Set<string>): T => {
     if (!t || typeof t.id !== 'string' || !t.id || ids.has(t.id) ||
       typeof t.title !== 'string' || !t.title.trim() || t.title.length > 100 ||
-      typeof t.description !== 'string' || t.description.length > 10_000 || !projects.has(t.projectId) ||
+      typeof t.description !== 'string' || t.description.length > 10_000 || !allowedProjects.has(t.projectId) ||
       !isValidModelId(t.modelId) || !Object.hasOwn(URGENCIES, t.urgency) ||
       !STATUSES.some((s) => s.id === t.status) || !Number.isFinite(t.createdAt) || !Number.isFinite(t.updatedAt) ||
       !Number.isFinite(new Date(t.createdAt).getTime()) || !Number.isFinite(new Date(t.updatedAt).getTime()) ||
@@ -355,14 +382,17 @@ export function validateBoard(value: unknown): BoardData {
     ids.add(t.id)
     return { ...t, checklist, activity, attachments }
   }
-  const tasks = data.tasks.map((t) => validateTaskEntry(t))
+  const tasks = data.tasks.map((t) => validateTaskEntry(t, activeProjects))
   const trashedTasks = data.trashedTasks === undefined
     ? undefined
     : data.trashedTasks.map((t) => {
       if (!t || !Number.isFinite(t.trashedAt) || !Number.isFinite(new Date(t.trashedAt).getTime())) throw new Error('invalid trashed task')
-      return validateTaskEntry(t)
+      return validateTaskEntry(t, allProjects)
     })
-  return trashedTasks === undefined ? { ...data, tasks } : { ...data, tasks, trashedTasks }
+  const result: BoardData = { ...data, projects, tasks }
+  if (trashedTasks !== undefined) result.trashedTasks = trashedTasks
+  if (trashedProjects !== undefined) result.trashedProjects = trashedProjects
+  return result
 }
 
 // 数据集中保存，读取时校验引用与状态，避免损坏数据使页面无法打开。

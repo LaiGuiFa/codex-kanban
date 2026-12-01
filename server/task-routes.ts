@@ -6,6 +6,7 @@ import type { SupervisorService } from './supervisor.ts'
 import {
   MAX_COMMENT_TEXT,
   MAX_IN_PROGRESS_TASKS,
+  pickProjectFields,
   STATUSES,
   TASK_DECISIONS,
   type BoardData,
@@ -199,6 +200,7 @@ export async function handleTrashTask(
     draft.tasks.splice(index, 1)
     draft.trashedTasks = [trashed, ...(draft.trashedTasks ?? [])]
     ctx.codex?.assertBoardMutation(previous, draft)
+    ctx.supervisor?.assertBoardMutation(previous, draft)
   }, operationId)
 }
 
@@ -215,12 +217,23 @@ export async function handleRestoreTask(
     const index = trashedList.findIndex((entry) => entry.id === taskId)
     if (index < 0) throw new BoardError(404, 'task', '该任务已不在垃圾箱中。')
     const target = trashedList[index]
+    let restoredProjectName: string | undefined
+    if (!draft.projects.some((project) => project.id === target.projectId)) {
+      const trashedProjects = draft.trashedProjects ?? []
+      const projectIndex = trashedProjects.findIndex((project) => project.id === target.projectId)
+      if (projectIndex < 0) throw new BoardError(404, 'project', '任务所属项目已不存在，无法还原。')
+      const baseProject = pickProjectFields(trashedProjects[projectIndex])
+      draft.projects = [...draft.projects, baseProject]
+      draft.trashedProjects = trashedProjects.filter((project) => project.id !== target.projectId)
+      restoredProjectName = baseProject.name
+    }
     const now = Date.now()
     const currentInProgress = draft.tasks.filter((t) => t.status === 'in_progress').length
     const fallbackToTodo = target.status === 'in_progress' && currentInProgress >= MAX_IN_PROGRESS_TASKS
     const restoredStatus: Status = fallbackToTodo ? 'todo' : target.status
     const label = statusLabel(restoredStatus)
     const { trashedAt: _trashedAt, ...baseTask } = target
+    const projectSuffix = restoredProjectName ? `，所属项目「${restoredProjectName}」已一并还原` : ''
     draft.tasks.unshift({
       ...baseTask,
       status: restoredStatus,
@@ -231,8 +244,8 @@ export async function handleRestoreTask(
           id: randomUUID(),
           kind: 'status',
           text: fallbackToTodo
-            ? `从垃圾箱还原（进行中并发已满，已恢复至「${label}」）。`
-            : `从垃圾箱还原，恢复至「${label}」。`,
+            ? `从垃圾箱还原（进行中并发已满，已恢复至「${label}」${projectSuffix}）。`
+            : `从垃圾箱还原，恢复至「${label}」${projectSuffix}。`,
           createdAt: now,
         },
       ],

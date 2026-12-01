@@ -1,7 +1,7 @@
 import { link, mkdir, readFile, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { createDemoBoard, isTaskProjectLocked, MAX_IN_PROGRESS_TASKS, taskProject, validateBoard, type BoardData } from '../src/data.ts'
+import { createDemoBoard, isTaskProjectLocked, MAX_IN_PROGRESS_TASKS, pickProjectFields, taskProject, validateBoard, type BoardData } from '../src/data.ts'
 import { writeJsonAtomic } from './fs-atomic.ts'
 import { assertTaskBranch } from './git.ts'
 
@@ -80,7 +80,7 @@ export class BoardStore {
       }
       // 旧台账尚无快照，已开始的任务以升级时的项目信息锁定。
       for (const task of [...data.tasks, ...(data.trashedTasks ?? [])]) {
-        if (isTaskProjectLocked(task) && !task.projectSnapshot) task.projectSnapshot = { ...taskProject(task, data.projects)! }
+        if (isTaskProjectLocked(task) && !task.projectSnapshot) task.projectSnapshot = pickProjectFields(taskProject(task, data.projects, data.trashedProjects)!)
       }
       return new BoardStore(directory, { ...data, revision: data.revision ?? 0 }, lock)
     } catch (error) {
@@ -108,29 +108,30 @@ export class BoardStore {
         }
       }
       const previousById = new Map([...this.data.tasks, ...(this.data.trashedTasks ?? [])].map((entry) => [entry.id, entry]))
+      const draftAllProjects = [...draft.projects, ...(draft.trashedProjects ?? [])]
       for (const task of [...draft.tasks, ...(draft.trashedTasks ?? [])]) {
         const previous = previousById.get(task.id)
         if (previous?.targetBranch !== undefined && previous.targetBranch !== task.targetBranch && isTaskProjectLocked(previous)) {
           throw new BoardError(409, 'task_branch_locked', '已开始任务的目标分支已锁定，不能修改或清除。请人工切换到绑定分支；需使用其他分支时请另建任务。')
         }
         if (previous && isTaskProjectLocked(previous)) {
-          const project = taskProject(previous, this.data.projects)!
+          const project = taskProject(previous, this.data.projects, this.data.trashedProjects)!
           if (task.projectId !== previous.projectId || task.projectSnapshot &&
             (['id', 'name', 'path', 'color'] as const).some((key) => task.projectSnapshot![key] !== project[key])) {
             throw new BoardError(409, 'task_project_locked', '任务已进入进行中或后续状态，不能修改其所属项目或项目信息。')
           }
           // 即使退回已保存/待办、移入垃圾箱或旧客户端省略快照，也不能解除锁定。
-          task.projectSnapshot = { ...project }
+          task.projectSnapshot = pickProjectFields(project)
         } else if (isTaskProjectLocked(task)) {
-          const project = draft.projects.find((entry) => entry.id === task.projectId)
+          const project = draftAllProjects.find((entry) => entry.id === task.projectId)
           if (previous && task.projectSnapshot && project &&
             (['id', 'name', 'path', 'color'] as const).some((key) => task.projectSnapshot![key] !== project[key])) {
             throw new BoardError(409, 'task_project_locked', '任务项目快照与当前项目不一致，请刷新后重试。')
           }
-          if (!task.projectSnapshot && project) task.projectSnapshot = { ...project }
+          if (!task.projectSnapshot && project) task.projectSnapshot = pickProjectFields(project)
         }
-        const path = taskProject(task, draft.projects)?.path ?? ''
-        if (task.targetBranch !== undefined && (!previous || previous.targetBranch !== task.targetBranch || task.projectId !== previous.projectId || path !== taskProject(previous, this.data.projects)?.path)) {
+        const path = taskProject(task, draft.projects, draft.trashedProjects)?.path ?? ''
+        if (task.targetBranch !== undefined && (!previous || previous.targetBranch !== task.targetBranch || task.projectId !== previous.projectId || path !== taskProject(previous, this.data.projects, this.data.trashedProjects)?.path)) {
           await assertTaskBranch(path, task.targetBranch, false)
         }
       }
@@ -172,6 +173,8 @@ export class BoardStore {
     return this.mutate(expectedRevision, (draft) => {
       if (importing && (draft.revision !== 0 || draft.tasks.length > 0)) throw new BoardError(409, 'already_initialized', '服务端已有数据，不能覆盖导入；原浏览器数据仍保留。')
       beforeReplace?.(draft, next)
+      if (next.trashedTasks === undefined) delete draft.trashedTasks
+      if (next.trashedProjects === undefined) delete draft.trashedProjects
       Object.assign(draft, next)
     }, operationId, { allowInProgressOverflow: importing })
   }

@@ -250,6 +250,73 @@ describe('TrashView 垃圾箱筛选、还原、二次确认与孤立附件清理
     await waitFor(() => expect(screen.getByText(/已清理 2 个孤立附件/)).toBeTruthy())
     localStorage.removeItem('kanban-browser-key')
   })
+
+  it('按项目分类展示已删项目与活跃项目的垃圾箱任务，支持项目级还原与永久删除', async () => {
+    const user = userEvent.setup()
+    const demo = createDemoBoard()
+    const activeProjects = demo.projects.filter((p) => p.id !== 'docs')
+    const trashedProject = { ...demo.projects.find((p) => p.id === 'docs')!, trashedAt: Date.now() - 10_000 }
+    const emptyTrashedProject = { id: 'empty-proj', name: '空项目', path: '', color: '#648bc5', trashedAt: Date.now() - 5_000 }
+    const docsTask = demo.tasks.find((t) => t.projectId === 'docs')!
+    const kanbanTask = demo.tasks.find((t) => t.projectId === 'kanban')!
+    const trashedTasks: TrashedTask[] = [
+      { ...docsTask, trashedAt: Date.now() - 10_000 },
+      { ...kanbanTask, trashedAt: Date.now() - 30_000 },
+    ]
+    const onRestoreProject = vi.fn()
+    const onPurgeProject = vi.fn()
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/session')) {
+        return new Response(JSON.stringify({ csrf: 'test-csrf' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/uploads/orphans')) {
+        return new Response(JSON.stringify({ totalOrphans: 0, eligibleCount: 0, eligibleBytes: 0, protectedCount: 0, graceHours: 24 }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    localStorage.setItem('kanban-browser-key', 'a'.repeat(64))
+
+    render(
+      <TrashView
+        tasks={trashedTasks}
+        projects={activeProjects}
+        trashedProjects={[trashedProject, emptyTrashedProject]}
+        codexModels={[]}
+        disabled={false}
+        onBack={vi.fn()}
+        onRestore={vi.fn()}
+        onPurge={vi.fn()}
+        onRestoreProject={onRestoreProject}
+        onPurgeProject={onPurgeProject}
+        onEmpty={vi.fn()}
+      />,
+    )
+
+    // 三个项目分组均可见（含空项目与活跃项目分组）
+    expect(screen.getByRole('region', { name: '项目分组 空项目' })).toBeTruthy()
+    expect(screen.getByRole('region', { name: '项目分组 文档站点' })).toBeTruthy()
+    expect(screen.getByRole('region', { name: '项目分组 Kanban Web' })).toBeTruthy()
+
+    // 折叠与展开项目分组
+    await user.click(screen.getByLabelText('收起项目 文档站点'))
+    expect(screen.queryByText(docsTask.title)).toBeNull()
+    await user.click(screen.getByLabelText('展开项目 文档站点'))
+    expect(screen.getByText(docsTask.title)).toBeTruthy()
+
+    // 还原整个项目
+    await user.click(screen.getByRole('button', { name: /还原项目（含 1 项任务）/ }))
+    expect(onRestoreProject).toHaveBeenCalledWith('docs')
+
+    // 永久删除空项目（需行内二次确认）
+    await user.click(screen.getAllByRole('button', { name: /彻底删除项目/ })[0])
+    expect(onPurgeProject).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '确认删除' }))
+    expect(onPurgeProject).toHaveBeenCalledWith('empty-proj')
+
+    localStorage.removeItem('kanban-browser-key')
+  })
 })
 
 
@@ -310,6 +377,73 @@ describe('App 主界面配对解锁与视图切换冒烟', () => {
 
     await user.click(screen.getByRole('button', { name: /打开垃圾箱/ }))
     await waitFor(() => expect(screen.getByText('垃圾箱是空的')).toBeTruthy())
+
+    forgetBrowserAuthentication()
+  })
+
+  it('侧边栏项目移入垃圾箱：进行中任务拦截提示，无进行中任务时确认移入并在垃圾箱按项目分类展示', async () => {
+    const user = userEvent.setup()
+    forgetBrowserAuthentication()
+    localStorage.setItem('kanban-browser-key', 'c'.repeat(64))
+    let currentBoard = { ...createDemoBoard(), revision: 1 }
+    const trashCalls: string[] = []
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/session')) {
+        return new Response(JSON.stringify({ csrf: 'proj-csrf' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/projects/docs/trash') && init?.method === 'POST') {
+        trashCalls.push('docs')
+        const now = Date.now()
+        const docsProj = currentBoard.projects.find((p) => p.id === 'docs')!
+        const docsTasks = currentBoard.tasks.filter((t) => t.projectId === 'docs')
+        currentBoard = {
+          ...currentBoard,
+          revision: (currentBoard.revision ?? 1) + 1,
+          projects: currentBoard.projects.filter((p) => p.id !== 'docs'),
+          trashedProjects: [{ ...docsProj, trashedAt: now }],
+          tasks: currentBoard.tasks.filter((t) => t.projectId !== 'docs'),
+          trashedTasks: docsTasks.map((t) => ({ ...t, trashedAt: now })),
+        }
+        return new Response(JSON.stringify(currentBoard), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/board')) {
+        return new Response(JSON.stringify(currentBoard), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/codex/models')) {
+        return new Response(JSON.stringify({ models: [{ id: 'gpt-5', name: 'GPT-5', isDefault: true }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/codex/queue')) {
+        return new Response(JSON.stringify({ maxConcurrent: 3, cooldownMs: 300_000, inProgressCount: 2, activeRunCount: 0, coolingSlots: [], queuedRuns: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/supervisor')) {
+        return new Response(JSON.stringify({ config: { enabled: true, model: 'default', reviewerModel: 'default', autoReviewOnInReview: false, maxReworkCycles: 2, promptShortcuts: [] }, busy: false, unreadCount: 0, messages: [], reviews: [], reworkCounts: {} }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/uploads/orphans')) {
+        return new Response(JSON.stringify({ totalOrphans: 0, eligibleCount: 0, eligibleBytes: 0, protectedCount: 0, graceHours: 24 }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByLabelText('将项目 Kanban Web 移入垃圾箱')).toBeTruthy())
+
+    // Kanban Web 存在进行中任务，点击移入垃圾箱应立即提示拦截
+    await user.click(screen.getByLabelText('将项目 Kanban Web 移入垃圾箱'))
+    expect(screen.getByRole('alert').textContent).toMatch(/进行中的任务/)
+    expect(trashCalls).toHaveLength(0)
+
+    // 文档站点无进行中任务，点击后弹出确认弹窗，确认后级联移入垃圾箱
+    await user.click(screen.getByLabelText('将项目 文档站点 移入垃圾箱'))
+    expect(screen.getByText('将项目移入垃圾箱')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: /确认移入垃圾箱/ }))
+    await waitFor(() => expect(trashCalls).toEqual(['docs']))
+
+    // 打开垃圾箱应按项目分组显示「文档站点」及其下任务
+    await user.click(screen.getByRole('button', { name: /打开垃圾箱/ }))
+    await waitFor(() => expect(screen.getByRole('region', { name: '项目分组 文档站点' })).toBeTruthy())
+    expect(screen.getByText('整理项目快速上手指南')).toBeTruthy()
 
     forgetBrowserAuthentication()
   })

@@ -20,6 +20,8 @@ export function Sidebar({
   onOpenTrash,
   onNewProject,
   onEditProject,
+  onTrashProject,
+  getProjectTrashBlocker,
   onDragTrashOver,
   onDragTrashLeave,
   onDropTrash,
@@ -41,6 +43,8 @@ export function Sidebar({
   onOpenTrash: () => void
   onNewProject: () => void
   onEditProject: (project: Project) => void
+  onTrashProject: (project: Project) => void
+  getProjectTrashBlocker?: (project: Project) => string | undefined
   onDragTrashOver: () => void
   onDragTrashLeave: () => void
   onDropTrash: (id: string) => void
@@ -125,6 +129,7 @@ export function Sidebar({
           <nav className="project-nav" aria-label="项目列表">
             {data.projects.map((p) => {
               const count = data.tasks.filter((t) => t.projectId === p.id).length
+              const blocker = getProjectTrashBlocker?.(p)
               return (
                 <div key={p.id} className={`project-nav-row ${section === 'tasks' && p.id === projectId ? 'active' : ''}`}>
                   <button
@@ -135,16 +140,28 @@ export function Sidebar({
                     <span className="nav-project-name" title={p.name}>{p.name}</span>
                     <span className="nav-count">{count}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="icon-button project-edit-trigger"
-                    aria-label={`编辑项目 ${p.name}`}
-                    title={`编辑项目 ${p.name}`}
-                    disabled={!connected || saving}
-                    onClick={() => onEditProject(p)}
-                  >
-                    <Pencil size={12} />
-                  </button>
+                  <div className="project-row-actions">
+                    <button
+                      type="button"
+                      className="icon-button project-edit-trigger"
+                      aria-label={`编辑项目 ${p.name}`}
+                      title={`编辑项目 ${p.name}`}
+                      disabled={!connected || saving}
+                      onClick={() => onEditProject(p)}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`icon-button project-trash-trigger ${blocker ? 'is-blocked' : ''}`}
+                      aria-label={`将项目 ${p.name} 移入垃圾箱`}
+                      title={blocker ?? `将项目 ${p.name} 移入垃圾箱`}
+                      disabled={!connected || saving}
+                      onClick={() => onTrashProject(p)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
                 </div>
               )
             })}

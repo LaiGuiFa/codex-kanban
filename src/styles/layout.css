@@ -172,33 +172,56 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.project-edit-trigger {
+.project-row-actions {
   position: absolute;
-  right: 6px;
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 4px;
+  border-radius: 6px;
   opacity: 0;
   pointer-events: none;
   background: #fcfdfb;
-  color: #6b7d72;
-  transition: opacity 0.14s, background 0.14s, color 0.14s;
+  transition: opacity 0.14s, background 0.14s;
 }
-.project-nav-row:hover .project-edit-trigger,
-.project-nav-row:focus-within .project-edit-trigger {
+.project-edit-trigger,
+.project-trash-trigger {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: #6b7d72;
+  transition: background 0.14s, color 0.14s, opacity 0.14s;
+}
+.project-nav-row:hover .project-row-actions,
+.project-nav-row:focus-within .project-row-actions {
   opacity: 1;
   pointer-events: auto;
+  background: #eff4ee;
 }
 .project-nav-row:hover .nav-count,
 .project-nav-row:focus-within .nav-count {
   opacity: 0;
 }
-.project-nav-row.active .project-edit-trigger {
+.project-nav-row.active .project-row-actions,
+.project-nav-row.active:hover .project-row-actions,
+.project-nav-row.active:focus-within .project-row-actions {
   background: #e7f4ed;
 }
 .project-edit-trigger:hover:not(:disabled) {
   background: #d8eadf;
   color: var(--green-dark);
+}
+.project-trash-trigger:hover:not(:disabled) {
+  background: #fdece8;
+  color: #b84b36;
+}
+.project-trash-trigger.is-blocked {
+  color: #a6b2aa;
+}
+.project-trash-trigger.is-blocked:hover:not(:disabled) {
+  background: #f4ebe8;
+  color: #9e6b5f;
 }
 .add-project {
   color: #6d7f74;
@@ -438,6 +461,31 @@
   border-color: #c5d6c8;
   color: var(--green-dark);
   background: #f4faf6;
+}
+.workspace-trash-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: #8b5449;
+  border: 1px solid #ebdad6;
+  background: #fff;
+}
+.workspace-trash-project:hover:not(:disabled) {
+  border-color: #e0b3a8;
+  color: #b0412d;
+  background: #fdf2ef;
+}
+.workspace-trash-project.is-blocked {
+  color: #9ba79f;
+  border-color: #e4e9e4;
+}
+.workspace-trash-project.is-blocked:hover:not(:disabled) {
+  color: #9a675c;
+  border-color: #e4ccc6;
+  background: #faf5f4;
 }
 .workspace-project-path {
   display: inline-flex;

@@ -426,6 +426,141 @@
 .trash-toolbar .search-box {
   min-width: 240px;
 }
+.trash-header-breakdown {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  background: #f3f6f2;
+  border: 1px solid #e2e9e0;
+  padding: 2px 9px;
+  border-radius: 999px;
+}
+.project-modal-footer {
+  justify-content: space-between;
+}
+.project-modal-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.project-trash-confirm {
+  margin-top: 8px;
+  justify-content: space-between;
+  width: 100%;
+}
+.project-trash-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: #f5f8f4;
+  border: 1px solid #e2e9e0;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+.trash-project-groups {
+  display: grid;
+  gap: 14px;
+}
+.trash-project-group {
+  border-radius: 12px;
+  border: 1px solid #e1e8df;
+  background: #fafcf9;
+  overflow: hidden;
+}
+.trash-project-group.is-trashed-project {
+  border-color: #ecd2cb;
+  background: #fffbfa;
+}
+.trash-project-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  background: #f3f7f2;
+  border-bottom: 1px solid #e5ece3;
+}
+.trash-project-group.is-trashed-project .trash-project-group-header {
+  background: #fdf3f0;
+  border-bottom-color: #f0dcd6;
+}
+.trash-project-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+.trash-group-toggle {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+.trash-project-name {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.trash-project-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.trash-project-badge.is-trashed {
+  background: #fae2dc;
+  color: #a93f2a;
+}
+.trash-project-badge.is-active {
+  background: #e7f3ec;
+  color: var(--green-dark);
+}
+.trash-group-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #5b6f63;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid #dce5db;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+.trash-group-time,
+.trash-group-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+  max-width: 280px;
+}
+.trash-group-path span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trash-project-group-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.trash-project-group .trash-list {
+  padding: 12px;
+}
+.trash-group-empty {
+  padding: 16px 18px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
 .trash-list {
   list-style: none;
   margin: 0;

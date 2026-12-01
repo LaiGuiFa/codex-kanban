@@ -7,9 +7,12 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
-import { BoardStore } from '../server/store.ts'
+import { BoardError, BoardStore } from '../server/store.ts'
 import { createBoardServer } from '../server/http.ts'
 import { executeAgentTool } from '../server/agents.ts'
+import { handleTrashProject } from '../server/project-routes.ts'
+import type { CodexService } from '../server/codex.ts'
+import type { SupervisorService } from '../server/supervisor.ts'
 import { createDemoBoard, isTaskProjectLocked, taskProject, validateBoard, type Project, type TaskActivity } from '../src/data.ts'
 
 test('编辑项目仅影响新建、已保存、待办任务，其余四种状态保留原信息', async () => {
@@ -171,6 +174,292 @@ test('HTTP 项目编辑保留已开始任务，Git 概览及补丁按任务快�
     invalid.tasks.find((task) => task.status === 'done')!.projectId = 'design'
     delete invalid.tasks.find((task) => task.status === 'done')!.projectSnapshot
     assert.equal((await put(invalid)).status, 409)
+  } finally {
+    server.closeAllConnections()
+    if (server.listening) await new Promise<void>((done) => server.close(() => done()))
+    await store.close(); await rm(directory, { recursive: true })
+  }
+})
+
+test('项目移入垃圾箱：拦截进行中任务、级联移入任务、按项目还原/单任务联动还原与永久删除', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-projects-trash-'))
+  const store = await BoardStore.open(join(directory, 'data'))
+  const server = createBoardServer(store, undefined, { uiKey: 'projects-trash-test' })
+  try {
+    await store.replace(0, createDemoBoard())
+    server.listen(0, '127.0.0.1'); await once(server, 'listening')
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const session = await fetch(`${origin}/api/pairing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin },
+      body: JSON.stringify({ key: 'projects-trash-test' }),
+    })
+    const headers = {
+      Cookie: session.headers.get('set-cookie')!.split(';')[0],
+      'X-Kanban-CSRF': (await session.json() as { csrf: string }).csrf,
+      'Content-Type': 'application/json',
+      Origin: origin,
+    }
+
+    // 1. kanban 项目有进行中任务，禁止通过专用接口或整板 PUT 移入垃圾箱
+    const beforeBlocked = store.snapshot()
+    const blockedRes = await fetch(`${origin}/api/projects/kanban/trash`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })
+    assert.equal(blockedRes.status, 409)
+    assert.equal((await blockedRes.json() as { error: string }).error, 'project_has_in_progress_tasks')
+    assert.deepEqual(store.snapshot(), beforeBlocked)
+
+    // 整板 PUT 绕过同样被拦截
+    const bypass = store.snapshot()
+    const kanbanProj = bypass.projects.find((p) => p.id === 'kanban')!
+    bypass.projects = bypass.projects.filter((p) => p.id !== 'kanban')
+    bypass.trashedProjects = [{ ...kanbanProj, trashedAt: Date.now() }]
+    bypass.trashedTasks = bypass.tasks.filter((t) => t.projectId === 'kanban').map((t) => ({ ...t, trashedAt: Date.now() }))
+    bypass.tasks = bypass.tasks.filter((t) => t.projectId !== 'kanban')
+    const bypassRes = await fetch(`${origin}/api/board`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID(), expectedRevision: bypass.revision, board: bypass }),
+    })
+    assert.equal(bypassRes.status, 409)
+    assert.equal((await bypassRes.json() as { error: string }).error, 'project_has_in_progress_tasks')
+
+    // 2. docs 项目无进行中任务（含 todo 与 in_acceptance），允许移入垃圾箱且全部任务级联移入
+    const docsTaskIds = store.snapshot().tasks.filter((t) => t.projectId === 'docs').map((t) => t.id)
+    assert.ok(docsTaskIds.length >= 2)
+    const trashOp = randomUUID()
+    const trashRes = await fetch(`${origin}/api/projects/docs/trash`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: trashOp }),
+    })
+    assert.equal(trashRes.status, 200)
+    const afterTrash = store.snapshot()
+    assert.equal(afterTrash.projects.some((p) => p.id === 'docs'), false)
+    assert.equal(afterTrash.trashedProjects?.some((p) => p.id === 'docs'), true)
+    assert.equal(afterTrash.tasks.some((t) => t.projectId === 'docs'), false)
+    for (const id of docsTaskIds) {
+      assert.equal(afterTrash.trashedTasks?.some((t) => t.id === id), true)
+    }
+
+    // 同一 operationId 幂等重试不重复写入
+    const retryRes = await fetch(`${origin}/api/projects/docs/trash`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: trashOp }),
+    })
+    assert.equal(retryRes.status, 200)
+    assert.equal(store.snapshot().trashedProjects?.filter((p) => p.id === 'docs').length, 1)
+
+    // validateBoard 禁止活跃任务引用垃圾箱项目，禁止项目同时存在于活跃与垃圾箱
+    const invalidActiveTask = store.snapshot()
+    const { trashedAt: _t, ...rehydratedTask } = invalidActiveTask.trashedTasks!.find((t) => t.projectId === 'docs')!
+    invalidActiveTask.tasks.push(rehydratedTask)
+    assert.throws(() => validateBoard(invalidActiveTask), /invalid task/)
+
+    const invalidDupProject = store.snapshot()
+    invalidDupProject.projects.push({ ...invalidDupProject.trashedProjects![0] })
+    assert.throws(() => validateBoard(invalidDupProject), /invalid trashed project/)
+
+    // 3. 还原垃圾箱项目中的单个任务时，自动将所属项目一并还原，其余任务保留在垃圾箱
+    const singleTaskId = docsTaskIds[0]
+    const restoreSingleRes = await fetch(`${origin}/api/tasks/${encodeURIComponent(singleTaskId)}/restore`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })
+    assert.equal(restoreSingleRes.status, 200)
+    const afterSingleRestore = store.snapshot()
+    assert.equal(afterSingleRestore.projects.some((p) => p.id === 'docs'), true)
+    assert.equal(afterSingleRestore.trashedProjects?.some((p) => p.id === 'docs') ?? false, false)
+    assert.equal(afterSingleRestore.tasks.some((t) => t.id === singleTaskId), true)
+    assert.equal(afterSingleRestore.trashedTasks?.some((t) => t.id === docsTaskIds[1]), true)
+
+    // 4. 再次将 docs 移入垃圾箱（此时仅剩 singleTaskId 为活跃，docsTaskIds[1] 原先已在垃圾箱），测试按 taskIds 撤销与整项目还原
+    assert.equal((await fetch(`${origin}/api/projects/docs/trash`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 200)
+    assert.equal((await fetch(`${origin}/api/projects/docs/restore`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID(), taskIds: [singleTaskId] }),
+    })).status, 200)
+    const afterSelectiveRestore = store.snapshot()
+    assert.equal(afterSelectiveRestore.projects.some((p) => p.id === 'docs'), true)
+    assert.equal(afterSelectiveRestore.tasks.some((t) => t.id === singleTaskId), true)
+    assert.equal(afterSelectiveRestore.trashedTasks?.some((t) => t.id === docsTaskIds[1]), true)
+
+    // 5. 再次移入垃圾箱后执行整项目还原（restoreTasks 默认 true）
+    assert.equal((await fetch(`${origin}/api/projects/docs/trash`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 200)
+    assert.equal((await fetch(`${origin}/api/projects/docs/restore`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 200)
+    const afterFullRestore = store.snapshot()
+    assert.equal(afterFullRestore.projects.some((p) => p.id === 'docs'), true)
+    for (const id of docsTaskIds) {
+      assert.equal(afterFullRestore.tasks.some((t) => t.id === id), true)
+    }
+
+    // 6. 移入垃圾箱后永久删除项目，连带清理该项目所有垃圾箱任务，并在重启后保持一致
+    assert.equal((await fetch(`${origin}/api/projects/docs/trash`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 200)
+    const purgeRes = await fetch(`${origin}/api/projects/docs/purge`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })
+    assert.equal(purgeRes.status, 200)
+    const afterPurge = store.snapshot()
+    assert.equal(afterPurge.projects.some((p) => p.id === 'docs'), false)
+    assert.equal(afterPurge.trashedProjects?.some((p) => p.id === 'docs') ?? false, false)
+    assert.equal(afterPurge.trashedTasks?.some((t) => t.projectId === 'docs') ?? false, false)
+
+    await store.close()
+    const reopened = await BoardStore.open(join(directory, 'data'))
+    try {
+      assert.deepEqual(reopened.snapshot(), afterPurge)
+    } finally {
+      await reopened.close()
+    }
+  } finally {
+    server.closeAllConnections()
+    if (server.listening) await new Promise<void>((done) => server.close(() => done()))
+    await store.close(); await rm(directory, { recursive: true })
+  }
+})
+
+test('项目内存在正在排队/执行的 Codex 会话或代码审查时禁止移入垃圾箱', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-projects-active-'))
+  const store = await BoardStore.open(directory)
+  try {
+    await store.replace(0, createDemoBoard())
+    const before = store.snapshot()
+    const fakeCodex = {
+      assertBoardMutation() {
+        throw new BoardError(409, 'codex_active_task', '任务有正在排队、执行的 Codex 会话。')
+      },
+    } as unknown as CodexService
+    await assert.rejects(
+      handleTrashProject({ store, codex: fakeCodex }, 'docs', { operationId: randomUUID() }),
+      (error: unknown) => error instanceof BoardError && error.status === 409 && error.code === 'codex_active_task',
+    )
+    assert.deepEqual(store.snapshot(), before)
+
+    const fakeSupervisor = {
+      assertBoardMutation() {
+        throw new BoardError(409, 'review_active_task', '任务正在执行代码审查。')
+      },
+    } as unknown as SupervisorService
+    await assert.rejects(
+      handleTrashProject({ store, supervisor: fakeSupervisor }, 'docs', { operationId: randomUUID() }),
+      (error: unknown) => error instanceof BoardError && error.status === 409 && error.code === 'review_active_task',
+    )
+    assert.deepEqual(store.snapshot(), before)
+  } finally {
+    await store.close()
+    await rm(directory, { recursive: true })
+  }
+})
+
+test('安全边界：项目垃圾箱接口强制人机隔离与 CSRF、垃圾箱项目对 Agent 不可见、防快照/替换残留与原型键污染', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-projects-sec-'))
+  const store = await BoardStore.open(join(directory, 'data'))
+  const server = createBoardServer(store, undefined, { uiKey: 'projects-sec-key' })
+  try {
+    await store.replace(0, createDemoBoard())
+    server.listen(0, '127.0.0.1'); await once(server, 'listening')
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const session = await fetch(`${origin}/api/pairing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin },
+      body: JSON.stringify({ key: 'projects-sec-key' }),
+    })
+    const cookie = session.headers.get('set-cookie')!.split(';')[0]
+    const { csrf } = await session.json() as { csrf: string }
+    const headers = { Cookie: cookie, 'X-Kanban-CSRF': csrf, 'Content-Type': 'application/json', Origin: origin }
+
+    // 1. 缺少 CSRF、携带 Agent Bearer 或错误方法均被拒绝
+    for (const action of ['trash', 'restore', 'purge'] as const) {
+      const noCsrf = await fetch(`${origin}/api/projects/docs/${action}`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json', Origin: origin },
+        body: JSON.stringify({ operationId: randomUUID() }),
+      })
+      assert.equal(noCsrf.status, 403, `no csrf ${action}`)
+      const agentAttempt = await fetch(`${origin}/api/projects/docs/${action}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${'a'.repeat(64)}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: randomUUID() }),
+      })
+      assert.equal(agentAttempt.status, 403, `agent ${action}`)
+      const wrongMethod = await fetch(`${origin}/api/projects/docs/${action}`, { method: 'GET', headers })
+      assert.equal(wrongMethod.status, 405, `method ${action}`)
+    }
+
+    // 2. 将 docs 移入垃圾箱后，拥有 docs 授权的 MCP Agent 不得读取或在其下创建任务，且 Git 接口返回 404
+    assert.equal((await fetch(`${origin}/api/projects/docs/trash`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 200)
+
+    const actor = { id: randomUUID(), label: 'docs-agent', projectIds: ['docs'] }
+    const listed = await executeAgentTool(store, actor, 'taskboard_list', {}) as { projects: Project[]; tasks: unknown[] }
+    assert.equal(listed.projects.length, 0)
+    assert.equal(listed.tasks.length, 0)
+    await assert.rejects(
+      executeAgentTool(store, actor, 'taskboard_create', { projectId: 'docs', title: '越权创建', operationId: randomUUID() }),
+      (error: unknown) => error instanceof BoardError && error.status === 403 && error.code === 'project_scope',
+    )
+    assert.equal((await fetch(`${origin}/api/projects/docs/git`, { headers })).status, 404)
+    assert.equal((await fetch(`${origin}/api/projects/docs/git/branches`, { headers })).status, 404)
+
+    // 3. 垃圾箱中已锁定的任务 projectSnapshot 不得污染 trashedAt 字段
+    const trashedDocsTasks = store.snapshot().trashedTasks!.filter((t) => t.projectId === 'docs')
+    for (const task of trashedDocsTasks) {
+      if (task.projectSnapshot) {
+        assert.equal('trashedAt' in task.projectSnapshot, false)
+      }
+    }
+
+    // 4. store.replace 省略 trashedProjects/trashedTasks 时不会残留旧垃圾箱项目
+    const current = store.snapshot()
+    const cleanNext = {
+      version: 1 as const,
+      projects: current.projects,
+      tasks: current.tasks,
+      nextNumber: current.nextNumber,
+    }
+    const replaced = await store.replace(current.revision!, cleanNext)
+    assert.equal(replaced.trashedProjects, undefined)
+    assert.equal(replaced.trashedTasks, undefined)
+
+    // 5. validateBoard 拒绝原型污染项目 ID 并剥离额外字段
+    for (const badId of ['__proto__', 'constructor', 'prototype', 'bad\nid', 'x'.repeat(101)]) {
+      const bad = store.snapshot()
+      bad.projects.push({ id: badId, name: '坏项目', path: '', color: '#35967c' })
+      assert.throws(() => validateBoard(bad), /invalid project/, badId)
+    }
+    const polluted = store.snapshot()
+    const extraProject = Object.assign({ id: 'clean-p', name: '洁净项目', path: '', color: '#35967c' }, { injected: true })
+    polluted.projects.push(extraProject)
+    const validated = validateBoard(polluted)
+    const savedProj = validated.projects.find((p) => p.id === 'clean-p')!
+    assert.deepEqual(Object.keys(savedProj).sort(), ['color', 'id', 'name', 'path'])
   } finally {
     server.closeAllConnections()
     if (server.listening) await new Promise<void>((done) => server.close(() => done()))

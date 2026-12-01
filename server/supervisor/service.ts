@@ -211,6 +211,43 @@ export class SupervisorService {
     return structuredClone(this.state.reviews.filter((entry) => entry.taskId === taskId))
   }
 
+  activeReviewTaskIds(taskIds: ReadonlySet<string>): string[] {
+    const matched = new Set<string>()
+    for (const id of taskIds) {
+      if (this.activeReviewTasks.has(id)) matched.add(id)
+    }
+    for (const review of this.state.reviews) {
+      if ((review.status === 'running' || review.status === 'queued') && taskIds.has(review.taskId)) {
+        matched.add(review.taskId)
+      }
+    }
+    return [...matched]
+  }
+
+  assertBoardMutation(current: import('../../src/data.ts').BoardData, next: import('../../src/data.ts').BoardData) {
+    const removedIds = new Set(
+      current.tasks
+        .filter((task) => !next.tasks.some((candidate) => candidate.id === task.id))
+        .map((task) => task.id),
+    )
+    const removedProjectIds = new Set(
+      current.projects
+        .filter((project) => !next.projects.some((candidate) => candidate.id === project.id))
+        .map((project) => project.id),
+    )
+    const activeTaskIds = new Set(this.activeReviewTaskIds(removedIds))
+    if (removedProjectIds.size > 0) {
+      for (const review of this.state.reviews) {
+        if ((review.status === 'running' || review.status === 'queued') && removedProjectIds.has(review.projectId)) {
+          activeTaskIds.add(review.taskId)
+        }
+      }
+    }
+    if (activeTaskIds.size > 0) {
+      throw new BoardError(409, 'review_active_task', `任务（${[...activeTaskIds].join('、')}）正在排队或执行代码审查，请等待审查结束后再移入垃圾箱或删除。`)
+    }
+  }
+
   async updateConfig(input: unknown): Promise<SupervisorState> {
     const parsed = supervisorConfigPatchSchema.safeParse(input)
     if (!parsed.success) throw new BoardError(400, 'supervisor_config', parsed.error.issues[0]?.message ?? '主管配置参数无效。')
@@ -387,6 +424,12 @@ export class SupervisorService {
       if (!project?.path) throw new BoardError(400, 'review_path', '任务所属项目尚未设置真实目录，无法启动只读代码审查。')
       const cwd = await validProjectDirectory(project.path)
       if (this.closing) throw new BoardError(503, 'closed', '服务正在关闭。')
+      const latestBoard = this.board.snapshot()
+      const latestTask = latestBoard.tasks.find((entry) => entry.id === taskId)
+      const latestProject = latestTask ? taskProject(latestTask, latestBoard.projects) : undefined
+      if (!latestTask || latestTask.status === 'done' || latestTask.version !== task.version || latestProject?.id !== project.id || !latestProject.path || !samePath(latestProject.path, cwd)) {
+        throw new BoardError(409, 'conflict', '送审前任务或项目已变化，请刷新确认后重试。')
+      }
       const now = Date.now()
       const review: CodeReviewRun = {
         id: randomUUID(),

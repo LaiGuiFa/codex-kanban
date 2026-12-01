@@ -28,6 +28,7 @@ export function useBoardWorkspace(options: {
   browserSettingsOpen: boolean
   supervisorOpen: boolean
   onClearDetailAndForm: (taskId: string) => void
+  onProjectTrashed?: (projectId: string) => void
   onCloseFormAndSelectProject: (taskProjectId: string) => void
   onOpenDecision: (taskId: string, kind: TaskDecision) => void
   onClearDecision: () => void
@@ -36,6 +37,7 @@ export function useBoardWorkspace(options: {
     browserSettingsOpen,
     supervisorOpen,
     onClearDetailAndForm,
+    onProjectTrashed,
     onCloseFormAndSelectProject,
     onOpenDecision,
     onClearDecision,
@@ -381,6 +383,7 @@ export function useBoardWorkspace(options: {
       setToast({ text: '该任务已不在垃圾箱中。', error: true })
       return false
     }
+    const trashedProject = (current.trashedProjects ?? []).find((p) => p.id === target.projectId)
     return runMutation(
       (operationId) => taskActionRequest(`/api/tasks/${encodeURIComponent(id)}/restore`, { operationId }),
       (saved) => {
@@ -388,10 +391,66 @@ export function useBoardWorkspace(options: {
         const restoredStatus: Status = restored?.status ?? target.status
         const statusLabel = STATUSES.find((s) => s.id === restoredStatus)?.label ?? restoredStatus
         const fellBack = target.status === 'in_progress' && restoredStatus === 'todo'
+        const projectSuffix = trashedProject ? `，所属项目「${trashedProject.name}」已一并还原` : ''
         return fellBack
-          ? `已还原 ${target.id} 至「${statusLabel}」（进行中并发已满）`
-          : `已还原 ${target.id} 至「${statusLabel}」`
+          ? `已还原 ${target.id} 至「${statusLabel}」（进行中并发已满${projectSuffix}）`
+          : `已还原 ${target.id} 至「${statusLabel}」${projectSuffix ? `（${projectSuffix.slice(1)}）` : ''}`
       },
+    )
+  }
+
+  const restoreProject = async (
+    id: string,
+    opts: { restoreTasks?: boolean; taskIds?: string[] } = {},
+  ): Promise<boolean> => {
+    const current = dataRef.current
+    const target = (current.trashedProjects ?? []).find((p) => p.id === id)
+    if (!target) {
+      setToast({ text: '该项目已不在垃圾箱中。', error: true })
+      return false
+    }
+    const beforeTaskIds = new Set(current.tasks.map((t) => t.id))
+    const payload: Record<string, unknown> = {
+      restoreTasks: opts.restoreTasks ?? true,
+      ...(opts.taskIds ? { taskIds: opts.taskIds } : {}),
+    }
+    return runMutation(
+      (operationId) => taskActionRequest(`/api/projects/${encodeURIComponent(id)}/restore`, { ...payload, operationId }),
+      (saved) => {
+        const restoredCount = saved.tasks.filter((t) => t.projectId === id && !beforeTaskIds.has(t.id)).length
+        return restoredCount > 0
+          ? `已还原项目「${target.name}」及 ${restoredCount} 项任务`
+          : `已还原项目「${target.name}」`
+      },
+    )
+  }
+
+  const trashProject = async (id: string): Promise<boolean> => {
+    const current = dataRef.current
+    const project = current.projects.find((p) => p.id === id)
+    if (!project) return false
+    const movedTaskIds = current.tasks.filter((t) => t.projectId === id).map((t) => t.id)
+    const ok = await runMutation(
+      (operationId) => taskActionRequest(`/api/projects/${encodeURIComponent(id)}/trash`, { operationId }),
+      movedTaskIds.length > 0
+        ? `已将项目「${project.name}」及 ${movedTaskIds.length} 项任务移入垃圾箱`
+        : `已将项目「${project.name}」移入垃圾箱`,
+      { label: '撤销', onClick: () => { void restoreProject(id, { taskIds: movedTaskIds }) } },
+    )
+    if (ok) onProjectTrashed?.(id)
+    return ok
+  }
+
+  const purgeProject = async (id: string): Promise<boolean> => {
+    const current = dataRef.current
+    const project = (current.trashedProjects ?? []).find((p) => p.id === id)
+    if (!project) return false
+    const taskCount = (current.trashedTasks ?? []).filter((t) => t.projectId === id).length
+    return runMutation(
+      (operationId) => taskActionRequest(`/api/projects/${encodeURIComponent(id)}/purge`, { operationId }),
+      taskCount > 0
+        ? `已永久删除项目「${project.name}」及 ${taskCount} 项任务`
+        : `已永久删除项目「${project.name}」`,
     )
   }
 
@@ -422,11 +481,15 @@ export function useBoardWorkspace(options: {
 
   const emptyTrash = async (): Promise<boolean> => {
     const current = dataRef.current
-    const count = current.trashedTasks?.length ?? 0
-    if (count === 0) return false
+    const taskCount = current.trashedTasks?.length ?? 0
+    const projectCount = current.trashedProjects?.length ?? 0
+    if (taskCount === 0 && projectCount === 0) return false
+    const parts: string[] = []
+    if (projectCount > 0) parts.push(`${projectCount} 个项目`)
+    if (taskCount > 0) parts.push(`${taskCount} 项任务`)
     return commit(
-      { ...current, trashedTasks: [] },
-      `已清空垃圾箱（永久删除 ${count} 项任务）`,
+      { ...current, trashedTasks: [], trashedProjects: [] },
+      `已清空垃圾箱（永久删除 ${parts.join('、')}）`,
     )
   }
 
@@ -470,6 +533,9 @@ export function useBoardWorkspace(options: {
     trashTask,
     restoreTask,
     purgeTask,
+    trashProject,
+    restoreProject,
+    purgeProject,
     emptyTrash,
   }
 }
