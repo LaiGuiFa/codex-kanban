@@ -7,7 +7,7 @@ import { REVIEW_PRIORITY, type CodeReviewRun } from '../../src/supervisor-types.
 export async function writeReviewLog(directory: string, review: CodeReviewRun): Promise<string> {
   await mkdir(directory, { recursive: true })
   if (!samePath(await realpath(directory), resolve(directory))) throw new Error('review_log 目录包含链接，请使用真实目录。')
-  const date = new Date(review.createdAt)
+  const date = new Date(review.startedAt ?? review.createdAt)
   const pad = (value: number, length = 2) => String(value).padStart(length, '0')
   const time = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}_${pad(date.getHours())}-${pad(date.getMinutes())}-${pad(date.getSeconds())}-${pad(date.getMilliseconds(), 3)}`
   const title = review.title.replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').trim().replace(/[. ]+$/, '').slice(0, 100) || '未命名任务'

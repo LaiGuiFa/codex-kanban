@@ -81,6 +81,18 @@ it('新审查报告显示原因、影响、建议验证、限制与留存路径�
   expect(await screen.findByText('旧版审查结论')).toBeTruthy()
 })
 
+it('审查排队显示等待状态并阻止重复送审', async () => {
+  mockApi()
+  const reviews = [{ id: 'queued-review', status: 'queued', createdAt: 1, model: 'test' }]
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(
+    String(input).includes('/session') ? { csrf: 'csrf-test' } : { reviews },
+  ), { status: 200, headers: { 'Content-Type': 'application/json' } })))
+  render(<ReviewPanel task={task} project={project} reworkCount={0} maxReworkCycles={2} onOpenSupervisor={vi.fn()} onRefreshSupervisor={vi.fn()} />)
+  expect(await screen.findByText('排队中，等待审查名额及 3 分钟间隔')).toBeTruthy()
+  expect((screen.getByRole('button', { name: '排队等待审查' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.queryByText('发现问题，需修改')).toBeNull()
+})
+
 it('保存期间详情顶栏不可编辑或移入垃圾箱，隐藏执行页签不读取模型', async () => {
   const fetcher = mockApi()
   const edit = vi.fn()

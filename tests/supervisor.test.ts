@@ -126,7 +126,7 @@ async function setupEnv(
   const workerMock = createMockCodex(options.workerResponder ?? (() => '已完成代码修改，共修改 2 个文件并通过单测。'))
   const supervisorMock = createMockCodex(supervisorResponder, options.supervisorMockOptions)
   const codex = await CodexService.open(directory, board, workerMock.connect, { cooldownMs: 0 })
-  const supervisor = await SupervisorService.open(directory, board, { codex, connect: supervisorMock.connect, turnTimeoutMs: 5000 })
+  const supervisor = await SupervisorService.open(directory, board, { codex, connect: supervisorMock.connect, turnTimeoutMs: 5000, reviewCooldownMs: 0 })
 
   const startWorker = async (taskId: string, permission: CodexStart['permission'] = 'workspace-write') => {
     const task = board.snapshot().tasks.find((entry) => entry.id === taskId)!
@@ -521,7 +521,7 @@ test('专职代码审查 Agent 只做审查，有问题时由主管退回进行�
 
     // 第一轮审查：有问题 → 主管退回 todo（待办排队）+ 转述意见 + 不自动启动 worker
     const r1 = await env.supervisor.startCodeReview('KB-001')
-    assert.equal(r1.status, 'running')
+    assert.equal(r1.status, 'queued')
     await env.supervisor.waitIdle()
 
     const kb1AfterReject = env.board.snapshot().tasks.find((t) => t.id === 'KB-001')!
@@ -1110,7 +1110,7 @@ test('MD 留存成功但台账保存失败时，另存失败说明并让最终�
     const service = env.supervisor as any
     const persist = service.persist.bind(service)
     let writes = 0
-    service.persist = (...args: unknown[]) => ++writes === 2 ? Promise.reject(new Error('模拟结论台账落盘失败')) : persist(...args)
+    service.persist = (...args: unknown[]) => ++writes === 3 ? Promise.reject(new Error('模拟结论台账落盘失败')) : persist(...args)
     await env.supervisor.startCodeReview('KB-001')
     await env.supervisor.waitIdle()
     const review = env.supervisor.listReviews('KB-001')[0]!

@@ -3,7 +3,7 @@ import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { z } from 'zod'
 import { BoardError, type BoardStore } from '../store.ts'
-import { writeJsonAtomic } from '../fs-atomic.ts'
+import { samePath, writeJsonAtomic } from '../fs-atomic.ts'
 import { CodexRpc, type CodexConnector } from '../codex-rpc.ts'
 import type { CodexService } from '../codex.ts'
 import type { CodexRun } from '../../src/codex-types.ts'
@@ -20,6 +20,7 @@ import {
 import {
   DEFAULT_SUPERVISOR_CONFIG,
   MAX_SUPERVISOR_PROMPT_SHORTCUTS,
+  REVIEW_COOLDOWN_MS,
   type CodeReviewFinding,
   type CodeReviewReport,
   type CodeReviewRun,
@@ -79,6 +80,10 @@ export class SupervisorService {
   private supervisorQueue: Promise<unknown> = Promise.resolve()
   private proposalQueue: Promise<unknown> = Promise.resolve()
   private activeReviewTasks = new Set<string>()
+  private reviewDispatching = false
+  private reviewTimer?: ReturnType<typeof setTimeout>
+  private reviewCooldownMs: number
+  private reviewReadyAt = 0
   private jobs = new Set<Promise<void>>()
   private pendingChats = 0
   private listeners = new Set<(event: SupervisorChangeEvent) => void>()
@@ -95,6 +100,7 @@ export class SupervisorService {
     connect: CodexConnector = CodexRpc.connect,
     turnTimeoutMs = TURN_TIMEOUT_MS,
     reviewLogDirectory = join(directory, 'review_log'),
+    reviewCooldownMs = REVIEW_COOLDOWN_MS,
   ) {
     this.directory = directory
     this.board = board
@@ -103,6 +109,7 @@ export class SupervisorService {
     this.contextSync = new SupervisorContextSync(directory)
     this.rpcRunner = new ReadOnlyRpcRunner(connect, turnTimeoutMs)
     this.reviewLogDirectory = reviewLogDirectory
+    this.reviewCooldownMs = reviewCooldownMs
   }
 
   onChanged(listener: (event: SupervisorChangeEvent) => void): () => void {
@@ -124,7 +131,7 @@ export class SupervisorService {
   static async open(
     directory: string,
     board: BoardStore,
-    options: { codex?: CodexService; connect?: CodexConnector; turnTimeoutMs?: number; reviewLogDirectory?: string } = {},
+    options: { codex?: CodexService; connect?: CodexConnector; turnTimeoutMs?: number; reviewLogDirectory?: string; reviewCooldownMs?: number } = {},
   ) {
     const dir = join(directory, 'supervisor')
     const reviewLogDirectory = options.reviewLogDirectory ?? join(directory, 'review_log')
@@ -150,6 +157,7 @@ export class SupervisorService {
           review.status = 'failed'
           review.error = '服务已重启，代码审查会话未完成，请重新发起审查。'
           review.updatedAt = Date.now()
+          state.reviewReadyAt = review.updatedAt + (options.reviewCooldownMs ?? REVIEW_COOLDOWN_MS)
           try { review.reportPath = await writeReviewLog(reviewLogDirectory, review) }
           catch (error) { review.error += ` 报告保存失败：${messageText(error)}` }
           recovered = true
@@ -160,9 +168,11 @@ export class SupervisorService {
         throw new Error('主管 Agent 状态文件损坏，已停止启动以避免覆盖。', { cause: error })
       }
     }
-    const service = new SupervisorService(dir, board, state, options.codex, options.connect ?? CodexRpc.connect, options.turnTimeoutMs ?? TURN_TIMEOUT_MS, reviewLogDirectory)
+    const service = new SupervisorService(dir, board, state, options.codex, options.connect ?? CodexRpc.connect, options.turnTimeoutMs ?? TURN_TIMEOUT_MS, reviewLogDirectory, options.reviewCooldownMs ?? REVIEW_COOLDOWN_MS)
     if (recovered) await service.persist()
+    for (const review of state.reviews) if (review.status === 'queued') service.activeReviewTasks.add(review.taskId)
     options.codex?.setOnRunFinished((run) => service.onWorkerRunFinished(run))
+    service.scheduleReview()
     return service
   }
 
@@ -364,7 +374,7 @@ export class SupervisorService {
   async startCodeReview(taskId: string): Promise<CodeReviewRun> {
     if (this.closing) throw new BoardError(503, 'closed', '服务正在关闭。')
     if (this.activeReviewTasks.has(taskId)) {
-      throw new BoardError(409, 'review_busy', '该任务已有正在进行的代码审查，请等待本轮完成。')
+      throw new BoardError(409, 'review_busy', '该任务已有排队或正在进行的代码审查，请等待本轮完成。')
     }
     // 在第一次异步操作前同步占位，防止并发请求穿透去重检查。
     this.activeReviewTasks.add(taskId)
@@ -386,18 +396,43 @@ export class SupervisorService {
         title: task.title,
         cwd,
         model: this.state.config.reviewerModel,
-        status: 'running',
+        status: 'queued',
         createdAt: now,
         updatedAt: now,
         output: '',
       }
-      await this.persist((draft) => { draft.reviews = [review, ...draft.reviews].slice(0, MAX_REVIEWS) }, task.id)
-      this.track(this.executeCodeReview(review.id, task, cwd))
+      await this.persist((draft) => {
+        const pending = draft.reviews.filter((entry) => entry.status === 'queued' || entry.status === 'running')
+        if (pending.length >= MAX_REVIEWS) throw new BoardError(409, 'review_queue_full', '审查队列已满，请等待已有审查完成。')
+        const finished = draft.reviews.filter((entry) => entry.status !== 'queued' && entry.status !== 'running')
+        draft.reviews = [review, ...pending, ...finished].slice(0, MAX_REVIEWS)
+      }, task.id)
+      this.scheduleReview()
       return structuredClone(review)
     } catch (error) {
       this.activeReviewTasks.delete(taskId)
       throw error
     }
+  }
+
+  private scheduleReview() {
+    if (this.closing || this.reviewDispatching || this.reviewTimer) return
+    const next = this.state.reviews.filter((entry) => entry.status === 'queued').at(-1)
+    if (!next) return
+    const delay = Math.max(this.reviewReadyAt, this.state.reviewReadyAt ?? 0) - Date.now()
+    if (delay > 0) {
+      this.reviewTimer = setTimeout(() => { this.reviewTimer = undefined; this.scheduleReview() }, delay)
+      this.reviewTimer.unref()
+      return
+    }
+    // 同步占用全局唯一审查名额，人工与自动送审共用此入口。
+    this.reviewDispatching = true
+    this.track(this.executeCodeReview(next.id).finally(() => {
+      // 即使结果落盘失败，也不能立即启动下一轮。
+      this.reviewReadyAt = Date.now() + this.reviewCooldownMs
+      this.reviewDispatching = false
+      this.scheduleReview()
+    }))
   }
 
   private serialProposal<T>(action: () => Promise<T>): Promise<T> {
@@ -499,14 +534,17 @@ export class SupervisorService {
   }
 
   prepareRestart() {
-    if (this.busy || this.pendingChats > 0 || this.activeReviewTasks.size > 0 || this.jobs.size > 0) {
+    const queuedCount = this.state.reviews.filter((entry) => entry.status === 'queued').length
+    if (this.busy || this.pendingChats > 0 || this.reviewDispatching || this.activeReviewTasks.size > queuedCount || this.jobs.size > 0) {
       throw new BoardError(409, 'supervisor_active', '存在正在运行的主管研判或代码审查会话，请稍候完成后再重启。')
     }
     this.closing = true
+    if (this.reviewTimer) { clearTimeout(this.reviewTimer); this.reviewTimer = undefined }
   }
 
   cancelRestart() {
     this.closing = false
+    this.scheduleReview()
   }
 
   async waitIdle(): Promise<void> {
@@ -522,6 +560,7 @@ export class SupervisorService {
 
   async close(): Promise<void> {
     this.closing = true
+    if (this.reviewTimer) { clearTimeout(this.reviewTimer); this.reviewTimer = undefined }
     await this.rpcRunner.abortAll()
     await Promise.allSettled([this.supervisorQueue, this.proposalQueue, ...this.jobs, this.saveQueue])
   }
@@ -658,17 +697,31 @@ export class SupervisorService {
     this.track(job)
   }
 
-  private async executeCodeReview(reviewId: string, task: Task, cwd: string) {
+  private async executeCodeReview(reviewId: string) {
     const existing = this.state.reviews.find((entry) => entry.id === reviewId)
-    if (!existing) { this.activeReviewTasks.delete(task.id); return }
+    if (!existing) return
     const completed = structuredClone(existing)
+    const cwd = completed.cwd
     try {
+      const board = this.board.snapshot()
+      const task = board.tasks.find((entry) => entry.id === completed.taskId)
+      const project = task ? taskProject(task, board.projects) : undefined
+      if (!task || task.status === 'done' || task.version !== completed.taskVersion || project?.id !== completed.projectId || !project.path || !samePath(project.path, cwd)) {
+        throw new Error('排队期间任务或项目已变化，已取消本轮审查，请确认后重新送审。')
+      }
+      await validProjectDirectory(cwd)
+      if (this.closing) return
+      completed.status = 'running'
+      completed.startedAt = completed.updatedAt = Date.now()
+      await this.persist((draft) => {
+        Object.assign(draft.reviews.find((entry) => entry.id === reviewId)!, completed)
+      }, task.id)
       const latestRun = (this.codex?.list(task.id) ?? [])[0]
       const baseline = this.codex?.taskGitBaseline?.(task.id) ?? latestRun?.gitBaseline
       const prompt = await buildCodeReviewPrompt(task, cwd, latestRun, baseline)
       const result = await this.rpcRunner.runTurn({
         cwd,
-        model: this.state.config.reviewerModel,
+        model: completed.model,
         allowFallbackToNewThread: false,
         resetTimeoutOnActivity: true,
         developerInstructions: REVIEWER_SYSTEM_INSTRUCTIONS,
@@ -707,6 +760,7 @@ export class SupervisorService {
         const review = draft.reviews.find((entry) => entry.id === reviewId)
         if (!review) return
         Object.assign(review, completed)
+        draft.reviewReadyAt = Date.now() + this.reviewCooldownMs
       }, task.id)
       const review = this.state.reviews.find((entry) => entry.id === reviewId)
 
@@ -769,21 +823,22 @@ export class SupervisorService {
         if (review) {
           Object.assign(review, completed)
         }
+        draft.reviewReadyAt = Date.now() + this.reviewCooldownMs
         if (this.closing) return
         draft.messages = [...draft.messages, {
           id: randomUUID(),
           role: 'system' as const,
           trigger: 'review_completed' as const,
-          taskId: task.id,
-          text: `${task.id} 只读代码审查失败：${text}`,
+          taskId: completed.taskId,
+          text: `${completed.taskId} 只读代码审查失败：${text}`,
           createdAt: Date.now(),
           needsAttention: true,
           error: text,
         }].slice(-MAX_MESSAGES)
         draft.unreadCount += 1
-      }, task.id)
+      }, completed.taskId)
     } finally {
-      this.activeReviewTasks.delete(task.id)
+      this.activeReviewTasks.delete(completed.taskId)
     }
   }
 

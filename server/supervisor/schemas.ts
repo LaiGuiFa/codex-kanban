@@ -124,6 +124,7 @@ export interface PersistedSupervisor {
   unreadCount: number
   messages: SupervisorMessage[]
   reviews: CodeReviewRun[]
+  reviewReadyAt?: number
   reworkCounts: Record<string, number>
 }
 
@@ -141,6 +142,7 @@ export const persistedSchema = z.object({
   unreadCount: z.number().int().min(0),
   messages: z.array(z.any()),
   reviews: z.array(z.any()),
+  reviewReadyAt: z.number().nonnegative().optional(),
   reworkCounts: z.record(z.string(), z.number().int().min(0)).default({}),
 })
 

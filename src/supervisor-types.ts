@@ -3,6 +3,7 @@ import type { Status, Urgency } from './data.ts'
 export const MAX_SUPERVISOR_PROMPT_SHORTCUTS = 4
 export const MAX_SUPERVISOR_PROMPT_TITLE = 10
 export const MAX_SUPERVISOR_PROMPT_LENGTH = 10_000
+export const REVIEW_COOLDOWN_MS = 3 * 60_000
 
 export interface SupervisorPromptShortcut {
   id: string
@@ -51,7 +52,7 @@ export interface CodeReviewReport {
   limitations?: string
 }
 
-export type CodeReviewStatus = 'running' | 'completed' | 'failed'
+export type CodeReviewStatus = 'queued' | 'running' | 'completed' | 'failed'
 
 export interface CodeReviewRun {
   id: string
@@ -65,6 +66,7 @@ export interface CodeReviewRun {
   status: CodeReviewStatus
   createdAt: number
   updatedAt: number
+  startedAt?: number
   threadId?: string
   output: string
   report?: CodeReviewReport

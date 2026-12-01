@@ -50,7 +50,8 @@ export function ReviewPanel({
   const endpoint = `/api/tasks/${encodeURIComponent(task.id)}/reviews`
   const current = reviews.find((entry) => entry.id === selectedId) ?? reviews[0]
   const running = reviews.some((entry) => entry.status === 'running')
-  const canReview = !!project?.path && task.status !== 'done' && !running
+  const queued = reviews.some((entry) => entry.status === 'queued')
+  const canReview = !!project?.path && task.status !== 'done' && !running && !queued
 
   const reload = async () => {
     const value = await serviceRequest(endpoint) as { reviews: CodeReviewRun[] }
@@ -79,9 +80,9 @@ export function ReviewPanel({
     const unsubscribe = onServerEvent('supervisor', (event) => {
       if (!event.reviewTaskId || event.reviewTaskId === task.id) sync()
     })
-    const timer = active && pageVisible ? setInterval(sync, sseLive ? 15_000 : (running ? 2_500 : 5_000)) : undefined
+    const timer = active && pageVisible ? setInterval(sync, sseLive ? 15_000 : (running || queued ? 2_500 : 5_000)) : undefined
     return () => { mounted.current = false; unsubscribe(); clearInterval(timer) }
-  }, [endpoint, running, task.id, sseLive, active, pageVisible])
+  }, [endpoint, running, queued, task.id, sseLive, active, pageVisible])
 
   const startReview = async () => {
     if (busy || !canReview) return
@@ -134,7 +135,7 @@ export function ReviewPanel({
           <p className="review-launch-desc">
             {!project?.path
               ? '请先为所属项目设置真实目录，再启动只读代码审查。'
-              : '仅静态只读审查，不运行项目或测试（不占 3 个进行中名额）；报告保存到 review_log，结束后由主管决定退回待办或推入待验收。'}
+              : '全局仅 1 个审查 Agent，按送审顺序排队，每轮结束后间隔 3 分钟。仅静态只读审查，不运行项目或测试（不占 3 个进行中名额）；报告保存到 review_log，结束后由主管决定退回待办或推入待验收。'}
           </p>
           <button
             type="button"
@@ -142,7 +143,7 @@ export function ReviewPanel({
             disabled={busy || !canReview}
             onClick={() => void startReview()}
           >
-            {running ? <><Loader2 size={14} className="spin-icon" />正在只读审查…</> : <><FileSearch size={14} />启动代码审查</>}
+            {queued ? '排队等待审查' : running ? <><Loader2 size={14} className="spin-icon" />正在只读审查…</> : <><FileSearch size={14} />启动代码审查</>}
           </button>
         </div>
       </div>
@@ -156,7 +157,7 @@ export function ReviewPanel({
                 <select aria-label="选择历史审查记录" value={current.id} onChange={(e) => setSelectedId(e.target.value)}>
                   {reviews.map((entry) => (
                     <option key={entry.id} value={entry.id}>
-                      {new Date(entry.createdAt).toLocaleString('zh-CN')} · {entry.status === 'running' ? '审查中' : entry.status === 'failed' ? '审查失败' : entry.report?.verdict === 'pass' ? '审查通过' : '需修改'}
+                      {new Date(entry.createdAt).toLocaleString('zh-CN')} · {entry.status === 'queued' ? '排队中' : entry.status === 'running' ? '审查中' : entry.status === 'failed' ? '审查失败' : entry.report?.verdict === 'pass' ? '审查通过' : '需修改'}
                     </option>
                   ))}
                 </select>
@@ -168,7 +169,9 @@ export function ReviewPanel({
           <div className="review-card">
             <div className="review-card-header">
               <span className={`review-verdict verdict-${current.status === 'completed' ? (current.report?.verdict ?? 'changes_requested') : current.status}`}>
-                {current.status === 'running' ? (
+                {current.status === 'queued' ? (
+                  <><FileSearch size={13} />排队中，等待审查名额及 3 分钟间隔</>
+                ) : current.status === 'running' ? (
                   <><Loader2 size={13} className="spin-icon" />只读审查执行中…</>
                 ) : current.status === 'failed' ? (
                   <><ShieldAlert size={13} />审查失败</>
