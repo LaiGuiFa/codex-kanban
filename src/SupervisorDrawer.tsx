@@ -28,6 +28,7 @@ import type { CodexModel } from './codex-types'
 import { MAX_SUPERVISOR_PROMPT_SHORTCUTS, MAX_SUPERVISOR_PROMPT_TITLE, MAX_SUPERVISOR_PROMPT_LENGTH } from './supervisor-types'
 import type { SupervisorProposal, SupervisorState } from './supervisor-types'
 import { MarkdownView } from './components/MarkdownView'
+import { isSupervisorTaskAvailable, loadUiPreferences, saveUiPreferences } from './ui-preferences'
 
 const TRIGGER_LABELS = {
   chat: '对话',
@@ -135,7 +136,10 @@ export function SupervisorDrawer({
   tasks,
   projects,
   codexModels,
+  boardLoaded = true,
+  modelsLoaded,
   focusTaskId,
+  onConsumeFocusTask,
   onClose,
   onStateChange,
   onRefresh,
@@ -149,7 +153,10 @@ export function SupervisorDrawer({
   tasks: Task[]
   projects: Project[]
   codexModels: CodexModel[]
+  boardLoaded?: boolean
+  modelsLoaded?: boolean
   focusTaskId?: string
+  onConsumeFocusTask?: () => void
   onClose: () => void
   onStateChange: (next: SupervisorState) => void
   onRefresh: () => Promise<void>
@@ -158,10 +165,11 @@ export function SupervisorDrawer({
   onNotify: (text: string, error?: boolean) => void
   onAddPrompt: () => void
 }) {
-  const [showSettings, setShowSettings] = useState(false)
+  const [initialPrefs] = useState(loadUiPreferences)
+  const [showSettings, setShowSettings] = useState(initialPrefs.supervisorShowSettings)
   const [confirmClear, setConfirmClear] = useState(false)
-  const [selectedProjectId, setSelectedProjectId] = useState('')
-  const [selectedTaskId, setSelectedTaskId] = useState(focusTaskId ?? '')
+  const [selectedProjectId, setSelectedProjectId] = useState(() => (focusTaskId ? '' : initialPrefs.supervisorProjectId))
+  const [selectedTaskId, setSelectedTaskId] = useState(() => focusTaskId ?? initialPrefs.supervisorTaskId)
   const [input, setInput] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -176,14 +184,24 @@ export function SupervisorDrawer({
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const isNearBottomRef = useRef(true)
   const forceScrollRef = useRef(false)
-  const focusedTaskProjectId = tasks.find((task) => task.id === focusTaskId)?.projectId
+  const lastAppliedFocusRef = useRef<string | undefined>(undefined)
 
   useEffect(() => {
-    if (open && focusTaskId) {
-      setSelectedProjectId(focusedTaskProjectId ?? '')
-      setSelectedTaskId(focusTaskId)
+    if (!focusTaskId) {
+      lastAppliedFocusRef.current = undefined
+      return
     }
-  }, [open, focusTaskId, focusedTaskProjectId])
+    if (!open || !boardLoaded || lastAppliedFocusRef.current === focusTaskId) return
+    lastAppliedFocusRef.current = focusTaskId
+    const target = tasks.find((task) => task.id === focusTaskId && task.status !== 'done')
+    if (target) {
+      setSelectedProjectId(target.projectId)
+      setSelectedTaskId(target.id)
+    } else {
+      setSelectedTaskId('')
+    }
+    onConsumeFocusTask?.()
+  }, [open, focusTaskId, boardLoaded, tasks, onConsumeFocusTask])
 
   useEffect(() => {
     if (!open) {
@@ -206,15 +224,24 @@ export function SupervisorDrawer({
   }, [open, onClose])
 
   useEffect(() => {
+    if (!boardLoaded) return
     if (selectedProjectId && !projects.some((project) => project.id === selectedProjectId)) {
       setSelectedProjectId('')
       setSelectedTaskId('')
       return
     }
-    if (selectedTaskId && !tasks.some((task) => task.id === selectedTaskId && task.status !== 'done' && (!selectedProjectId || task.projectId === selectedProjectId))) {
+    if (selectedTaskId && !isSupervisorTaskAvailable(selectedTaskId, selectedProjectId, tasks)) {
       setSelectedTaskId('')
     }
-  }, [projects, tasks, selectedProjectId, selectedTaskId])
+  }, [boardLoaded, projects, tasks, selectedProjectId, selectedTaskId])
+
+  useEffect(() => {
+    saveUiPreferences({
+      supervisorShowSettings: showSettings,
+      supervisorProjectId: selectedProjectId,
+      supervisorTaskId: selectedTaskId,
+    })
+  }, [showSettings, selectedProjectId, selectedTaskId])
 
   useEffect(() => {
     if (open && state && state.unreadCount > 0) {
@@ -277,7 +304,14 @@ export function SupervisorDrawer({
 
   if (!open) return null
 
-  const activeTasks = tasks.filter((task) => task.status !== 'done' && (!selectedProjectId || task.projectId === selectedProjectId))
+  const effectiveModelsLoaded = modelsLoaded ?? codexModels.length > 0
+  const effectiveProjectId = boardLoaded && selectedProjectId && projects.some((project) => project.id === selectedProjectId)
+    ? selectedProjectId
+    : ''
+  const activeTasks = tasks.filter((task) => task.status !== 'done' && (!effectiveProjectId || task.projectId === effectiveProjectId))
+  const effectiveTaskId = boardLoaded && selectedTaskId && activeTasks.some((task) => task.id === selectedTaskId)
+    ? selectedTaskId
+    : ''
   const config = state?.config
   const promptShortcuts = config?.promptShortcuts ?? []
   const promptLimitReached = promptShortcuts.length >= MAX_SUPERVISOR_PROMPT_SHORTCUTS
@@ -336,7 +370,8 @@ export function SupervisorDrawer({
     setError('')
     forceScrollRef.current = true
     try {
-      const targetTaskId = explicitTaskId !== undefined ? explicitTaskId : selectedTaskId
+      const rawTargetTaskId = explicitTaskId !== undefined ? explicitTaskId : effectiveTaskId
+      const targetTaskId = rawTargetTaskId && activeTasks.some((task) => task.id === rawTargetTaskId) ? rawTargetTaskId : ''
       const next = await serviceRequest('/api/supervisor/chat', 'POST', {
         message: trimmed,
         ...(targetTaskId ? { taskId: targetTaskId } : {}),
@@ -414,7 +449,7 @@ export function SupervisorDrawer({
 
   const projectName = (projectId?: string) => projects.find((entry) => entry.id === projectId)?.name ?? projectId ?? '未指定项目'
   const activeModelLabel = state?.effectiveModel || (config?.model && config.model !== 'default' ? config.model : '')
-  const hasFocus = Boolean(selectedProjectId || selectedTaskId)
+  const hasFocus = Boolean(effectiveProjectId || effectiveTaskId)
 
   return (
     <div className="supervisor-backdrop" role="presentation" onClick={(e) => { if (e.target === e.currentTarget) onClose() }}>
@@ -540,7 +575,9 @@ export function SupervisorDrawer({
                         <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>
                       ))}
                       {config.model !== 'default' && !codexModels.some((entry) => entry.id === config.model) && (
-                        <option value={config.model}>{config.model}</option>
+                        <option value={config.model}>
+                          {config.model}{effectiveModelsLoaded ? '（当前不可用）' : ''}
+                        </option>
                       )}
                     </select>
                     <ChevronDown size={14} />
@@ -555,7 +592,9 @@ export function SupervisorDrawer({
                         <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>
                       ))}
                       {config.reviewerModel !== 'default' && !codexModels.some((entry) => entry.id === config.reviewerModel) && (
-                        <option value={config.reviewerModel}>{config.reviewerModel}</option>
+                        <option value={config.reviewerModel}>
+                          {config.reviewerModel}{effectiveModelsLoaded ? '（当前不可用）' : ''}
+                        </option>
                       )}
                     </select>
                     <ChevronDown size={14} />
@@ -930,7 +969,7 @@ export function SupervisorDrawer({
               <div className="select-wrap">
                 <select
                   aria-label="聚焦项目"
-                  value={selectedProjectId}
+                  value={effectiveProjectId}
                   onChange={(e) => {
                     setSelectedProjectId(e.target.value)
                     setSelectedTaskId('')
@@ -949,7 +988,7 @@ export function SupervisorDrawer({
               <div className="select-wrap">
                 <select
                   aria-label="聚焦任务"
-                  value={selectedTaskId}
+                  value={effectiveTaskId}
                   onChange={(e) => setSelectedTaskId(e.target.value)}
                 >
                   <option value="">不聚焦具体任务</option>

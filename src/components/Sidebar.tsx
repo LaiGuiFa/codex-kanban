@@ -1,5 +1,6 @@
 import { HardDrive, LayoutGrid, Pencil, Plus, Trash2, X } from 'lucide-react'
 import { MAX_IN_PROGRESS_TASKS, type BoardData, type Project } from '../data'
+import { APP_VERSION } from '../version'
 import { DRAG_TYPE } from './ui'
 
 export function Sidebar({
@@ -183,6 +184,10 @@ export function Sidebar({
               <span>并发 {activeCount}/{MAX_IN_PROGRESS_TASKS}</span>
             </div>
           </div>
+          <footer className="sidebar-version" aria-label={`版本号 v${APP_VERSION}`}>
+            <span>版本号</span>
+            <span className="sidebar-version-value">v{APP_VERSION}</span>
+          </footer>
         </div>
       </aside>
     </>

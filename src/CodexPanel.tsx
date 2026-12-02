@@ -7,6 +7,13 @@ import { isSseLive, onServerEvent } from './sse'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
 import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexPromptPreview, type CodexRun, type CodexRunStatus, type CodexStart } from './codex-types'
 import { REVIEW_PRIORITY, type CodeReviewRun } from './supervisor-types'
+import {
+  loadUiPreferences,
+  resolveAvailableModel,
+  resolveAvailableReasoningEffort,
+  saveUiPreferences,
+  type RememberedCodexConfig,
+} from './ui-preferences'
 
 export interface CodexStatusSummary {
   count: number
@@ -29,6 +36,7 @@ export function CodexPanel({
   task,
   project,
   initialModels = [],
+  initialModelsLoaded,
   onModelsLoaded,
   actionContainer = null,
   onStatusSummary,
@@ -38,23 +46,45 @@ export function CodexPanel({
   task: Task
   project?: Project
   initialModels?: CodexModel[]
+  initialModelsLoaded?: boolean
   onModelsLoaded?: (models: CodexModel[]) => void
   actionContainer?: HTMLDivElement | null
   onStatusSummary?: (summary: CodexStatusSummary) => void
 }) {
   const pageVisible = usePageVisible()
   const formId = useId()
+  const [initialCodexPrefs] = useState(() => loadUiPreferences().codexConfig)
+  const initialTaskDefaultModel = initialTaskModel(task.modelId)
+  const initialUseSavedModel = Boolean(
+    initialCodexPrefs && (initialTaskDefaultModel === 'default' || initialCodexPrefs.lastTaskId === task.id),
+  )
+  const initialCandidateModel = initialUseSavedModel ? initialCodexPrefs!.model : initialTaskDefaultModel
+  const initialCandidateEffort = initialCodexPrefs?.reasoningEffort ?? ''
   const [runs, setRuns] = useState<CodexRun[]>([])
   const [selected, setSelected] = useState('')
   const [models, setModels] = useState<CodexModel[]>(initialModels)
-  const [model, setModel] = useState(() => initialTaskModel(task.modelId))
-  const [reasoningEffort, setReasoningEffort] = useState('')
-  const [permission, setPermission] = useState<CodexPermission>('read-only')
-  const [approval, setApproval] = useState<CodexApproval>('never')
+  const [modelsLoaded, setModelsLoaded] = useState<boolean>(() => initialModelsLoaded ?? initialModels.length > 0)
+  const [model, setModel] = useState(() => (
+    (initialModelsLoaded ?? initialModels.length > 0)
+      ? resolveAvailableModel(initialCandidateModel, initialModels).model
+      : 'default'
+  ))
+  const [reasoningEffort, setReasoningEffort] = useState(() => {
+    if (!(initialModelsLoaded ?? initialModels.length > 0)) return ''
+    const resolvedModel = resolveAvailableModel(initialCandidateModel, initialModels).model
+    return resolveAvailableReasoningEffort(initialCandidateEffort, resolvedModel, initialModels)
+  })
+  const [modelFallbackNotice, setModelFallbackNotice] = useState(() => {
+    if (!(initialModelsLoaded ?? initialModels.length > 0)) return ''
+    const { missingModel } = resolveAvailableModel(initialCandidateModel, initialModels)
+    return missingModel ? `上次配置的模型「${missingModel}」当前不可用，已自动切换为默认模型。` : ''
+  })
+  const [permission, setPermission] = useState<CodexPermission>(() => initialCodexPrefs?.permission ?? 'read-only')
+  const [approval, setApproval] = useState<CodexApproval>(() => initialCodexPrefs?.approval ?? 'never')
   const [fullAccess, setFullAccess] = useState(false)
   const [continuing, setContinuing] = useState(false)
-  const [includeComments, setIncludeComments] = useState(false)
-  const [includeTextAttachments, setIncludeTextAttachments] = useState(false)
+  const [includeComments, setIncludeComments] = useState<boolean>(() => initialCodexPrefs?.includeComments ?? false)
+  const [includeTextAttachments, setIncludeTextAttachments] = useState<boolean>(() => initialCodexPrefs?.includeTextAttachments ?? false)
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewData, setPreviewData] = useState<CodexPromptPreview | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
@@ -70,6 +100,17 @@ export function CodexPanel({
   const writing = useRef(false)
   const mounted = useRef(true)
   const generation = useRef(0)
+  const hasSavedCodexConfigRef = useRef(Boolean(initialCodexPrefs))
+  const prevTaskKeyRef = useRef(`${task.id}\0${task.modelId}`)
+  const pendingModelPrefsRef = useRef<{
+    model: string
+    reasoningEffort: string
+    fromSaved: boolean
+  } | null>({
+    model: initialCandidateModel,
+    reasoningEffort: initialCandidateEffort,
+    fromSaved: initialUseSavedModel,
+  })
   const endpoint = `/api/tasks/${encodeURIComponent(task.id)}/codex/runs`
   const current = runs.find((run) => run.id === selected) ?? runs[0]
   const currentId = current?.id
@@ -82,6 +123,21 @@ export function CodexPanel({
   const supportedEfforts = selectedModel?.supportedReasoningEfforts ?? []
   const selectedEffort = supportedEfforts.some((option) => option.reasoningEffort === reasoningEffort) ? reasoningEffort : ''
   const effectiveEffort = continuing && current ? current.requested.reasoningEffort : selectedEffort
+
+  const persistCodexConfig = (overrides: Partial<RememberedCodexConfig>) => {
+    hasSavedCodexConfigRef.current = true
+    const pending = pendingModelPrefsRef.current
+    const next: RememberedCodexConfig = {
+      model: overrides.model ?? (pending ? pending.model : model),
+      reasoningEffort: overrides.reasoningEffort ?? (pending ? pending.reasoningEffort : reasoningEffort),
+      permission: overrides.permission ?? permission,
+      approval: overrides.approval ?? approval,
+      includeComments: overrides.includeComments ?? includeComments,
+      includeTextAttachments: overrides.includeTextAttachments ?? includeTextAttachments,
+      lastTaskId: task.id,
+    }
+    saveUiPreferences({ codexConfig: next })
+  }
 
   const reload = async () => {
     const request = ++generation.current
@@ -97,21 +153,85 @@ export function CodexPanel({
     })
   }, [runs, activeRun?.status, onStatusSummary])
   useEffect(() => {
-    if (initialModels.length > 0 && models.length === 0) setModels(initialModels)
-  }, [initialModels, models.length])
+    if (initialModelsLoaded) {
+      setModels(initialModels)
+      setModelsLoaded(true)
+    } else if (initialModels.length > 0 && models.length === 0) {
+      setModels(initialModels)
+      setModelsLoaded(true)
+    }
+  }, [initialModels, initialModelsLoaded, models.length])
   useEffect(() => {
-    setModel(initialTaskModel(task.modelId))
-    setReasoningEffort('')
-  }, [task.id, task.modelId])
+    const nextKey = `${task.id}\0${task.modelId}`
+    if (nextKey === prevTaskKeyRef.current) return
+    prevTaskKeyRef.current = nextKey
+    const saved = loadUiPreferences().codexConfig
+    const taskModel = initialTaskModel(task.modelId)
+    const fromSaved = Boolean(saved && (taskModel === 'default' || saved.lastTaskId === task.id))
+    const candidateModel = fromSaved ? saved!.model : taskModel
+    const candidateEffort = saved?.reasoningEffort ?? ''
+    if (modelsLoaded) {
+      pendingModelPrefsRef.current = null
+      const resolved = resolveAvailableModel(candidateModel, models)
+      const validEffort = resolveAvailableReasoningEffort(candidateEffort, resolved.model, models)
+      setModel(resolved.model)
+      setReasoningEffort(validEffort)
+      setModelFallbackNotice(resolved.missingModel ? `上次配置的模型「${resolved.missingModel}」当前不可用，已自动切换为默认模型。` : '')
+    } else {
+      pendingModelPrefsRef.current = { model: candidateModel, reasoningEffort: candidateEffort, fromSaved }
+      setModel('default')
+      setReasoningEffort('')
+      setModelFallbackNotice('')
+    }
+  }, [task.id, task.modelId, modelsLoaded, models])
   useEffect(() => {
-    if (!currentId || !currentPermission || !currentApproval) return
+    if (!modelsLoaded) return
+    const pending = pendingModelPrefsRef.current
+    if (pending) {
+      pendingModelPrefsRef.current = null
+      const resolved = resolveAvailableModel(pending.model, models)
+      const validEffort = resolveAvailableReasoningEffort(pending.reasoningEffort, resolved.model, models)
+      setModel(resolved.model)
+      setReasoningEffort(validEffort)
+      setModelFallbackNotice(resolved.missingModel ? `上次配置的模型「${resolved.missingModel}」当前不可用，已自动切换为默认模型。` : '')
+      if (pending.fromSaved && (resolved.model !== pending.model || validEffort !== pending.reasoningEffort)) {
+        const currentSaved = loadUiPreferences().codexConfig
+        if (currentSaved) {
+          saveUiPreferences({
+            codexConfig: {
+              ...currentSaved,
+              model: resolved.model,
+              reasoningEffort: validEffort,
+            },
+          })
+        }
+      }
+      return
+    }
+    if (model !== 'default' && !models.some((entry) => entry.id === model)) {
+      setModelFallbackNotice(`所选模型「${model}」已不在当前可用列表中，已自动切换为默认模型。`)
+      setModel('default')
+      setReasoningEffort('')
+      const currentSaved = loadUiPreferences().codexConfig
+      if (currentSaved && currentSaved.model === model) {
+        saveUiPreferences({ codexConfig: { ...currentSaved, model: 'default', reasoningEffort: '' } })
+      }
+      return
+    }
+    if (reasoningEffort && !selectedEffort) {
+      setReasoningEffort('')
+      const currentSaved = loadUiPreferences().codexConfig
+      if (currentSaved && currentSaved.reasoningEffort === reasoningEffort) {
+        saveUiPreferences({ codexConfig: { ...currentSaved, reasoningEffort: '' } })
+      }
+    }
+  }, [modelsLoaded, models, model, reasoningEffort, selectedEffort])
+  useEffect(() => {
+    if (!currentId || !currentPermission || !currentApproval || hasSavedCodexConfigRef.current) return
     setPermission(currentPermission)
     setApproval(currentApproval)
     setFullAccess(false)
   }, [currentId, currentPermission, currentApproval])
-  useEffect(() => {
-    if (reasoningEffort && !selectedEffort) setReasoningEffort('')
-  }, [reasoningEffort, selectedEffort])
   useEffect(() => {
     if (!active || !pageVisible || !project?.path || models.length > 0) return
     let pending = true
@@ -120,6 +240,7 @@ export function CodexPanel({
         if (!pending) return
         const next = (value as { models: CodexModel[] }).models
         setModels(next)
+        setModelsLoaded(true)
         onModelsLoaded?.(next)
       })
       .catch(() => { /* 详情页静默跳过，用户仍可点刷新模型查看原因。 */ })
@@ -152,6 +273,8 @@ export function CodexPanel({
   const humanCommentCount = task.activity.filter((ev) => ev.kind === 'comment' && ev.source?.kind !== 'agent').length
   const textAttachmentCount = (task.attachments ?? []).filter((file) => /\.(txt|md|log|csv|json)$/i.test(file.name)).length
   const imageAttachmentCount = (task.attachments ?? []).filter((file) => file.mimeType.startsWith('image/')).length
+  const effectiveIncludeComments = humanCommentCount > 0 && includeComments
+  const effectiveIncludeTextAttachments = textAttachmentCount > 0 && includeTextAttachments
 
   useEffect(() => {
     if (!previewOpen || continuing) return
@@ -159,19 +282,21 @@ export function CodexPanel({
     setPreviewLoading(true)
     setPreviewError('')
     void serviceRequest(`/api/tasks/${encodeURIComponent(task.id)}/codex/prompt-preview`, 'POST', {
-      includeComments,
-      includeTextAttachments,
+      includeComments: effectiveIncludeComments,
+      includeTextAttachments: effectiveIncludeTextAttachments,
     })
       .then((value) => { if (active) setPreviewData(value as CodexPromptPreview) })
       .catch((err) => { if (active) setPreviewError(err instanceof Error ? err.message : '无法加载提示词预览。') })
       .finally(() => { if (active) setPreviewLoading(false) })
     return () => { active = false }
-  }, [previewOpen, continuing, task.id, task.version, includeComments, includeTextAttachments])
+  }, [previewOpen, continuing, task.id, task.version, effectiveIncludeComments, effectiveIncludeTextAttachments])
 
   const start = () => perform(async () => {
+    const resolvedFreshModel = modelsLoaded ? resolveAvailableModel(model, models).model : model
+    const effectiveModel = continuing && current ? current.requested.model : resolvedFreshModel
     const body: CodexStart = attempt ?? {
       operationId: crypto.randomUUID(), expectedVersion: task.version ?? 1,
-      model: continuing && current ? current.requested.model : model,
+      model: effectiveModel,
       ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
       permission,
       approval,
@@ -179,9 +304,14 @@ export function CodexPanel({
       ...(continuing && current
         ? { parentRunId: current.id, message: message.trim() }
         : {
-          ...(includeComments ? { includeComments: true } : {}),
-          ...(includeTextAttachments ? { includeTextAttachments: true } : {}),
+          ...(effectiveIncludeComments ? { includeComments: true } : {}),
+          ...(effectiveIncludeTextAttachments ? { includeTextAttachments: true } : {}),
         }),
+    }
+    if (!continuing) {
+      persistCodexConfig({ model: resolvedFreshModel, reasoningEffort: selectedEffort })
+    } else {
+      persistCodexConfig({ permission, approval })
     }
     setAttempt(body)
     try {
@@ -260,7 +390,7 @@ export function CodexPanel({
               disabled={busy || !project?.path}
               onClick={() => void perform(async () => {
                 const value = await serviceRequest(`/api/projects/${encodeURIComponent(task.projectId)}/codex/models?taskId=${encodeURIComponent(task.id)}&refresh=1`) as { models: CodexModel[] }
-                if (mounted.current) { setModels(value.models); onModelsLoaded?.(value.models) }
+                if (mounted.current) { setModels(value.models); setModelsLoaded(true); onModelsLoaded?.(value.models) }
               })}
             >
               <RefreshCw size={12} />刷新模型
@@ -293,19 +423,39 @@ export function CodexPanel({
                   <label className="field">
                     <span>实际模型</span>
                     <div className="select-wrap">
-                      <select value={model} onChange={(event) => { setModel(event.target.value); setReasoningEffort('') }}>
+                      <select
+                        aria-label="实际模型"
+                        value={model}
+                        onChange={(event) => {
+                          const nextModel = event.target.value
+                          pendingModelPrefsRef.current = null
+                          setModelFallbackNotice('')
+                          setModel(nextModel)
+                          setReasoningEffort('')
+                          persistCodexConfig({ model: nextModel, reasoningEffort: '' })
+                        }}
+                      >
                         <option value="default">跟随 Codex 默认模型{models.find((entry) => entry.isDefault) ? `（${models.find((entry) => entry.isDefault)!.name}）` : ''}</option>
                         {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{entry.isDefault ? '（默认）' : ''}</option>)}
-                        {model !== 'default' && !models.some((entry) => entry.id === model) && <option value={model}>{model}</option>}
                       </select>
                       <ChevronDown size={14} />
                     </div>
+                    {modelFallbackNotice && <span className="field-caption" role="status">{modelFallbackNotice}</span>}
                   </label>
 
                   <label className="field">
                     <span>思考强度</span>
                     <div className="select-wrap">
-                      <select value={selectedEffort} disabled={supportedEfforts.length === 0} onChange={(event) => setReasoningEffort(event.target.value)}>
+                      <select
+                        value={selectedEffort}
+                        disabled={supportedEfforts.length === 0}
+                        onChange={(event) => {
+                          const nextEffort = event.target.value
+                          pendingModelPrefsRef.current = null
+                          setReasoningEffort(nextEffort)
+                          persistCodexConfig({ reasoningEffort: nextEffort })
+                        }}
+                      >
                         <option value="">跟随 Codex 配置</option>
                         {supportedEfforts.map((option) => <option key={option.reasoningEffort} value={option.reasoningEffort} title={option.description}>{reasoningEffortLabel(option.reasoningEffort)}</option>)}
                       </select>
@@ -319,7 +469,15 @@ export function CodexPanel({
               <label className="field">
                 <span>执行权限</span>
                 <div className="select-wrap">
-                  <select value={permission} onChange={(event) => { setPermission(event.target.value as CodexPermission); setFullAccess(false) }}>
+                  <select
+                    value={permission}
+                    onChange={(event) => {
+                      const nextPermission = event.target.value as CodexPermission
+                      setPermission(nextPermission)
+                      setFullAccess(false)
+                      persistCodexConfig({ permission: nextPermission })
+                    }}
+                  >
                     {Object.entries(CODEX_PERMISSIONS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
                   </select>
                   <ChevronDown size={14} />
@@ -329,7 +487,14 @@ export function CodexPanel({
               <label className="field">
                 <span>审批策略</span>
                 <div className="select-wrap">
-                  <select value={approval} onChange={(event) => setApproval(event.target.value as CodexApproval)}>
+                  <select
+                    value={approval}
+                    onChange={(event) => {
+                      const nextApproval = event.target.value as CodexApproval
+                      setApproval(nextApproval)
+                      persistCodexConfig({ approval: nextApproval })
+                    }}
+                  >
                     <option value="never">禁止提权（越界操作自动拒绝）</option>
                     <option value="on-request">按需向人工申请审批</option>
                   </select>
@@ -344,18 +509,26 @@ export function CodexPanel({
                 <label className="codex-check">
                   <input
                     type="checkbox"
-                    checked={includeComments}
+                    checked={effectiveIncludeComments}
                     disabled={humanCommentCount === 0}
-                    onChange={(event) => setIncludeComments(event.target.checked)}
+                    onChange={(event) => {
+                      const checked = event.target.checked
+                      setIncludeComments(checked)
+                      persistCodexConfig({ includeComments: checked })
+                    }}
                   />
                   <span>附带最近人工评论（{humanCommentCount} 条）</span>
                 </label>
                 <label className="codex-check">
                   <input
                     type="checkbox"
-                    checked={includeTextAttachments}
+                    checked={effectiveIncludeTextAttachments}
                     disabled={textAttachmentCount === 0}
-                    onChange={(event) => setIncludeTextAttachments(event.target.checked)}
+                    onChange={(event) => {
+                      const checked = event.target.checked
+                      setIncludeTextAttachments(checked)
+                      persistCodexConfig({ includeTextAttachments: checked })
+                    }}
                   />
                   <span>附带文本类附件正文（{textAttachmentCount} 个，限 UTF-8 文本）</span>
                 </label>

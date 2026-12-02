@@ -49,6 +49,7 @@ export function useBoardWorkspace(options: {
   const dataRef = useRef(data)
   dataRef.current = data
   const [connected, setConnected] = useState(false)
+  const [boardLoaded, setBoardLoaded] = useState(false)
   const [sseLive, setSseLive] = useState(() => isSseLive())
   const [serviceError, setServiceError] = useState('正在连接本地台账…')
   const [hasLegacyData] = useState(() => {
@@ -62,6 +63,7 @@ export function useBoardWorkspace(options: {
   const [queueStatus, setQueueStatus] = useState<CodexQueueSnapshot | null>(null)
   const [nowTick, setNowTick] = useState(() => Date.now())
   const [codexModels, setCodexModels] = useState<CodexModel[]>([])
+  const [modelsLoaded, setModelsLoaded] = useState(false)
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState('')
   const [pairingPrompt, setPairingPrompt] = useState<{ status: PairingKeyStatus; dismissed: boolean } | null>(null)
@@ -90,6 +92,7 @@ export function useBoardWorkspace(options: {
         const next = await boardRequest()
         if (active && !writing.current) {
           setData((current) => (next.revision ?? 0) >= (current.revision ?? -1) ? next : current)
+          setBoardLoaded(true)
           setConnected(!uncertainWrite.current)
           setPairingPrompt(null)
           if (!uncertainWrite.current) setServiceError('')
@@ -125,6 +128,7 @@ export function useBoardWorkspace(options: {
       const suffix = params.toString()
       const value = await serviceRequest(`/api/codex/models${suffix ? `?${suffix}` : ''}`) as { models: CodexModel[] }
       setCodexModels(value.models)
+      setModelsLoaded(true)
       setModelsError('')
     } catch (error) {
       setModelsError(error instanceof Error ? error.message : '无法读取本机 Codex 模型列表。')
@@ -498,6 +502,7 @@ export function useBoardWorkspace(options: {
     data,
     setData,
     connected,
+    boardLoaded,
     sseLive,
     serviceError,
     setServiceError,
@@ -511,6 +516,8 @@ export function useBoardWorkspace(options: {
     nowTick,
     codexModels,
     setCodexModels,
+    modelsLoaded,
+    setModelsLoaded,
     modelsLoading,
     modelsError,
     setModelsError,

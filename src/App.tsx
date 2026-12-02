@@ -46,37 +46,56 @@ import { TaskDetail } from './components/TaskDetail'
 import { ProjectForm } from './components/ProjectForm'
 import { useBoardWorkspace } from './hooks/useBoardWorkspace'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
-
-type View = 'board' | 'list'
-type Sort = 'created' | 'updated' | 'urgency'
+import {
+  isProjectAvailable,
+  loadUiPreferences,
+  saveUiPreferences,
+  type BoardSortMode,
+  type BoardViewMode,
+  type DetailTab,
+} from './ui-preferences'
 
 export function App() {
-  const [section, setSection] = useState<'tasks' | 'trash'>('tasks')
-  const [projectId, setProjectId] = useState('all')
-  const [urgency, setUrgency] = useState<'all' | Urgency>('all')
-  const [query, setQuery] = useState('')
-  const [sort, setSort] = useState<Sort>('created')
-  const [view, setView] = useState<View>('board')
+  const [initialPrefs] = useState(loadUiPreferences)
+  const [section, setSection] = useState<'tasks' | 'trash'>(initialPrefs.section)
+  const [projectId, setProjectId] = useState(initialPrefs.projectId)
+  const [urgency, setUrgency] = useState<'all' | Urgency>(initialPrefs.urgency)
+  const [query, setQuery] = useState(initialPrefs.query)
+  const [sort, setSort] = useState<BoardSortMode>(initialPrefs.sort)
+  const [view, setView] = useState<BoardViewMode>(initialPrefs.view)
   const [form, setForm] = useState<{ task?: Task; status: Status } | null>(null)
-  const [detailId, setDetailId] = useState<string | null>(null)
+  const [detailId, setDetailId] = useState<string | null>(
+    initialPrefs.section === 'tasks' && !initialPrefs.supervisorOpen ? initialPrefs.detailId : null,
+  )
+  const [detailTab, setDetailTab] = useState<DetailTab>(initialPrefs.detailTab)
   const [decision, setDecision] = useState<{ taskId: string; kind: TaskDecision } | null>(null)
   const [projectForm, setProjectForm] = useState<{ project?: Project } | null>(null)
   const [confirmTrashProject, setConfirmTrashProject] = useState<Project | null>(null)
   const [agentSettings, setAgentSettings] = useState(false)
   const [browserSettings, setBrowserSettings] = useState(false)
-  const [supervisorOpen, setSupervisorOpen] = useState(false)
+  const [supervisorOpen, setSupervisorOpen] = useState(initialPrefs.supervisorOpen)
   const [supervisorPromptOpen, setSupervisorPromptOpen] = useState(false)
   const [supervisorFocusTaskId, setSupervisorFocusTaskId] = useState<string | undefined>(undefined)
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropStatus, setDropStatus] = useState<Status | null>(null)
   const [dropTrash, setDropTrash] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(initialPrefs.sidebarCollapsed)
   const searchRef = useRef<HTMLInputElement>(null)
+
+  const openTaskDetail = useCallback((taskId: string) => {
+    setSupervisorOpen(false)
+    setDetailTab('overview')
+    setDetailId(taskId)
+  }, [])
 
   const handleClearDetailAndForm = useCallback((taskId: string) => {
     setDetailId((current) => {
-      if (current === taskId) { setDecision(null); return null }
+      if (current === taskId) {
+        setDecision(null)
+        setDetailTab('overview')
+        return null
+      }
       return current
     })
     setForm((current) => current?.task?.id === taskId ? null : current)
@@ -91,7 +110,10 @@ export function App() {
   }, [])
 
   const handleOpenDecision = useCallback((taskId: string, kind: TaskDecision) => {
-    setDetailId(taskId)
+    setDetailId((current) => {
+      if (current !== taskId) setDetailTab('overview')
+      return taskId
+    })
     setDecision({ taskId, kind })
   }, [])
 
@@ -119,6 +141,7 @@ export function App() {
     data,
     setData,
     connected,
+    boardLoaded,
     sseLive,
     serviceError,
     setServiceError,
@@ -132,6 +155,8 @@ export function App() {
     nowTick,
     codexModels,
     setCodexModels,
+    modelsLoaded,
+    setModelsLoaded,
     modelsLoading,
     modelsError,
     setModelsError,
@@ -203,6 +228,38 @@ export function App() {
   const detailSnapshot = useRef<Task | undefined>(undefined)
   if (liveDetail) detailSnapshot.current = liveDetail
   const detail = liveDetail ?? (detailSnapshot.current?.id === detailId ? detailSnapshot.current : undefined)
+  const supervisorDrawerOpen = supervisorOpen && boardLoaded && connected && !pairingModalOpen
+
+  useEffect(() => {
+    if (!boardLoaded) return
+    if (!isProjectAvailable(projectId, data.projects)) {
+      setProjectId('all')
+    }
+  }, [boardLoaded, data.projects, projectId])
+
+  useEffect(() => {
+    if (!boardLoaded || !detailId) return
+    if (!data.tasks.some((t) => t.id === detailId) && detailSnapshot.current?.id !== detailId) {
+      setDetailId(null)
+      setDetailTab('overview')
+      setDecision(null)
+    }
+  }, [boardLoaded, data.tasks, detailId])
+
+  useEffect(() => {
+    saveUiPreferences({
+      section,
+      projectId,
+      urgency,
+      query,
+      sort,
+      view,
+      sidebarCollapsed,
+      detailId,
+      detailTab: detailId ? detailTab : 'overview',
+      supervisorOpen,
+    })
+  }, [section, projectId, urgency, query, sort, view, sidebarCollapsed, detailId, detailTab, supervisorOpen])
 
   const projectTasks = data.tasks.filter((t) => projectId === 'all' || t.projectId === projectId)
   const done = projectTasks.filter((t) => t.status === 'done').length
@@ -230,7 +287,7 @@ export function App() {
   }, [form, detailId, projectForm, confirmTrashProject, setToast])
 
   useKeyboardShortcuts({
-    disabled: Boolean(form || detailId || projectForm || confirmTrashProject || agentSettings || browserSettings || pairingModalOpen || supervisorOpen),
+    disabled: Boolean(form || detail || projectForm || confirmTrashProject || agentSettings || browserSettings || pairingModalOpen || supervisorDrawerOpen),
     searchRef,
     onNewTask: useCallback(() => openNewTask('todo'), [openNewTask]),
   })
@@ -245,6 +302,7 @@ export function App() {
 
   const openSupervisorForTask = (taskId?: string) => {
     setDetailId(null)
+    setDetailTab('overview')
     setDecision(null)
     setSupervisorFocusTaskId(taskId)
     setSupervisorOpen(true)
@@ -259,6 +317,9 @@ export function App() {
 
   const openTrash = () => {
     setSection('trash')
+    setDetailId(null)
+    setDetailTab('overview')
+    setDecision(null)
     setSidebarOpen(false)
   }
 
@@ -391,6 +452,7 @@ export function App() {
                 projects={data.projects}
                 trashedProjects={trashedProjects}
                 codexModels={codexModels}
+                boardLoaded={boardLoaded}
                 disabled={!connected || saving}
                 onBack={() => setSection('tasks')}
                 onRestore={(id) => { void restoreTask(id) }}
@@ -525,7 +587,7 @@ export function App() {
 
                       <label className="toolbar-select project-filter-select">
                         <Folder size={13} />
-                        <select aria-label="筛选项目" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+                        <select aria-label="筛选项目" value={activeProject ? projectId : 'all'} onChange={(e) => setProjectId(e.target.value)}>
                           <option value="all">全部项目</option>
                           {data.projects.map((p) => (
                             <option key={p.id} value={p.id}>{p.name}</option>
@@ -536,7 +598,7 @@ export function App() {
 
                       <label className="toolbar-select sort-select">
                         <ArrowDownWideNarrow size={14} />
-                        <select aria-label="任务排序" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+                        <select aria-label="任务排序" value={sort} onChange={(e) => setSort(e.target.value as BoardSortMode)}>
                           <option value="created">创建时间</option>
                           <option value="updated">最近更新</option>
                           <option value="urgency">紧急优先</option>
@@ -573,7 +635,7 @@ export function App() {
                         <span className="queue-bar-list">
                           排队中（{queueStatus.queuedRuns.length}）：
                           {queueStatus.queuedRuns.map((entry) => (
-                            <button key={entry.runId} type="button" className="supervisor-task-link" onClick={() => setDetailId(entry.taskId)}>
+                            <button key={entry.runId} type="button" className="supervisor-task-link" onClick={() => openTaskDetail(entry.taskId)}>
                               #{entry.position} {entry.taskId}
                             </button>
                           ))}
@@ -619,7 +681,7 @@ export function App() {
                       onSetDropStatus={setDropStatus}
                       onSetDropTrash={setDropTrash}
                       onMoveTask={(id, status) => { void moveTask(id, status) }}
-                      onOpenTask={setDetailId}
+                      onOpenTask={openTaskDetail}
                       onTrashTask={(id) => { void trashTask(id) }}
                       onQuickAdd={(status) => openNewTask(status)}
                       onResetFilters={resetFilters}
@@ -630,7 +692,7 @@ export function App() {
                       projects={data.projects}
                       codexModels={codexModels}
                       hasFilters={hasFilters}
-                      onOpenTask={setDetailId}
+                      onOpenTask={openTaskDetail}
                       onTrashTask={(id) => { void trashTask(id) }}
                       onResetFilters={resetFilters}
                       onNewTask={() => openNewTask('todo')}
@@ -694,6 +756,7 @@ export function App() {
             key={form.task?.id ?? `new-${form.status}`}
             projects={data.projects}
             codexModels={codexModels}
+            modelsLoaded={modelsLoaded}
             modelsLoading={modelsLoading}
             modelsError={modelsError}
             onRefreshModels={(targetProjectId, refresh) => void loadCodexModels({ projectId: targetProjectId, refresh })}
@@ -713,13 +776,17 @@ export function App() {
             key={detail.id}
             task={detail}
             codexModels={codexModels}
-            onModelsLoaded={(models) => { setCodexModels(models); setModelsError('') }}
+            modelsLoaded={modelsLoaded}
+            initialTab={detailTab}
+            onTabChange={setDetailTab}
+            onModelsLoaded={(models) => { setCodexModels(models); setModelsLoaded(true); setModelsError('') }}
             unavailable={!liveDetail}
             project={taskProject(detail, data.projects)}
-            onClose={() => { setDetailId(null); setDecision(null) }}
+            onClose={() => { setDetailId(null); setDetailTab('overview'); setDecision(null) }}
             onEdit={() => {
               setForm({ task: detail, status: detail.status })
               setDetailId(null)
+              setDetailTab('overview')
               setDecision(null)
             }}
             onMove={(s) => { void moveTask(detail.id, s) }}
@@ -838,20 +905,20 @@ export function App() {
           </Modal>
         )}
         <SupervisorDrawer
-          open={supervisorOpen}
+          open={supervisorDrawerOpen}
           state={supervisorState}
           tasks={data.tasks}
           projects={data.projects}
           codexModels={codexModels}
+          boardLoaded={boardLoaded}
+          modelsLoaded={modelsLoaded}
           focusTaskId={supervisorFocusTaskId}
+          onConsumeFocusTask={() => setSupervisorFocusTaskId(undefined)}
           onClose={() => setSupervisorOpen(false)}
           onStateChange={setSupervisorState}
           onRefresh={refreshSupervisor}
           onBoardUpdated={(nextBoard) => setData(nextBoard)}
-          onOpenTask={(taskId) => {
-            setSupervisorOpen(false)
-            setDetailId(taskId)
-          }}
+          onOpenTask={openTaskDetail}
           onNotify={(text, error) => setToast({ text, error })}
           onAddPrompt={() => setSupervisorPromptOpen(true)}
         />

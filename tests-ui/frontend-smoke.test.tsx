@@ -10,6 +10,7 @@ import { App } from '../src/App'
 import { forgetBrowserAuthentication } from '../src/api'
 import { isSseLive, notifySessionRefreshed, setServerEventsEnabled } from '../src/sse'
 import { createDemoBoard, type TrashedTask } from '../src/data'
+import { clearUiPreferences } from '../src/ui-preferences'
 
 beforeAll(() => {
   if (!HTMLDialogElement.prototype.showModal) {
@@ -26,6 +27,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup()
+  clearUiPreferences()
   vi.restoreAllMocks()
 })
 

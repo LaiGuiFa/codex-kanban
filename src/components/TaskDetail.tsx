@@ -30,6 +30,7 @@ import {
   type TaskDecision,
 } from '../data'
 import type { CodexModel } from '../codex-types'
+import type { DetailTab } from '../ui-preferences'
 import { Attachments } from '../Attachments'
 import { GitDiff } from '../GitDiff'
 import { CodexPanel, type CodexStatusSummary } from '../CodexPanel'
@@ -38,12 +39,13 @@ import { Modal, ProjectDot, relativeTime, SavingContext, STATUS_ICONS, UrgencyMa
 import { TaskDecisionForm } from './TaskDecisionForm'
 import { TaskDiscussion } from './TaskDiscussion'
 
-type DetailTab = 'overview' | 'codex' | 'review' | 'discussion'
-
 export function TaskDetail({
   task,
   project,
   codexModels,
+  modelsLoaded,
+  initialTab = 'overview',
+  onTabChange,
   onModelsLoaded,
   onClose,
   onEdit,
@@ -65,6 +67,9 @@ export function TaskDetail({
   task: Task
   project?: Project
   codexModels: CodexModel[]
+  modelsLoaded?: boolean
+  initialTab?: DetailTab
+  onTabChange?: (tab: DetailTab) => void
   onModelsLoaded: (models: CodexModel[]) => void
   onClose: () => void
   onEdit: () => void
@@ -85,7 +90,11 @@ export function TaskDetail({
 }) {
   const saving = useContext(SavingContext)
   const [showDiff, setShowDiff] = useState(false)
-  const [activeTab, setActiveTab] = useState<DetailTab>('overview')
+  const [activeTab, setActiveTab] = useState<DetailTab>(initialTab)
+  const selectTab = (tab: DetailTab) => {
+    setActiveTab(tab)
+    onTabChange?.(tab)
+  }
   const [codexSummary, setCodexSummary] = useState<CodexStatusSummary>({ count: 0, hasPendingApproval: false })
   const [reviewSummary, setReviewSummary] = useState<ReviewStatusSummary>({ count: 0, running: false })
   const handleCodexSummary = useCallback((summary: CodexStatusSummary) => setCodexSummary(summary), [])
@@ -176,7 +185,7 @@ export function TaskDetail({
               role="tab"
               aria-selected={activeTab === 'overview'}
               className={`detail-tab ${activeTab === 'overview' ? 'is-active' : ''}`}
-              onClick={() => setActiveTab('overview')}
+              onClick={() => selectTab('overview')}
             >
               <FileText size={14} />
               <span>需求与验收</span>
@@ -192,7 +201,7 @@ export function TaskDetail({
               role="tab"
               aria-selected={activeTab === 'codex'}
               className={`detail-tab ${activeTab === 'codex' ? 'is-active' : ''}`}
-              onClick={() => setActiveTab('codex')}
+              onClick={() => selectTab('codex')}
             >
               <Play size={14} />
               <span>Codex 执行</span>
@@ -204,7 +213,7 @@ export function TaskDetail({
               role="tab"
               aria-selected={activeTab === 'review'}
               className={`detail-tab ${activeTab === 'review' ? 'is-active' : ''}`}
-              onClick={() => setActiveTab('review')}
+              onClick={() => selectTab('review')}
             >
               <FileSearch size={14} />
               <span>代码审查</span>
@@ -216,7 +225,7 @@ export function TaskDetail({
               role="tab"
               aria-selected={activeTab === 'discussion'}
               className={`detail-tab ${activeTab === 'discussion' ? 'is-active' : ''}`}
-              onClick={() => setActiveTab('discussion')}
+              onClick={() => selectTab('discussion')}
             >
               <MessageSquare size={14} />
               <span>评论与动态</span>
@@ -294,6 +303,7 @@ export function TaskDetail({
                 project={project}
                 active={activeTab === 'codex'}
                 initialModels={codexModels}
+                initialModelsLoaded={modelsLoaded}
                 onModelsLoaded={onModelsLoaded}
                 onStatusSummary={handleCodexSummary}
               />

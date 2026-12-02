@@ -6,6 +6,7 @@ import { serviceRequest } from '../src/api'
 import { createDemoBoard, type Task } from '../src/data'
 import type { CodexRun } from '../src/codex-types'
 import type { CodeReviewRun } from '../src/supervisor-types'
+import { clearUiPreferences } from '../src/ui-preferences'
 
 vi.mock('../src/api', async (original) => ({ ...await original<typeof import('../src/api')>(), serviceRequest: vi.fn() }))
 const request = vi.mocked(serviceRequest)
@@ -36,7 +37,7 @@ beforeEach(() => {
     throw new Error(`Unexpected request: ${path}`)
   })
 })
-afterEach(() => { cleanup(); vi.resetAllMocks() })
+afterEach(() => { cleanup(); clearUiPreferences(); vi.resetAllMocks() })
 
 async function followup(value: Task = task) {
   render(<CodexPanel task={value} project={project} initialModels={[{ id: 'default', name: '默认', isDefault: true }]} />)

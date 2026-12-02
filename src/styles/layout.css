@@ -235,9 +235,25 @@
   background: #f2f8f4;
 }
 .sidebar-bottom {
-  padding: 12px;
+  padding: 12px 12px 10px;
   border-top: 1px solid #ebf0e8;
   flex-shrink: 0;
+  display: grid;
+  gap: 8px;
+}
+.sidebar-version {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
+  font-size: 11px;
+  color: #84938a;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-version-value {
+  font-weight: 550;
+  color: #64776c;
+  letter-spacing: 0.2px;
 }
 .sidebar-sync-card {
   padding: 10px 11px;

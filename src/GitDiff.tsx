@@ -3,6 +3,7 @@ import { FileDiff, RefreshCw } from 'lucide-react'
 import { serviceRequest } from './api'
 import type { Project } from './data'
 import type { GitFileBaselineStatus, GitMode, GitOverview, GitPatch, GitStat } from './git-types'
+import { loadUiPreferences, saveUiPreferences } from './ui-preferences'
 
 const modes: { id: GitMode; label: string }[] = [{ id: 'unstaged', label: '未暂存' }, { id: 'staged', label: '已暂存' }, { id: 'untracked', label: '未跟踪' }]
 const baselineLabels: Record<GitFileBaselineStatus, string> = {
@@ -13,9 +14,10 @@ const baselineLabels: Record<GitFileBaselineStatus, string> = {
 function statText(stat?: GitStat) { return !stat ? '' : stat.added === null ? '二进制' : `+${stat.added} −${stat.deleted}` }
 
 export function GitDiff({ project, taskId }: { project: Project; taskId: string }) {
+  const [initialPrefs] = useState(loadUiPreferences)
   const [board, setBoard] = useState<GitOverview>()
-  const [mode, setMode] = useState<GitMode>('unstaged')
-  const [taskOnly, setTaskOnly] = useState(true)
+  const [mode, setMode] = useState<GitMode>(initialPrefs.gitDiffMode)
+  const [taskOnly, setTaskOnly] = useState(initialPrefs.gitDiffTaskOnly)
   const [path, setPath] = useState('')
   const [patch, setPatch] = useState<GitPatch>()
   const [error, setError] = useState('')
@@ -24,6 +26,9 @@ export function GitDiff({ project, taskId }: { project: Project; taskId: string 
   const [refresh, setRefresh] = useState(0)
   const generation = useRef(0)
   const endpoint = `/api/projects/${encodeURIComponent(project.id)}/git?taskId=${encodeURIComponent(taskId)}`
+  useEffect(() => {
+    saveUiPreferences({ gitDiffMode: mode, gitDiffTaskOnly: taskOnly })
+  }, [mode, taskOnly])
   useEffect(() => {
     let active = true
     generation.current++

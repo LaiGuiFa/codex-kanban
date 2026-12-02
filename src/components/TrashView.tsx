@@ -17,6 +17,7 @@ import {
 import { serviceRequest } from '../api'
 import { modelLabel, STATUSES, taskProject, type Project, type TrashedProject, type TrashedTask } from '../data'
 import type { CodexModel } from '../codex-types'
+import { loadUiPreferences, saveUiPreferences } from '../ui-preferences'
 import { relativeTime, STATUS_ICONS, UrgencyMark } from './ui'
 
 interface OrphanReport {
@@ -46,6 +47,7 @@ export function TrashView({
   projects,
   trashedProjects = [],
   codexModels,
+  boardLoaded = true,
   disabled,
   onBack,
   onRestore,
@@ -58,6 +60,7 @@ export function TrashView({
   projects: Project[]
   trashedProjects?: TrashedProject[]
   codexModels: CodexModel[]
+  boardLoaded?: boolean
   disabled: boolean
   onBack: () => void
   onRestore: (id: string) => void
@@ -66,9 +69,10 @@ export function TrashView({
   onPurgeProject?: (id: string) => void
   onEmpty: () => void
 }) {
-  const [trashQuery, setTrashQuery] = useState('')
-  const [trashProject, setTrashProject] = useState('all')
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set())
+  const [initialPrefs] = useState(loadUiPreferences)
+  const [trashQuery, setTrashQuery] = useState(initialPrefs.trashQuery)
+  const [trashProject, setTrashProject] = useState(initialPrefs.trashProject)
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set(initialPrefs.trashCollapsedGroups))
   const [confirmPurgeId, setConfirmPurgeId] = useState<string | null>(null)
   const [confirmPurgeProjectId, setConfirmPurgeProjectId] = useState<string | null>(null)
   const [confirmEmpty, setConfirmEmpty] = useState(false)
@@ -137,8 +141,32 @@ export function TrashView({
     : 'all'
 
   useEffect(() => {
+    if (!boardLoaded) return
     if (trashProject !== effectiveProjectFilter) setTrashProject(effectiveProjectFilter)
-  }, [trashProject, effectiveProjectFilter])
+  }, [boardLoaded, trashProject, effectiveProjectFilter])
+
+  useEffect(() => {
+    if (!boardLoaded || collapsedGroups.size === 0) return
+    const validIds = new Set(allGroups.map((group) => group.project.id))
+    let stale = false
+    for (const id of collapsedGroups) {
+      if (!validIds.has(id)) {
+        stale = true
+        break
+      }
+    }
+    if (stale) {
+      setCollapsedGroups((current) => new Set([...current].filter((id) => validIds.has(id))))
+    }
+  }, [boardLoaded, allGroups, collapsedGroups])
+
+  useEffect(() => {
+    saveUiPreferences({
+      trashQuery,
+      trashProject,
+      trashCollapsedGroups: [...collapsedGroups],
+    })
+  }, [trashQuery, trashProject, collapsedGroups])
 
   const sweepOrphans = async () => {
     setOrphanBusy(true)

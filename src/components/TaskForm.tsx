@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  isLegacyPlaceholderModel,
   isTaskProjectLocked,
   MAX_CHECKLIST_ITEMS,
   MAX_CHECKLIST_TEXT,
@@ -29,11 +30,13 @@ import type { CodexModel } from '../codex-types'
 import type { GitBranches } from '../git-types'
 import { serviceRequest } from '../api'
 import { Attachments } from '../Attachments'
+import { loadUiPreferences, resolveAvailableModel, saveUiPreferences } from '../ui-preferences'
 import { Modal, STATUS_ICONS, UrgencyMark } from './ui'
 
 export function TaskForm({
   projects,
   codexModels,
+  modelsLoaded,
   modelsLoading,
   modelsError,
   onRefreshModels,
@@ -47,6 +50,7 @@ export function TaskForm({
 }: {
   projects: Project[]
   codexModels: CodexModel[]
+  modelsLoaded?: boolean
   modelsLoading: boolean
   modelsError: string
   onRefreshModels: (projectId: string, refresh?: boolean) => void
@@ -58,16 +62,19 @@ export function TaskForm({
   feedback?: string
   onAttachmentBusy: (busy: boolean) => void
 }) {
+  const effectiveModelsLoaded = modelsLoaded ?? codexModels.length > 0
+  const [savedFormModel] = useState(() => (task ? undefined : loadUiPreferences().taskFormModelId))
   const [draft, setDraft] = useState<TaskDraft>(() => ({
     title: task?.title ?? '',
     description: task?.description ?? '',
     projectId: task?.projectId ?? initialProject ?? projects[0]?.id ?? '',
     targetBranch: task?.targetBranch,
-    modelId: task?.modelId ?? 'default',
+    modelId: task?.modelId ?? (effectiveModelsLoaded ? resolveAvailableModel(savedFormModel, codexModels).model : 'default'),
     urgency: task?.urgency ?? 'normal',
     checklist: task?.checklist.map((item) => ({ ...item })) ?? [],
     attachments: task?.attachments?.map((file) => ({ ...file })) ?? [],
   }))
+  const pendingSavedModelRef = useRef<string | undefined>(task ? undefined : savedFormModel)
   const [checklistOpen, setChecklistOpen] = useState(() => (task?.checklist.length ?? 0) > 0)
   const [attachmentsOpen, setAttachmentsOpen] = useState(() => (task?.attachments?.length ?? 0) > 0)
   const [error, setError] = useState('')
@@ -102,6 +109,27 @@ export function TaskForm({
     })
     return () => { active = false }
   }, [branchKey, branchRefresh, draft.projectId, selectedProject?.path, task?.id, task?.projectId, task?.targetBranch, branchLocked])
+  useEffect(() => {
+    if (task || !effectiveModelsLoaded) return
+    const pending = pendingSavedModelRef.current
+    if (pending !== undefined) {
+      pendingSavedModelRef.current = undefined
+      const resolved = resolveAvailableModel(pending, codexModels)
+      setDraft((current) => (current.modelId === resolved.model ? current : { ...current, modelId: resolved.model }))
+      if (resolved.missingModel) {
+        saveUiPreferences({ taskFormModelId: undefined })
+      }
+      return
+    }
+    if (draft.modelId !== 'default' && !codexModels.some((m) => m.id === draft.modelId)) {
+      setDraft((current) => ({ ...current, modelId: 'default' }))
+      const currentSaved = loadUiPreferences().taskFormModelId
+      if (currentSaved === draft.modelId) {
+        saveUiPreferences({ taskFormModelId: undefined })
+      }
+    }
+  }, [task, effectiveModelsLoaded, codexModels, draft.modelId])
+
   const targetStatus = STATUSES.find((s) => s.id === initialStatus)!
   const TargetStatusIcon = STATUS_ICONS[initialStatus]
 
@@ -140,6 +168,9 @@ export function TaskForm({
       setChecklistOpen(true)
       setError('验收条件不能为空，请填写内容或移除空白项。')
       return
+    }
+    if (!task) {
+      saveUiPreferences({ taskFormModelId: draft.modelId })
     }
     onSave({
       ...draft,
@@ -411,9 +442,9 @@ export function TaskForm({
                 <span>执行预设</span>
               </div>
 
-              <label className="field">
+              <div className="field">
                 <span className="field-label-row">
-                  <span className="field-label-main">默认执行模型</span>
+                  <label htmlFor="task-default-model" className="field-label-main">默认执行模型</label>
                   <button
                     type="button"
                     className="text-button model-refresh-button"
@@ -425,7 +456,16 @@ export function TaskForm({
                   </button>
                 </span>
                 <div className="select-wrap">
-                  <select value={draft.modelId} onChange={(e) => set('modelId', e.target.value)}>
+                  <select
+                    id="task-default-model"
+                    value={draft.modelId}
+                    onChange={(e) => {
+                      const nextModelId = e.target.value
+                      pendingSavedModelRef.current = undefined
+                      set('modelId', nextModelId)
+                      if (!task) saveUiPreferences({ taskFormModelId: nextModelId })
+                    }}
+                  >
                     <option value="default">
                       跟随默认{codexModels.find((m) => m.isDefault) ? `（${codexModels.find((m) => m.isDefault)!.name}）` : ''}
                     </option>
@@ -435,18 +475,24 @@ export function TaskForm({
                       </option>
                     ))}
                     {draft.modelId !== 'default' && !codexModels.some((m) => m.id === draft.modelId) && (
-                      <option value={draft.modelId}>{modelLabel(draft.modelId, codexModels)}</option>
+                      <option value={draft.modelId}>
+                        {modelLabel(draft.modelId, codexModels)}
+                        {effectiveModelsLoaded && !isLegacyPlaceholderModel(draft.modelId) ? '（当前不可用）' : ''}
+                      </option>
                     )}
                   </select>
                   <ChevronDown size={14} />
                 </div>
+                {effectiveModelsLoaded && draft.modelId !== 'default' && !isLegacyPlaceholderModel(draft.modelId) && !codexModels.some((m) => m.id === draft.modelId) && (
+                  <span className="field-caption">当前预设模型不在可用列表中，建议切换为其他可用模型或跟随默认。</span>
+                )}
                 {modelsLoading && codexModels.length === 0 && (
                   <span className="field-caption">正在从本机 Codex 读取模型…</span>
                 )}
                 {!modelsLoading && modelsError && (
                   <span className="field-caption">模型读取失败：{modelsError}</span>
                 )}
-              </label>
+              </div>
 
               <p className="sidebar-note">
                 创建仅保存任务卡片，不会自动启动执行；保存后可在详情页按需启动 Codex 或代码审查。

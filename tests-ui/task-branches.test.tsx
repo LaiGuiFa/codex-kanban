@@ -6,6 +6,7 @@ import { TaskDetail } from '../src/components/TaskDetail'
 import { serviceRequest } from '../src/api'
 import { createDemoBoard, type Task, type TaskDraft } from '../src/data'
 import type { GitBranches } from '../src/git-types'
+import { clearUiPreferences } from '../src/ui-preferences'
 
 vi.mock('../src/api', async (importOriginal) => ({ ...await importOriginal<typeof import('../src/api')>(), serviceRequest: vi.fn() }))
 vi.mock('../src/CodexPanel', () => ({ CodexPanel: () => null }))
@@ -15,7 +16,7 @@ beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
 })
-afterEach(() => { cleanup(); vi.resetAllMocks() })
+afterEach(() => { cleanup(); clearUiPreferences(); vi.resetAllMocks() })
 
 const demo = createDemoBoard()
 const projects = demo.projects.map((project, index) => ({ ...project, path: `C:\\branch-project-${index}` }))

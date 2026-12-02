@@ -1,12 +1,16 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Circle, MessageSquare, Send } from 'lucide-react'
 import { ACTIVITY_LABELS, MAX_COMMENT_TEXT, type Task } from '../data'
+import { loadUiPreferences, saveUiPreferences, type DiscussionFilter } from '../ui-preferences'
 import { relativeTime } from './ui'
 
 export function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: string) => Promise<boolean> }) {
   const [body, setBody] = useState('')
   const [error, setError] = useState('')
-  const [activityFilter, setActivityFilter] = useState<'all' | 'comment' | 'status'>('all')
+  const [activityFilter, setActivityFilter] = useState<DiscussionFilter>(() => loadUiPreferences().discussionFilter)
+  useEffect(() => {
+    saveUiPreferences({ discussionFilter: activityFilter })
+  }, [activityFilter])
   const events = task.activity.filter((event) => activityFilter === 'all' || event.kind === activityFilter).slice().reverse()
   return (
     <section className="discussion-workspace" aria-label="评论与任务动态">

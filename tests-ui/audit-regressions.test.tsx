@@ -11,6 +11,7 @@ import { forgetBrowserAuthentication } from '../src/api'
 import { onServerEvent, setServerEventsEnabled } from '../src/sse'
 import { createDemoBoard } from '../src/data'
 import type { CodexRun } from '../src/codex-types'
+import { clearUiPreferences } from '../src/ui-preferences'
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
@@ -19,6 +20,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup()
+  clearUiPreferences()
   setServerEventsEnabled(false)
   forgetBrowserAuthentication()
   vi.useRealTimers()
