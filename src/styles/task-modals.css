@@ -1403,6 +1403,11 @@
 .diff-line-number { flex: 0 0 44px; width: 44px; padding: 0 6px; border: 0; border-right: 1px solid var(--border); color: #67736d; background: transparent; text-align: right; font: inherit; }
 .diff-line-number:not(:disabled):hover { background: #cde6db; color: #164d39; }
 .diff-line code { display: block; padding: 0 10px; white-space: pre; }
+.evidence-views { flex-wrap: wrap; margin-bottom: 12px; }
+.evidence-policy { margin: 12px 0; overflow-wrap: anywhere; font-size: 12px; }
+.evidence-policy summary { cursor: pointer; color: var(--muted); }
+.evidence-status { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; font-size: 12px; }
+.evidence-status p { margin: 4px 0 8px; }
 .diff-feedback-editor { margin: 12px; font-size: 12px; }
 .diff-feedback-item { padding: 10px 0; border-top: 1px solid var(--border); }
 .diff-feedback-editor pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f7f5; padding: 8px; }

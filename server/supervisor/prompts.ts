@@ -163,7 +163,7 @@ export function formatRunCompletedPrompt(
   ].filter(Boolean).join('\n')
 }
 
-export async function buildCodeReviewPrompt(task: Task, cwd: string, latestRun?: CodexRun, baseline?: GitBaseline, coordination = ''): Promise<string> {
+export async function buildCodeReviewPrompt(task: Task, cwd: string, latestRun?: CodexRun, baseline?: GitBaseline, coordination = '', evidenceContext?: string): Promise<string> {
   let diffSection = ''
   try {
     const overview = await projectGitOverview(cwd, baseline ?? latestRun?.gitBaseline)
@@ -234,7 +234,8 @@ export async function buildCodeReviewPrompt(task: Task, cwd: string, latestRun?:
     `验收清单：\n${task.checklist.map((item, idx) => `${idx + 1}. ${item.text}`).join('\n') || '（无）'}`,
     coordination || formatCoordinationContext(task, { tasks: [task] }),
     latestRun ? `\n【最近一次执行 Agent 汇报（${latestRun.status}）】\n${(latestRun.output || '无').slice(0, 6000)}` : '',
-    `\n【项目 Git Diff】\n${diffSection}`,
+    evidenceContext ? `\n【历史内容依据】\n${evidenceContext}` : '',
+    `\n【当前工作区相对 Git 的差异（独立参考，不代替历史内容，不证明作者归属）】\n${diffSection}`,
     '',
     '你可以只读检查项目目录中的相关文件上下文来核对调用关系和边界条件，不得运行项目或测试；最后严格按 JSON 格式返回审查结果，由服务保存报告并交给主管。',
   ].filter(Boolean).join('\n')

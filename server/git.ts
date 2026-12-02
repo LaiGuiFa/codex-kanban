@@ -13,7 +13,7 @@ const normalized = (path: string) => process.platform === 'win32' ? normalize(pa
 interface Repository { root: string; filterOverrides: string[] }
 
 // 只传固定 Git 子命令，不经过 shell；清除调用环境中的仓库/配置覆盖。
-function git(repository: Repository, args: string[], cap = 1024 * 1024, allowTruncated = false, allowEmpty = false): Promise<{ text: string; truncated: boolean }> {
+function git(repository: Repository, args: string[], cap = 1024 * 1024, allowTruncated = false, allowEmpty = false, allowDiff = false): Promise<{ text: string; truncated: boolean }> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')))
   Object.assign(env, { GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' })
   return new Promise((done, reject) => {
@@ -21,7 +21,7 @@ function git(repository: Repository, args: string[], cap = 1024 * 1024, allowTru
       execFile('git', ['--no-pager', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotePath=false', '-c', 'color.ui=false', ...repository.filterOverrides, ...args], { cwd: repository.root, env, shell: false, windowsHide: true, timeout: 5000, maxBuffer: cap, encoding: 'buffer' }, (error, stdout) => {
         const code = (error as { code?: string | number } | null)?.code
         const truncated = code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-        if (error && !(truncated && allowTruncated) && !(allowEmpty && code === 1 && stdout.length === 0)) {
+        if (error && !(truncated && allowTruncated) && !(allowEmpty && code === 1 && stdout.length === 0) && !(allowDiff && code === 1)) {
           reject(new BoardError(truncated ? 413 : 400, 'git_read', truncated ? '变更列表过大，请在本地 Git 工具中查看。' : '无法读取 Git 仓库，请确认目录、Git 安装、仓库权限和状态。')); return
         }
         done({ text: Buffer.from(stdout).subarray(0, cap).toString('utf8'), truncated })
@@ -308,4 +308,92 @@ async function readGitPatch(projectPath: string, path: string, mode: GitMode): P
 export async function projectGitPatch(projectPath: string, path: string, mode: GitMode): Promise<GitPatch> {
   const patch = await readGitPatch(projectPath, path, mode)
   return { ...patch, version: createHash('sha256').update(JSON.stringify([projectPath, path, mode, patch.text, patch.binary, patch.truncated])).digest('hex') }
+}
+
+export const EVIDENCE_LIMITS = { files: 500, fileBytes: 256 * 1024, snapshotBytes: 20 * 1024 * 1024 } as const
+export interface ContentEntry { path: string; hash?: string; excluded?: string }
+export interface GitContent {
+  root: string
+  branch: string
+  head: string | null
+  capturedAt: number
+  version: string
+  entries: ContentEntry[]
+  contents: Map<string, string>
+  partial: boolean
+  fileCount: number
+}
+const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
+export const gitContentVersion = (root: string, branch: string, head: string | null, entries: ContentEntry[], fileCount: number) => digest(JSON.stringify([normalized(root), { branch, head }, entries, fileCount]))
+const sensitivePath = /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|(?:secrets?|credentials?)(?:\.[^/]*)?|one_time_key\.json(?:\.[^/]*)?)(?:\/|$)|\.(?:pem|key|p12|pfx|keystore)$/i
+
+// 采集最终工作区文本，不读 index 内容、不写 Git 对象；排除项保留原因而不保留正文。
+export async function captureGitContent(projectPath: string, excludedRoots: string[] = []): Promise<GitContent> {
+  const repo = await repository(projectPath)
+  const identity = async () => ({
+    branch: (await git(repo, ['branch', '--show-current'])).text.trim() || '分离 HEAD',
+    head: (await git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD'], 4096, false, true)).text.trim() || null,
+  })
+  const before = await identity()
+  const list = async () => [...new Set((await git(repo, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], 4 * 1024 * 1024)).text.split('\0').filter(Boolean))].sort()
+  const paths = await list()
+  const ignored = new Set((await git(repo, ['ls-files', '-z', '--cached', '--ignored', '--exclude-standard'], 4 * 1024 * 1024)).text.split('\0'))
+  const entries: ContentEntry[] = []
+  const contents = new Map<string, string>()
+  const observed: { path: string; size: number; mtime: number; ino: number }[] = []
+  let bytes = 0
+  for (const path of paths.slice(0, EVIDENCE_LIMITS.files)) {
+    const entry: ContentEntry = { path }
+    entries.push(entry)
+    try {
+      validPath(path)
+      const absolute = resolve(repo.root, path)
+      if (excludedRoots.some((root) => normalized(absolute) === normalized(resolve(root)) || normalized(absolute).startsWith(`${normalized(resolve(root))}${process.platform === 'win32' ? '\\' : '/'}`))) {
+        entry.excluded = '服务数据目录，不采集'; continue
+      }
+      if (ignored.has(path) || sensitivePath.test(path) || /(?:^|\/)(?:\.git|\.kanban|\.preview|node_modules|review_log)(?:\/|$)/i.test(path)) {
+        entry.excluded = '忽略项或敏感路径，不采集'; continue
+      }
+      await checkedPath(repo.root, path)
+      const info = await lstat(absolute)
+      if (!info.isFile() || info.nlink > 1) { entry.excluded = '非普通独立文件，不采集'; continue }
+      if (info.size > EVIDENCE_LIMITS.fileBytes || bytes + info.size > EVIDENCE_LIMITS.snapshotBytes) { entry.excluded = '超过快照容量限制'; continue }
+      const handle = await open(absolute, 'r')
+      try {
+        const buffer = Buffer.alloc(info.size + 1)
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+        const after = await handle.stat()
+        if (bytesRead !== info.size || info.size !== after.size || info.mtimeMs !== after.mtimeMs || info.ino !== after.ino) throw new Error('文件在采集中变化')
+        const data = buffer.subarray(0, bytesRead)
+        if (data.includes(0)) { entry.excluded = '二进制内容，不采集'; continue }
+        let text: string
+        try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data) }
+        catch { entry.excluded = '非 UTF-8 文本，不采集'; continue }
+        entry.hash = digest(data)
+        contents.set(entry.hash, text)
+        bytes += data.length
+        observed.push({ path: absolute, size: info.size, mtime: info.mtimeMs, ino: info.ino })
+      } finally { await handle.close() }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') { entries.pop(); continue }
+      entry.excluded = '路径不可读、包含链接或采集时变化'
+    }
+  }
+  for (const file of observed) {
+    const info = await lstat(file.path)
+    if (!info.isFile() || info.size !== file.size || info.mtimeMs !== file.mtime || info.ino !== file.ino) throw new BoardError(409, 'evidence_changed', '采集期间工作区发生变化，未建立可靠快照，请重试。')
+  }
+  const after = await identity()
+  if (JSON.stringify(before) !== JSON.stringify(after) || JSON.stringify(paths) !== JSON.stringify(await list())) throw new BoardError(409, 'evidence_changed', '采集期间分支、HEAD 或文件列表发生变化，未建立可靠快照。')
+  const partial = paths.length > EVIDENCE_LIMITS.files || entries.some((entry) => !!entry.excluded)
+  return { root: repo.root, ...before, capturedAt: Date.now(), entries, contents, partial, fileCount: paths.length, version: gitContentVersion(repo.root, before.branch, before.head, entries, paths.length) }
+}
+
+// 两端均为服务自己建立的临时文本；--no-index 只读，不接触项目工作文件和真实暂存区。
+export async function evidenceTextPatch(directory: string, before: string, after: string, path: string, added: boolean, deleted: boolean): Promise<GitPatch> {
+  validPath(path)
+  const result = await git({ root: directory, filterOverrides: [] }, ['diff', '--no-index', ...diffArgs, '--unified=3', '--', before, after], MAX_DIFF_BYTES, true, false, true)
+  const hunk = result.text.indexOf('@@ ')
+  const text = hunk < 0 ? '文件存在性或换行发生变化，但没有可显示的文本行差异。' : `diff --git a/${path} b/${path}\n--- ${added ? '/dev/null' : `a/${path}`}\n+++ ${deleted ? '/dev/null' : `b/${path}`}\n${result.text.slice(hunk)}`
+  return capPatch(text, result.truncated)
 }

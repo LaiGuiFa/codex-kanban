@@ -6,6 +6,7 @@ import { BoardError, type BoardStore } from './store.ts'
 import { writeJsonAtomic } from './fs-atomic.ts'
 import { hasTaskId, isValidModelId, taskProject, type BoardData, type Task, type TaskActivity } from '../src/data.ts'
 import type { AttachmentStore } from './attachments.ts'
+import type { TaskEvidenceStore } from './task-evidence.ts'
 
 export interface AgentIdentity { id: string; label: string; projectIds: string[] }
 interface Credential extends AgentIdentity { hash: string; createdAt: number }
@@ -134,7 +135,7 @@ function scopedTask(board: BoardData, id: string, actor: AgentIdentity): Task {
   return task
 }
 
-export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, name: AgentToolName, input: unknown, attachments?: AttachmentStore) {
+export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, name: AgentToolName, input: unknown, attachments?: AttachmentStore, evidence?: TaskEvidenceStore) {
   const args = AGENT_SCHEMAS[name].parse(input)
   const board = store.snapshot()
   if (name === 'taskboard_attachments' || name === 'taskboard_attachment_get') {
@@ -174,6 +175,10 @@ export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, 
 
   const scopeTarget = name === 'taskboard_create' ? mutation.projectId! : mutation.taskId!
   const dedupOperationId = scopedOperationKey(actor.id, name, scopeTarget, mutation.operationId)
+  // 只由服务观察报告提交时的内容；不采信调用方自报的哈希，也不证明命令曾在此版本执行。
+  const reportTask = name === 'taskboard_execution_report' ? scopedTask(board, mutation.taskId!, actor) : undefined
+  const contentEvidence = reportTask && reportTask.version === mutation.expectedVersion && !reportTask.activity.some((entry) => entry.id === mutation.operationId)
+    ? await evidence?.observe(reportTask.id, reportTask.projectId, taskProject(reportTask, board.projects)?.path ?? '') : undefined
   let resultId = mutation.taskId
   const saved = await store.mutate(undefined, (draft) => {
     const now = Date.now()
@@ -213,7 +218,7 @@ export async function executeAgentTool(store: BoardStore, actor: AgentIdentity, 
     } else if (name === 'taskboard_comment_add') task.activity.push(event('comment', (args as z.infer<typeof AGENT_SCHEMAS.taskboard_comment_add>).text))
     else {
       const { summary, changedFiles, verification, remainingIssues } = args as z.infer<typeof AGENT_SCHEMAS.taskboard_execution_report>
-      const report = { summary, changedFiles, verification, remainingIssues }
+      const report = { summary, changedFiles, verification, remainingIssues, ...(contentEvidence ? { contentEvidence } : {}) }
       const body = [summary, `改动文件：\n${changedFiles.join('\n') || '无'}`, `验证：\n${verification.map((item) => `[${item.result}] ${item.command}\n${item.details}`).join('\n') || '未提供'}`, `剩余问题：\n${remainingIssues.join('\n') || '无'}`].join('\n\n')
       task.activity.push(event('report', body, { report }))
     }

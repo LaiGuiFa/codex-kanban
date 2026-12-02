@@ -1,4 +1,5 @@
 import { validCoordination, validateCoordinationGraph, type TaskCoordination } from './task-coordination.ts'
+import { validContentEvidence, type ContentEvidence } from './evidence-types.ts'
 
 export const STATUSES = [
   { id: 'saved', label: '已保存', hint: '先收下灵感，稍后再安排', color: '#89929e' },
@@ -87,6 +88,7 @@ export interface TaskActivity {
   createdAt: number
   source?: { kind: 'agent'; id: string; label: string }
   report?: {
+    contentEvidence?: ContentEvidence
     summary: string
     changedFiles: string[]
     verification: { command: string; result: 'passed' | 'failed' | 'not_run'; details: string }[]
@@ -377,6 +379,7 @@ export function validateBoard(value: unknown): BoardData {
       if (event.source && (event.source.kind !== 'agent' || typeof event.source.id !== 'string' || typeof event.source.label !== 'string')) throw new Error('invalid source')
       if (event.report) {
         const report = event.report
+        if (report.contentEvidence !== undefined && !validContentEvidence(report.contentEvidence)) throw new Error('invalid content evidence')
         if (typeof report.summary !== 'string' || !Array.isArray(report.changedFiles) || report.changedFiles.some((file) => typeof file !== 'string') ||
           !Array.isArray(report.remainingIssues) || report.remainingIssues.some((issue) => typeof issue !== 'string') || !Array.isArray(report.verification) ||
           report.verification.some((item) => !item || typeof item.command !== 'string' || !['passed', 'failed', 'not_run'].includes(item.result) || typeof item.details !== 'string')) throw new Error('invalid report')

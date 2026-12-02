@@ -7,6 +7,7 @@ import { samePath, writeJsonAtomic } from './fs-atomic.ts'
 import { coordinationContext, withCoordinationContext } from '../src/task-coordination.ts'
 import { selectExecutionRun, summarizeExecution } from '../src/execution-overview.ts'
 import { assertTaskBranch, captureGitBaseline } from './git.ts'
+import { TaskEvidenceStore } from './task-evidence.ts'
 import type { AttachmentStore } from './attachments.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
 import type { CodexModel, CodexPromptPreview, CodexQueueSnapshot, CodexRun, CodexStart } from '../src/codex-types.ts'
@@ -69,7 +70,8 @@ export class CodexService {
   private attachments?: AttachmentStore
   private onRunFinished?: (run: CodexRun) => void
   private changeListeners = new Set<(event: { taskId?: string; runId?: string; status?: string }) => void>()
-  private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number, startIntervalMs: number, maxStoredRuns: number, attachments?: AttachmentStore) {
+  readonly evidence: TaskEvidenceStore
+  private constructor(directory: string, board: BoardStore, connect: CodexConnector, maxConcurrent: number, cooldownMs: number, startIntervalMs: number, maxStoredRuns: number, evidence: TaskEvidenceStore, attachments?: AttachmentStore) {
     this.directory = directory
     this.runsDirectory = join(directory, 'runs')
     this.board = board
@@ -79,6 +81,7 @@ export class CodexService {
     this.startIntervalMs = startIntervalMs
     this.maxStoredRuns = maxStoredRuns
     this.attachments = attachments
+    this.evidence = evidence
   }
 
   onChanged(listener: (event: { taskId?: string; runId?: string; status?: string }) => void): () => void {
@@ -117,6 +120,7 @@ export class CodexService {
       options.cooldownMs ?? EXECUTION_COOLDOWN_MS,
       options.startIntervalMs ?? EXECUTION_START_INTERVAL_MS,
       Math.max(1, options.maxStoredRuns ?? DEFAULT_MAX_STORED_RUNS),
+      await TaskEvidenceStore.open(directory),
       options.attachments,
     )
     await mkdir(service.runsDirectory, { recursive: true })
@@ -179,6 +183,14 @@ export class CodexService {
         run.error = '服务已重启。请同步历史；不会自动恢复或重发消息。'
         dirtyIds.add(run.id)
       }
+      // 清单可能已提交而 run 引用尚未保存；对所有终态记录补登记，不补造结束正文。
+      if (terminal(run)) {
+        try {
+          const evidence = await service.evidence.finishRound(run.taskId, run.projectId, run.cwd, run.id, run.status, true, true)
+          if (evidence.end && run.evidenceEnd?.id !== evidence.end.id) { run.evidenceEnd = evidence.end; dirtyIds.add(run.id) }
+          if (evidence.error && run.evidenceError !== evidence.error) { run.evidenceError = evidence.error; dirtyIds.add(run.id) }
+        } catch { /* 原执行记录保留，历史读取会明确显示不可用。 */ }
+      }
       service.runs.set(run.id, run)
     }
     for (const id of dirtyIds) {
@@ -219,6 +231,15 @@ export class CodexService {
     return result
   }
   private async save(run: StoredRun) {
+    const previous = this.runs.get(run.id)
+    if (previous && terminal(run) && (run.evidenceStart || run.evidenceError) && (!terminal(previous) || !previous.evidenceStart && !previous.evidenceError)) {
+      // 结束快照先落盘，再释放原有目录占位；断线恢复不能采集现在的内容冒充结束时内容。
+      try {
+        const result = await this.evidence.finishRound(run.taskId, run.projectId, run.cwd, run.id, run.status, previous.status === 'disconnected' || previous.status === 'starting' || terminal(previous))
+        run.evidenceEnd = result.end
+        if (result.error) run.evidenceError = result.error
+      } catch { run.evidenceError = '结束快照保存失败，历史内容不可用；执行状态仍如实保留。' }
+    }
     await this.writeShard(run)
     this.runs.set(run.id, run)
     if (run.status !== 'queued') this.queuedCoordinationVersions.delete(run.id)
@@ -496,6 +517,19 @@ export class CodexService {
       .filter((run) => run.taskId === taskId && run.gitBaseline)
       .sort((a, b) => b.createdAt - a.createdAt)[0]
     return latest?.gitBaseline ? structuredClone(latest.gitBaseline) : undefined
+  }
+  clearTaskEvidence(taskId: string, projectId: string, cwd: string, revision: string, operationId: string, expectedVersion: number, extraGuard?: () => void) {
+    return this.serial(async () => {
+      const guard = () => {
+        const board = this.board.snapshot()
+        const task = board.tasks.find((entry) => entry.id === taskId)
+        if (!task || task.version !== expectedVersion || task.projectId !== projectId || !samePath(taskProject(task, board.projects)?.path ?? '', cwd)) throw new BoardError(409, 'task_version', '任务或实际目录已更新，请刷新后重新确认清理。')
+        if ([...this.runs.values()].some((run) => run.taskId === taskId && (active(run) || run.status === 'queued'))) throw new BoardError(409, 'evidence_active', '任务正在执行、排队或结果未知，请先停止或同步后再清理快照。')
+        extraGuard?.()
+      }
+      guard()
+      return this.evidence.clear(taskId, projectId, cwd, revision, operationId, (save) => this.board.withSnapshot(async () => { guard(); return save() }))
+    })
   }
   prepareRestart() {
     return this.serial(async () => {
@@ -844,6 +878,10 @@ export class CodexService {
         catch { throw new Error(`任务图片无法读取，未发送执行请求：${file.name}`) }
       }
       const gitBaseline = run.gitBaseline ?? await captureGitBaseline(run.cwd)
+      const priorTask = this.board.snapshot().tasks.find((task) => task.id === run.taskId)
+      const earlierExecution = [...this.runs.values()].some((entry) => entry.taskId === run.taskId && entry.id !== id && (entry.turnId || entry.evidenceStart || ['running', 'waiting_approval', 'completed', 'disconnected'].includes(entry.status))) || !!priorTask?.activity.some((entry) => entry.text.startsWith('人工请求启动 Codex，'))
+      const evidence = await this.evidence.beginRound(run.taskId, run.projectId, run.cwd, run.id, earlierExecution).catch(() => ({ start: undefined, error: '启动快照保存失败，本轮历史起点不可用。' }))
+      await this.change(id, (current) => { current.evidenceStart = evidence.start; current.evidenceError = evidence.error })
       const afterLaunch = await this.board.mutate(undefined, (board) => {
         if (connectionFailure) throw connectionFailure
         if (this.closing || this.get(id).status !== 'starting') throw new BoardError(503, 'closed', '服务已关闭或启动已取消，任务消息未发送。')
@@ -980,6 +1018,7 @@ export class CodexService {
       }
       current.updatedAt = Date.now()
       await this.save(current)
+      if (finishedRun) finishedRun = structuredClone(current)
     })
     if (finishedRun) {
       this.connections.delete(id)
@@ -1077,5 +1116,6 @@ export class CodexService {
     }
     this.connections.clear(); this.approvals.clear()
     await Promise.allSettled([...this.jobs]); await this.queue
+    await this.evidence.close()
   }
 }

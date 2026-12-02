@@ -4,8 +4,9 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { AGENT_SCHEMAS, executeAgentTool, type AgentIdentity, type AgentToolName } from './agents.ts'
 import { BoardError, type BoardStore } from './store.ts'
 import type { AttachmentStore } from './attachments.ts'
+import type { TaskEvidenceStore } from './task-evidence.ts'
 
-export async function handleMcp(request: IncomingMessage, response: ServerResponse, body: unknown, store: BoardStore, actor: AgentIdentity, attachments?: AttachmentStore) {
+export async function handleMcp(request: IncomingMessage, response: ServerResponse, body: unknown, store: BoardStore, actor: AgentIdentity, attachments?: AttachmentStore, evidence?: TaskEvidenceStore) {
   const server = new McpServer({ name: 'kanban-local', version: '0.2.0' })
   for (const name of Object.keys(AGENT_SCHEMAS) as AgentToolName[]) {
     server.registerTool(name, {
@@ -14,7 +15,7 @@ export async function handleMcp(request: IncomingMessage, response: ServerRespon
       annotations: { readOnlyHint: ['taskboard_list', 'taskboard_get', 'taskboard_comments', 'taskboard_attachments', 'taskboard_attachment_get'].includes(name), destructiveHint: false, openWorldHint: false },
     }, async (args: unknown) => {
       try {
-        const result = await executeAgentTool(store, actor, name, args, attachments)
+        const result = await executeAgentTool(store, actor, name, args, attachments, evidence)
         return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] }
       } catch (error) {
         return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ error: error instanceof BoardError ? error.code : 'invalid_input', message: error instanceof BoardError ? error.message : '工具输入或台账操作失败；请重新查询后核对。' }) }] }

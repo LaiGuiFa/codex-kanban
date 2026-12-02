@@ -1,5 +1,6 @@
 import type { Status, Urgency } from './data.ts'
 import type { TaskCoordination } from './task-coordination.ts'
+import type { ContentEvidence, EvidenceCheck } from './evidence-types.ts'
 
 export const MAX_SUPERVISOR_PROMPT_SHORTCUTS = 4
 export const MAX_SUPERVISOR_PROMPT_TITLE = 10
@@ -57,6 +58,8 @@ export interface CodeReviewReport {
 export type CodeReviewStatus = 'queued' | 'running' | 'completed' | 'failed'
 
 export interface CodeReviewRun {
+  contentEvidence?: ContentEvidence
+  evidenceCheck?: EvidenceCheck
   id: string
   taskId: string
   projectId: string

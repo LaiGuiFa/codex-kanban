@@ -971,6 +971,42 @@ test('执行与审查自动复用共享决定，零修改的后续轮次仍能�
   } finally { await env.close() }
 })
 
+for (const timing of ['after_review', 'during_supervisor', 'during_review', 'snapshot_failure'] as const) {
+  test(`阶段5：${timing} 内容变化不沿用旧审查通过，主管聊天不能绕过版本核对`, async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'kanban-evidence-review-'))
+    const git = promisify(execFile)
+    await git('git', ['init', '-q', '-b', 'main'], { cwd: repo, windowsHide: true })
+    await writeFile(join(repo, 'sample.txt'), 'before\n')
+    await git('git', ['-c', 'core.hooksPath=/dev/null', 'add', '.'], { cwd: repo, windowsHide: true })
+    await git('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Kanban test', '-c', 'user.email=kanban-test@example.invalid', 'commit', '-qm', 'fixture'], { cwd: repo, windowsHide: true })
+    const env = await setupEnv(async ({ prompt, developerInstructions }) => {
+      if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
+        if (timing === 'during_review') await writeFile(join(repo, 'sample.txt'), 'changed during review\n')
+        return JSON.stringify({ verdict: 'pass', summary: '原报告称通过', findings: [] })
+      }
+      if (prompt.includes('专职代码审查 Agent 已完成审查')) {
+        if (timing !== 'during_supervisor') return JSON.stringify({ reply: '先保留审查', actions: [] })
+        await writeFile(join(repo, 'sample.txt'), 'changed during supervisor\n')
+      }
+      return JSON.stringify({ reply: '建议进入验收', actions: [{ kind: 'move_task', taskId: 'KB-001', to: 'in_acceptance', reason: '引用通过报告' }] })
+    }, { projectPath: repo })
+    try {
+      if (timing === 'snapshot_failure') env.codex.evidence.observe = async () => undefined
+      await env.board.mutate(undefined, (draft) => { draft.tasks[0].status = 'in_review' })
+      await env.supervisor.startCodeReview('KB-001'); await env.supervisor.waitIdle()
+      const review = env.supervisor.listReviews('KB-001')[0]
+      assert.equal(!!review.contentEvidence, timing !== 'snapshot_failure'); assert.equal(review.report?.verdict, 'pass')
+      assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+      if (timing === 'after_review') await writeFile(join(repo, 'sample.txt'), 'changed after review\n')
+      await env.supervisor.chat({ message: '按照刚才的通过报告移入验收', taskId: 'KB-001' }); await env.supervisor.waitIdle()
+      assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+      assert.equal(env.supervisor.listReviews('KB-001')[0].evidenceCheck?.state, timing === 'snapshot_failure' ? 'unavailable' : 'changed')
+      assert.equal(env.supervisor.snapshot().reworkCounts['KB-001'] ?? 0, 0)
+      assert.equal(env.codex.list('KB-001').length, 0)
+    } finally { await env.close(); await rm(repo, { recursive: true, force: true }) }
+  })
+}
+
 test('开启 autoReviewOnInReview 时：执行完成 → 主管推入待审查 → 自动拉起只读审查 → 主管闭环流转', async () => {
   const env = await setupEnv(({ prompt, developerInstructions }) => {
     if (prompt.includes('任务执行已结束')) {

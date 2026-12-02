@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { ChevronDown, Copy, Eye, Play, RefreshCw, ShieldAlert, Square, Terminal } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
 import { selectExecutionRun } from './execution-overview'
+import { EvidenceStatus } from './components/EvidenceStatus'
 import { usePageVisible } from './hooks/usePageVisible'
 import { isSseLive, onServerEvent } from './sse'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
@@ -341,6 +342,7 @@ export function CodexPanel({
       const report = latest.report
       conclusion = [
         `审查结论：${report.verdict === 'pass' ? '通过' : report.verdict === 'needs_evidence' ? '待补充依据（不代表代码返工）' : '需修改'}（审查记录 ${latest.id}）`,
+        latest.contentEvidence && `内容版本 ${latest.contentEvidence.version.slice(0, 12)}；${latest.evidenceCheck?.reason ?? '当前适用性待核对'}。以上为原报告结论，请先核对内容版本。`,
         report.summary,
         ...(report.evidenceRequests ?? []).map((request) => `待补依据：${request}`),
         ...report.findings.map((finding, index) => [
@@ -699,6 +701,8 @@ export function CodexPanel({
           ))}
 
           {current.error && <p className="form-error">{current.error}</p>}
+          {current.evidenceError && <p className="field-caption">{current.evidenceError}</p>}
+          {(current.evidenceStart || current.evidenceEnd) && <details className="evidence-policy"><summary>本轮内容版本依据</summary><EvidenceStatus key={current.id} taskId={task.id} evidence={current.evidenceEnd ?? current.evidenceStart} label={current.evidenceEnd ? '本轮结束内容' : '本轮开始内容（没有可靠结束快照）'} /></details>}
 
           <div className="codex-meta-strip">
             <span><strong>请求</strong> {current.requested.model} · {reasoningEffortLabel(current.requested.reasoningEffort)} · {CODEX_PERMISSIONS[current.requested.permission]}</span>

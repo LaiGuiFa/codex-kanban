@@ -88,6 +88,55 @@ async function prepareBranches(f: Awaited<ReturnType<typeof fixture>>, bind = tr
   if (bind) await f.board.mutate(undefined, (board) => { board.tasks[0].targetBranch = 'main' })
 }
 
+test('阶段5：启动快照采集期间断连，落盘后仍登记无可靠结束，重启不保留假活动轮次', async () => {
+  const f = await fixture()
+  const begin = f.service.evidence.beginRound.bind(f.service.evidence)
+  let entered!: () => void, release!: () => void
+  const started = new Promise<void>((done) => { entered = done })
+  const held = new Promise<void>((done) => { release = done })
+  f.service.evidence.beginRound = async (...args) => { entered(); await held; return begin(...args) }
+  try {
+    await prepareBranches(f)
+    const run = await f.service.start(f.taskId, f.args())
+    await started
+    f.mock.disconnect()
+    await waitFor(f.service, f.taskId, (entry) => entry.status === 'failed')
+    release()
+    await waitFor(f.service, f.taskId, (entry) => !!entry.evidenceError)
+    const round = (await f.service.evidence.summary(f.taskId, 'kanban', f.directory)).rounds.find((entry) => entry.runId === run.id)
+    assert.ok(round?.finishedAt); assert.equal(round.end, undefined)
+    assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+    await f.service.close()
+    const reopened = await CodexService.open(f.directory, f.board, f.mock.connect)
+    try { assert.ok((await reopened.evidence.summary(f.taskId, 'kanban', f.directory)).rounds[0].finishedAt) }
+    finally { await reopened.close() }
+  } finally { release(); await f.close() }
+})
+
+test('阶段5：终态 shard 未挂引用但清单已提交，重启补登记结束且不采恢复时正文', async () => {
+  const f = await fixture()
+  try {
+    const run = await f.service.start(f.taskId, f.args())
+    await waitFor(f.service, f.taskId, (entry) => entry.status === 'completed')
+    await f.service.close()
+    const shardFile = join(f.directory, 'codex-runs', 'runs', `${run.id}.json`)
+    const shard = JSON.parse(await readFile(shardFile, 'utf8'))
+    delete shard.evidenceStart; delete shard.evidenceEnd; delete shard.evidenceError
+    await writeFile(shardFile, JSON.stringify(shard))
+    const roots = await readdir(join(f.directory, 'task-evidence'))
+    const manifestFile = join(f.directory, 'task-evidence', roots[0], 'manifest.json')
+    const manifest = JSON.parse(await readFile(manifestFile, 'utf8'))
+    delete manifest.rounds[0].finishedAt; delete manifest.rounds[0].end
+    await writeFile(manifestFile, JSON.stringify(manifest))
+    const reopened = await CodexService.open(f.directory, f.board, f.mock.connect)
+    try {
+      const round = (await reopened.evidence.summary(f.taskId, 'kanban', f.directory)).rounds[0]
+      assert.ok(round.finishedAt); assert.equal(round.end, undefined); assert.match(round.unavailable!, /缺少当时的结束快照/)
+      assert.equal(reopened.list(f.taskId)[0].status, 'completed')
+    } finally { await reopened.close() }
+  } finally { await f.close() }
+})
+
 test('KB-017：旧 Git 任务需明确绑定，首次及继续执行均拒绝分支不符、分离 HEAD 和已删除分支', async () => {
   const f = await fixture()
   try {

@@ -6,6 +6,8 @@ import { isSseLive, onServerEvent } from './sse'
 import type { Project, Task } from './data'
 import type { CodeReviewRun, ReviewSeverity } from './supervisor-types'
 import { REVIEW_PRIORITY } from './supervisor-types'
+import { EvidenceStatus } from './components/EvidenceStatus'
+import type { EvidenceCheck } from './evidence-types'
 
 export interface ReviewStatusSummary {
   count: number
@@ -13,9 +15,11 @@ export interface ReviewStatusSummary {
   latestVerdict?: 'pass' | 'changes_requested' | 'needs_evidence' | 'failed'
 }
 
+function needsVersionCheck(review: CodeReviewRun) { return (!!review.contentEvidence || !!review.evidenceCheck) && review.evidenceCheck?.state !== 'matching' }
+
 export function summarizeReviews(reviews: CodeReviewRun[]): ReviewStatusSummary {
   const latest = reviews[0]
-  const latestVerdict = !latest ? undefined : latest.status === 'failed' ? 'failed' : latest.status === 'completed' ? (latest.report?.verdict ?? 'changes_requested') : undefined
+  const latestVerdict = !latest ? undefined : latest.status === 'failed' ? 'failed' : latest.status === 'completed' ? (needsVersionCheck(latest) ? 'needs_evidence' : latest.report?.verdict ?? 'changes_requested') : undefined
   return { count: reviews.length, running: reviews.some((entry) => entry.status === 'running'), latestVerdict }
 }
 
@@ -52,6 +56,7 @@ export function ReviewPanel({
   const [error, setError] = useState('')
   const [sseLive, setSseLive] = useState(() => isSseLive())
   const mounted = useRef(true)
+  const localChecks = useRef(new Map<string, EvidenceCheck>())
 
   const endpoint = `/api/tasks/${encodeURIComponent(task.id)}/reviews`
   const current = reviews.find((entry) => entry.id === selectedId) ?? reviews[0]
@@ -61,7 +66,10 @@ export function ReviewPanel({
 
   const reload = async () => {
     const value = await serviceRequest(endpoint) as { reviews: CodeReviewRun[] }
-    if (mounted.current) setReviews(value.reviews)
+    if (mounted.current) setReviews(value.reviews.map((entry) => {
+      const check = entry.contentEvidence && localChecks.current.get(entry.contentEvidence.id)
+      return check && check.checkedAt >= (entry.evidenceCheck?.checkedAt ?? 0) ? { ...entry, evidenceCheck: check } : entry
+    }))
     return value.reviews
   }
 
@@ -155,7 +163,7 @@ export function ReviewPanel({
                 <select aria-label="选择历史审查记录" value={current.id} onChange={(e) => setSelectedId(e.target.value)}>
                   {reviews.map((entry) => (
                     <option key={entry.id} value={entry.id}>
-                      {new Date(entry.createdAt).toLocaleString('zh-CN')} · {entry.status === 'queued' ? '排队中' : entry.status === 'running' ? '审查中' : entry.status === 'failed' ? '审查失败' : entry.report?.verdict === 'pass' ? '审查通过' : entry.report?.verdict === 'needs_evidence' ? '待补充依据' : '需修改'}
+                      {new Date(entry.createdAt).toLocaleString('zh-CN')} · {entry.status === 'queued' ? '排队中' : entry.status === 'running' ? '审查中' : entry.status === 'failed' ? '审查失败' : needsVersionCheck(entry) ? '内容版本待核对' : entry.report?.verdict === 'pass' ? '审查通过' : entry.report?.verdict === 'needs_evidence' ? '待补充依据' : '需修改'}
                     </option>
                   ))}
                 </select>
@@ -166,13 +174,15 @@ export function ReviewPanel({
 
           <div className="review-card">
             <div className="review-card-header">
-              <span className={`review-verdict verdict-${current.status === 'completed' ? (current.report?.verdict ?? 'changes_requested') : current.status}`}>
+              <span className={`review-verdict verdict-${current.status === 'completed' ? (needsVersionCheck(current) ? 'needs_evidence' : current.report?.verdict ?? 'changes_requested') : current.status}`}>
                 {current.status === 'queued' ? (
                   <><FileSearch size={13} />排队中，等待审查名额及 3 分钟间隔</>
                 ) : current.status === 'running' ? (
                   <><Loader2 size={13} className="spin-icon" />只读审查执行中…</>
                 ) : current.status === 'failed' ? (
                   <><ShieldAlert size={13} />审查失败</>
+                ) : needsVersionCheck(current) ? (
+                  <><FileSearch size={13} />内容版本待核对{current.report?.verdict === 'pass' ? '，原报告称通过' : ''}</>
                 ) : current.report?.verdict === 'needs_evidence' ? (
                   <><FileSearch size={13} />待补充依据，保留审查</>
                 ) : current.report?.verdict === 'pass' ? (
@@ -187,6 +197,10 @@ export function ReviewPanel({
             </div>
 
             {current.error && <p className="form-error">{current.error}</p>}
+            <EvidenceStatus key={current.id} taskId={task.id} evidence={current.contentEvidence} observed={current.evidenceCheck} label="审查开始时的内容观察" onCheck={(check) => {
+              if (current.contentEvidence) localChecks.current.set(current.contentEvidence.id, check)
+              setReviews((entries) => entries.map((entry) => entry.id === current.id ? { ...entry, evidenceCheck: check } : entry))
+            }} />
             {current.report && (
               <>
                 <p className="review-summary">{current.report.summary}</p>

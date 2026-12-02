@@ -1,5 +1,6 @@
 import type { GitBaseline } from './git-types.ts'
 import type { Attachment } from './data.ts'
+import type { ContentEvidence } from './evidence-types.ts'
 
 export const CODEX_PERMISSIONS = {
   'read-only': '只读',
@@ -74,6 +75,9 @@ export interface CodexRun {
   earliestStartAt?: number
   queueReason?: string
   gitBaseline?: GitBaseline
+  evidenceStart?: ContentEvidence
+  evidenceEnd?: ContentEvidence
+  evidenceError?: string
 }
 
 export interface CodexQueueSnapshot {

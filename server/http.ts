@@ -115,7 +115,7 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
           return
         }
         if (restarting) throw new BoardError(503, 'restarting', '服务正在重启，请稍候再操作。')
-        await handleMcp(request, response, await readJson(request, 1_000_000), store, actor, options.attachments)
+        await handleMcp(request, response, await readJson(request, 1_000_000), store, actor, options.attachments, options.codex?.evidence)
         return
       }
       if (!url.pathname.startsWith('/api/')) {
@@ -346,6 +346,39 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
             if (Object.keys(await readJson(request, 2000)).length) throw new BoardError(400, 'review_input', '不接受额外参数。')
             json(response, 202, { review: await options.supervisor.startCodeReview(taskId) }); return
           }
+        }
+        throw new BoardError(405, 'method', '请求方法不支持。')
+      }
+      const taskEvidence = /^\/api\/tasks\/([^/]+)\/evidence(?:\/(compare|check|clear))?$/.exec(url.pathname)
+      if (taskEvidence && options.codex?.evidence) {
+        const board = store.snapshot()
+        const task = board.tasks.find((entry) => entry.id === decodeParam(taskEvidence[1]))
+        const project = task && taskProject(task, board.projects)
+        if (!task || !project) throw new BoardError(404, 'task', '任务不存在。')
+        const evidence = options.codex.evidence
+        if (!taskEvidence[2] && request.method === 'GET') {
+          if (url.search) throw new BoardError(400, 'evidence_query', '快照查询参数无效。')
+          json(response, 200, await evidence.summary(task.id, task.projectId, project.path)); return
+        }
+        if (taskEvidence[2] === 'compare' && request.method === 'GET') {
+          const parsed = z.object({ view: z.enum(['initial', 'round']), runId: z.uuid().optional(), path: z.string().min(1).max(4096).optional(), version: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().safeParse(Object.fromEntries(url.searchParams))
+          if (!parsed.success || parsed.data.view === 'round' && !parsed.data.runId || parsed.data.path && !parsed.data.version) throw new BoardError(400, 'evidence_query', '历史差异查询参数无效。')
+          const query = parsed.data
+          json(response, 200, await evidence.compare(task.id, task.projectId, project.path, query.view, query.runId, query.path, query.version)); return
+        }
+        if (taskEvidence[2] === 'check' && request.method === 'GET') {
+          const parsed = z.object({ id: z.uuid() }).strict().safeParse(Object.fromEntries(url.searchParams))
+          if (!parsed.success) throw new BoardError(400, 'evidence_query', '内容版本查询参数无效。')
+          json(response, 200, await evidence.checkId(task.id, task.projectId, project.path, parsed.data.id)); return
+        }
+        if (taskEvidence[2] === 'clear' && request.method === 'POST') {
+          const parsed = z.object({ expectedVersion: z.number().int().positive(), expectedRevision: z.string().regex(/^[a-f0-9]{64}$/), operationId: z.uuid(), confirmed: z.literal(true) }).strict().safeParse(await readJson(request, 2000))
+          if (url.search || !parsed.success) throw new BoardError(400, 'evidence_input', '请明确确认快照清理范围。')
+          if (task.version !== parsed.data.expectedVersion) throw new BoardError(409, 'task_version', '任务已更新，请刷新后重新确认清理。')
+          const reviewGuard = () => {
+            if (options.supervisor?.listReviews(task.id).some((review) => ['queued', 'running'].includes(review.status))) throw new BoardError(409, 'evidence_active', '任务正在排队审查或审查中，暂不能清理快照。')
+          }
+          json(response, 200, await options.codex.clearTaskEvidence(task.id, task.projectId, project.path, parsed.data.expectedRevision, parsed.data.operationId, parsed.data.expectedVersion, reviewGuard)); return
         }
         throw new BoardError(405, 'method', '请求方法不支持。')
       }

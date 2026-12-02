@@ -5,9 +5,11 @@ import { join } from 'node:path'
 import type { z } from 'zod'
 import { BoardError, type BoardStore } from '../store.ts'
 import { samePath, writeJsonAtomic } from '../fs-atomic.ts'
+import { projectGitBranches } from '../git.ts'
 import { CodexRpc, type CodexConnector } from '../codex-rpc.ts'
 import type { CodexService } from '../codex.ts'
 import type { CodexRun } from '../../src/codex-types.ts'
+import type { ContentEvidence } from '../../src/evidence-types.ts'
 import {
   hasTaskId,
   isValidModelId,
@@ -658,6 +660,7 @@ export class SupervisorService {
         expectedStatus: Status
         expectedRunId?: string
         expectedReviewId?: string
+        expectedEvidence?: ContentEvidence
       }
     } | null>,
   ) {
@@ -766,12 +769,18 @@ export class SupervisorService {
       if (this.closing) return
       completed.status = 'running'
       completed.startedAt = completed.updatedAt = Date.now()
+      if (this.codex?.evidence) {
+        const requiresEvidence = task.targetBranch !== undefined || await projectGitBranches(cwd).then((info) => info.state !== 'non_git', () => true)
+        completed.contentEvidence = await this.codex.evidence.observe(task.id, task.projectId, cwd)
+        if (completed.contentEvidence || requiresEvidence) completed.evidenceCheck = { state: 'unavailable', checkedAt: Date.now(), reason: completed.contentEvidence ? '审查尚未结束，内容版本尚未完成核对。' : '本轮 Git 内容快照未建立，审查适用性未知；请排查采集/存储失败后重新审查。' }
+      }
       await this.persist((draft) => {
         Object.assign(draft.reviews.find((entry) => entry.id === reviewId)!, completed)
       }, task.id)
       const latestRun = (this.codex?.list(task.id) ?? [])[0]
       const baseline = this.codex?.taskGitBaseline?.(task.id) ?? latestRun?.gitBaseline
-      const prompt = await buildCodeReviewPrompt(task, cwd, latestRun, baseline, formatCoordinationContext(task, this.board.snapshot()))
+      const evidenceContext = this.codex?.evidence ? await this.codex.evidence.reviewContext(task.id, task.projectId, cwd, latestRun?.id) : undefined
+      const prompt = await buildCodeReviewPrompt(task, cwd, latestRun, baseline, formatCoordinationContext(task, this.board.snapshot()), evidenceContext)
       const result = await this.rpcRunner.runTurn({
         cwd,
         model: completed.model,
@@ -808,6 +817,7 @@ export class SupervisorService {
 
       completed.status = 'completed'
       completed.report = report
+      if (completed.contentEvidence && this.codex?.evidence) completed.evidenceCheck = await this.codex.evidence.check(task.id, task.projectId, cwd, completed.contentEvidence)
       completed.updatedAt = Date.now()
       // 先留存报告，成功后才交给主管闭环；落盘失败不得自动推进卡片。
       completed.reportPath = await writeReviewLog(this.reviewLogDirectory, completed)
@@ -831,7 +841,9 @@ export class SupervisorService {
               ? `任务 ${task.id} 已有更新的代码审查记录，本次旧审查结果已保留但未自动移动卡片，请人工确认后处理。`
               : (currentTask.status !== 'in_review' || currentTask.version !== reviewSnapshot.taskVersion)
                 ? `任务 ${task.id} 在代码审查期间已更新（审查基于版本 v${reviewSnapshot.taskVersion}，当前为版本 v${currentTask.version} / 状态「${statusLabel(currentTask.status)}」），本次审查报告已保留在审查面板但未自动移动卡片，请人工确认后处理。`
-                : undefined
+                : reviewSnapshot.evidenceCheck && reviewSnapshot.evidenceCheck.state !== 'matching'
+                  ? `任务 ${task.id} 的审查内容已变化或无法核对；报告已保留，未据此自动通过或退回返工，请重新核对。`
+                  : undefined
           if (staleReason) {
             await this.pushMessage({
               id: randomUUID(),
@@ -860,6 +872,7 @@ export class SupervisorService {
               expectedVersion: reviewSnapshot.taskVersion,
               expectedStatus: 'in_review' as Status,
               expectedReviewId: reviewSnapshot.id,
+              expectedEvidence: reviewSnapshot.contentEvidence,
             },
           }
         })
@@ -907,9 +920,20 @@ export class SupervisorService {
       expectedStatus: Status
       expectedRunId?: string
       expectedReviewId?: string
+      expectedEvidence?: ContentEvidence
     },
   ): Promise<{ applied: SupervisorAction[]; movedToReviewTaskIds: string[]; staleNotice?: string }> {
     if (!actions.length) return { applied: [], movedToReviewTaskIds: [] }
+    if (guard?.expectedEvidence) {
+      const task = this.board.snapshot().tasks.find((entry) => entry.id === guard.scopedTaskId)
+      const cwd = task && taskProject(task, this.board.snapshot().projects)?.path
+      const check = task && cwd && await this.codex?.evidence?.check(task.id, task.projectId, cwd, guard.expectedEvidence)
+      if (check && guard.expectedReviewId) await this.persist((draft) => {
+        const review = draft.reviews.find((entry) => entry.id === guard.expectedReviewId)
+        if (review) review.evidenceCheck = check
+      }, guard.scopedTaskId)
+      if (!check || check.state !== 'matching') return { applied: [], movedToReviewTaskIds: [], staleNotice: '主管处理期间代码内容已变化或无法核对，原审查结论未用于自动流转，请重新审查。' }
+    }
     const allowedMap = trigger === 'chat'
       ? CHAT_TRANSITIONS
       : trigger === 'run_completed'
@@ -921,6 +945,21 @@ export class SupervisorService {
     const reworkOps: Array<{ taskId: string; op: 'inc' | 'clear' }> = []
     const unchangedTaskIds = new Set<string>()
     let staleNotice: string | undefined
+    const checkedReviews = new Map<string, { id: string; version?: number; cwd: string; matching: boolean }>()
+    for (const action of actions) {
+      if (action.kind !== 'move_task' || checkedReviews.has(action.taskId)) continue
+      const board = this.board.snapshot()
+      const task = board.tasks.find((entry) => entry.id === action.taskId)
+      const review = this.state.reviews.find((entry) => entry.taskId === action.taskId && entry.status === 'completed' && entry.report)
+      if (task?.status !== 'in_review' || !review || !review.contentEvidence && !review.evidenceCheck) continue
+      const cwd = taskProject(task, board.projects)?.path ?? ''
+      const check = review.contentEvidence ? await this.codex?.evidence?.check(task.id, task.projectId, cwd, review.contentEvidence) : review.evidenceCheck
+      checkedReviews.set(task.id, { id: review.id, version: task.version, cwd, matching: check?.state === 'matching' })
+      if (check) await this.persist((draft) => {
+        const stored = draft.reviews.find((entry) => entry.id === review.id)
+        if (stored) stored.evidenceCheck = check
+      }, task.id)
+    }
 
     const updatedBoard = await this.board.mutate(undefined, (draft) => {
       if (guard) {
@@ -948,6 +987,11 @@ export class SupervisorService {
         if (!task) continue
         if (task.version === proposalVersions.get(task.id)) unchangedTaskIds.add(task.id)
         if (action.kind === 'move_task') {
+          const checked = checkedReviews.get(task.id)
+          if (checked && (!checked.matching || checked.version !== task.version || !samePath(taskProject(task, draft.projects)?.path ?? '', checked.cwd) || this.state.reviews.find((entry) => entry.taskId === task.id && entry.status === 'completed' && entry.report)?.id !== checked.id)) {
+            staleNotice = '代码内容已变化、审查记录已更新或无法核对，原报告未用于移卡，请重新审查。'
+            continue
+          }
           // 新排队或失败记录不替代已有结论，过期的通过报告也不能解除证据门禁。
           const report = this.state.reviews.find((review) => review.taskId === task.id && review.status === 'completed' && review.report &&
             (!guard?.expectedReviewId || review.id === guard.expectedReviewId) &&

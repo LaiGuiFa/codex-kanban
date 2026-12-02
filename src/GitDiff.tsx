@@ -5,6 +5,7 @@ import type { Project } from './data'
 import type { GitFileBaselineStatus, GitMode, GitOverview, GitPatch, GitStat } from './git-types'
 import { parseUnifiedDiff, type DiffFeedback } from './diff-feedback'
 import { loadUiPreferences, saveUiPreferences } from './ui-preferences'
+import { EvidenceDiff } from './components/EvidenceDiff'
 
 const modes: { id: GitMode; label: string }[] = [{ id: 'unstaged', label: '未暂存' }, { id: 'staged', label: '已暂存' }, { id: 'untracked', label: '未跟踪' }]
 const baselineLabels: Record<GitFileBaselineStatus, string> = {
@@ -14,7 +15,7 @@ const baselineLabels: Record<GitFileBaselineStatus, string> = {
 }
 function statText(stat?: GitStat) { return !stat ? '' : stat.added === null ? '二进制' : `+${stat.added} −${stat.deleted}` }
 
-export function GitDiff({ project, taskId, onAddFeedback, onRefreshFeedback, feedbackEditor }: { project: Project; taskId: string; onAddFeedback?: (item: DiffFeedback) => void; onRefreshFeedback?: () => void; feedbackEditor?: ReactNode }) {
+export function GitDiff({ project, taskId, taskVersion, onAddFeedback, onRefreshFeedback, feedbackEditor }: { project: Project; taskId: string; taskVersion?: number; onAddFeedback?: (item: DiffFeedback) => void; onRefreshFeedback?: () => void; feedbackEditor?: ReactNode }) {
   const [initialPrefs] = useState(loadUiPreferences)
   const [board, setBoard] = useState<GitOverview>()
   const [mode, setMode] = useState<GitMode>(initialPrefs.gitDiffMode)
@@ -25,6 +26,7 @@ export function GitDiff({ project, taskId, onAddFeedback, onRefreshFeedback, fee
   const [patchError, setPatchError] = useState('')
   const [busy, setBusy] = useState(false)
   const [refresh, setRefresh] = useState(0)
+  const [view, setView] = useState<'workspace' | 'initial' | 'round'>('workspace')
   const generation = useRef(0)
   const feedbackRefreshRef = useRef(onRefreshFeedback)
   feedbackRefreshRef.current = onRefreshFeedback
@@ -34,13 +36,14 @@ export function GitDiff({ project, taskId, onAddFeedback, onRefreshFeedback, fee
     saveUiPreferences({ gitDiffMode: mode, gitDiffTaskOnly: taskOnly })
   }, [mode, taskOnly])
   useEffect(() => {
+    if (view !== 'workspace') return
     let active = true
     generation.current++
     feedbackRefreshRef.current?.()
     setBusy(true); setError(''); setBoard(undefined); setPath(''); setPatch(undefined); setPatchError('')
     serviceRequest(endpoint).then((value: GitOverview) => { if (active) setBoard(value) }).catch((error) => { if (active) setError(error instanceof Error ? error.message : '读取失败。') }).finally(() => { if (active) setBusy(false) })
     return () => { active = false; generation.current++ }
-  }, [endpoint, project.path, refresh])
+  }, [endpoint, project.path, refresh, view])
   const scopedFiles = board?.baseline && taskOnly
     ? board.files.filter((file) => file.baselineStatus !== 'preexisting')
     : (board?.files ?? [])
@@ -52,8 +55,11 @@ export function GitDiff({ project, taskId, onAddFeedback, onRefreshFeedback, fee
     try { const value = await serviceRequest(`${endpoint}&mode=${mode}&path=${encodeURIComponent(next)}`) as GitPatch; if (request === generation.current) setPatch(value) }
     catch (error) { if (request === generation.current) setPatchError(error instanceof Error ? error.message : '读取失败。') }
   }
+  const views = <div className="git-tabs evidence-views" role="group" aria-label="内容比较范围">{([{ id: 'workspace', label: '当前工作区' }, { id: 'initial', label: '相对任务初始' }, { id: 'round', label: '所选执行轮次' }] as const).map((item) => <button type="button" key={item.id} aria-pressed={view === item.id} onClick={() => { generation.current++; setView(item.id) }}>{item.label}</button>)}</div>
+  if (view !== 'workspace') return <div className="modal-body git-view">{feedbackEditor}{views}<EvidenceDiff taskId={taskId} taskVersion={taskVersion} projectPath={project.path} view={view} /></div>
   return <div className="modal-body git-view">
     {feedbackEditor}
+    {views}
     <div className="git-heading"><div><h3><FileDiff size={17} />{project.name}</h3><p>项目工作区差异 · 只读</p></div><button className="button secondary" disabled={busy} onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={14} />刷新差异</button></div>
     {board?.baseline ? (
       <div className="git-baseline-bar" role="status">

@@ -245,7 +245,7 @@ export function TaskDetail({
           ? { text: String(reviewSummary.count), tone: 'neutral' }
           : null
 
-  const renderDiff = () => project && <GitDiff project={project} taskId={task.id} feedbackEditor={feedbackEditor} onRefreshFeedback={refreshFeedback} onAddFeedback={(item) => {
+  const renderDiff = () => project && <GitDiff project={project} taskId={task.id} taskVersion={task.version} feedbackEditor={feedbackEditor} onRefreshFeedback={refreshFeedback} onAddFeedback={(item) => {
     if (busyRef.current) return
     if (feedbackRef.current.length >= MAX_DIFF_FEEDBACK) { setFeedbackError('最多保留 20 条意见，请先保存或删除。'); return }
     setDiffFeedback((items) => [...items, item]); setFeedbackError('')

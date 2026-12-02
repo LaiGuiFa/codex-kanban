@@ -92,6 +92,16 @@ export class BoardStore {
 
   snapshot(): BoardData { return structuredClone(this.data) }
 
+  // 外部证据清理须与台账修改串行，持锁期间只读快照，不提交或增加台账版本。
+  withSnapshot<T>(action: (snapshot: BoardData) => Promise<T>): Promise<T> {
+    const result = this.queue.then(() => {
+      if (this.closed) throw new BoardError(503, 'closed', '台账服务已关闭。')
+      return action(this.snapshot())
+    })
+    this.queue = result.catch(() => undefined)
+    return result
+  }
+
   // 版本检查与修改放在同一个串行队列，先落盘成功，再替换内存快照。
   mutate(expectedRevision: number | undefined, update: (draft: BoardData) => void | false, operationId?: string, options: { allowInProgressOverflow?: boolean } = {}): Promise<BoardData> {
     const result = this.queue.then(async () => {
