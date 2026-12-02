@@ -17,6 +17,7 @@ import { usePageVisible } from './usePageVisible'
 import { isSseLive, onServerEvent, setServerEventsEnabled } from '../sse'
 import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
 import type { SupervisorState } from '../supervisor-types'
+import type { TaskCoordination } from '../task-coordination'
 
 export interface ToastMessage {
   text: string
@@ -346,6 +347,11 @@ export function useBoardWorkspace(options: {
     )
   }
 
+  const saveCoordination = (id: string, coordination: TaskCoordination, expectedVersion: number): Promise<boolean> => runMutation(
+    (operationId) => taskActionRequest(`/api/tasks/${encodeURIComponent(id)}/coordination`, { expectedVersion, operationId, coordination }),
+    '交接信息已保存，相关任务将复用最新决定',
+  )
+
   const saveTask = async (editingTask: Task | undefined, draft: TaskDraft, status: Status) => {
     const current = dataRef.current
     if (!current.projects.some((p) => p.id === draft.projectId)) return false
@@ -536,6 +542,7 @@ export function useBoardWorkspace(options: {
     decideTask,
     toggleChecklist,
     addComment,
+    saveCoordination,
     saveTask,
     trashTask,
     restoreTask,

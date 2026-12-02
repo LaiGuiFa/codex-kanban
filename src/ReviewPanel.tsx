@@ -10,7 +10,7 @@ import { REVIEW_PRIORITY } from './supervisor-types'
 export interface ReviewStatusSummary {
   count: number
   running: boolean
-  latestVerdict?: 'pass' | 'changes_requested' | 'failed'
+  latestVerdict?: 'pass' | 'changes_requested' | 'needs_evidence' | 'failed'
 }
 
 const SEVERITY_LABELS: Record<ReviewSeverity, string> = {
@@ -157,7 +157,7 @@ export function ReviewPanel({
                 <select aria-label="选择历史审查记录" value={current.id} onChange={(e) => setSelectedId(e.target.value)}>
                   {reviews.map((entry) => (
                     <option key={entry.id} value={entry.id}>
-                      {new Date(entry.createdAt).toLocaleString('zh-CN')} · {entry.status === 'queued' ? '排队中' : entry.status === 'running' ? '审查中' : entry.status === 'failed' ? '审查失败' : entry.report?.verdict === 'pass' ? '审查通过' : '需修改'}
+                      {new Date(entry.createdAt).toLocaleString('zh-CN')} · {entry.status === 'queued' ? '排队中' : entry.status === 'running' ? '审查中' : entry.status === 'failed' ? '审查失败' : entry.report?.verdict === 'pass' ? '审查通过' : entry.report?.verdict === 'needs_evidence' ? '待补充依据' : '需修改'}
                     </option>
                   ))}
                 </select>
@@ -175,6 +175,8 @@ export function ReviewPanel({
                   <><Loader2 size={13} className="spin-icon" />只读审查执行中…</>
                 ) : current.status === 'failed' ? (
                   <><ShieldAlert size={13} />审查失败</>
+                ) : current.report?.verdict === 'needs_evidence' ? (
+                  <><FileSearch size={13} />待补充依据，保留审查</>
                 ) : current.report?.verdict === 'pass' ? (
                   <><CheckCircle2 size={13} />审查通过</>
                 ) : (
@@ -190,6 +192,8 @@ export function ReviewPanel({
             {current.report && (
               <>
                 <p className="review-summary">{current.report.summary}</p>
+                {current.report.verdict === 'needs_evidence' && <p className="review-notes">尚不能判定审查通过，也没有据此要求代码返工；请补充以下具体依据后重新审查。</p>}
+                {!!current.report.evidenceRequests?.length && <ul className="review-notes">{current.report.evidenceRequests.map((request, index) => <li key={index}>{request}</li>)}</ul>}
                 {current.report.findings.length > 0 && (
                   <ul className="review-findings">
                     {current.report.findings.map((finding, idx) => (

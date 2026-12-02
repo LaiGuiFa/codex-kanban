@@ -70,6 +70,7 @@
 .review-card-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .review-verdict { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 12px; }
 .review-verdict.verdict-pass { background: #e6f5ec; color: #1e6b48; }
+.review-verdict.verdict-needs_evidence { background: #fff4d9; color: #855e13; }
 .review-verdict.verdict-changes_requested, .review-verdict.verdict-failed { background: #fceee9; color: #a74d35; }
 .review-verdict.verdict-running { background: #eaf3fb; color: #366996; }
 .review-meta { color: #7e8e84; font-size: 11.5px; }

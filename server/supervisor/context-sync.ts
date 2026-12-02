@@ -13,6 +13,7 @@ import {
   statusLabel,
 } from './schemas.ts'
 import { safeGitSummary } from './prompts.ts'
+import { coordinationContext } from '../../src/task-coordination.ts'
 
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9._-]+$/
 const shortSha256 = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 8)
@@ -96,6 +97,7 @@ export class SupervisorContextSync {
         status: task.status,
         statusLabel: statusLabel(task.status),
         urgency: task.urgency,
+        coordination: task.coordination,
         modelId: task.modelId,
         version: task.version ?? 1,
         checklistDone: checked,
@@ -118,6 +120,7 @@ export class SupervisorContextSync {
         modelId: task.modelId,
         version: task.version ?? 1,
         description: task.description,
+        coordinationContext: coordinationContext(task, board),
         checklist: task.checklist.map((item) => ({ text: item.text, checked: item.checked })),
         recentActivity: task.activity.slice(-12).map((ev) => ({
           kind: ev.kind,
@@ -143,6 +146,8 @@ export class SupervisorContextSync {
           report: review.report ? {
             verdict: review.report.verdict,
             summary: review.report.summary.slice(0, 2000),
+            evidenceRequests: review.report.evidenceRequests,
+            limitations: review.report.limitations,
             findings: review.report.findings.slice(0, 30).map((item) => ({
               severity: item.severity,
               ...(item.file ? { file: item.file } : {}),

@@ -839,6 +839,11 @@ export function SupervisorDrawer({
                               </div>
                             )}
 
+                            {proposal.coordination && <div className="proposal-desc-wrap">
+                              <span className="proposal-desc-label">交接信息（采纳后保存，不会启动执行）</span>
+                              <pre className="proposal-desc">{JSON.stringify(proposal.coordination, null, 2)}</pre>
+                            </div>}
+
                             {proposal.kind === 'create_task' && (
                               <div className="proposal-meta">
                                 <span className="proposal-meta-pill">

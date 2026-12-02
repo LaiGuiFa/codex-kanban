@@ -1,4 +1,5 @@
 import type { Status, Urgency } from './data.ts'
+import type { TaskCoordination } from './task-coordination.ts'
 
 export const MAX_SUPERVISOR_PROMPT_SHORTCUTS = 4
 export const MAX_SUPERVISOR_PROMPT_TITLE = 10
@@ -45,11 +46,12 @@ export interface CodeReviewFinding {
 }
 
 export interface CodeReviewReport {
-  verdict: 'pass' | 'changes_requested'
+  verdict: 'pass' | 'changes_requested' | 'needs_evidence'
   summary: string
   findings: CodeReviewFinding[]
   verificationNotes?: string
   limitations?: string
+  evidenceRequests?: string[]
 }
 
 export type CodeReviewStatus = 'queued' | 'running' | 'completed' | 'failed'
@@ -79,6 +81,8 @@ export type SupervisorProposalKind = 'optimize_task' | 'create_task'
 export type SupervisorProposalStatus = 'pending' | 'applied' | 'dismissed'
 
 export interface SupervisorProposal {
+  coordination?: TaskCoordination
+  coordinationTaskVersion?: number
   id: string
   kind: SupervisorProposalKind
   status: SupervisorProposalStatus

@@ -17,7 +17,8 @@ export async function writeReviewLog(directory: string, review: CodeReviewRun): 
     `任务版本：${review.taskVersion}`, `项目目录：${review.cwd}`,
     `开始时间：${date.toISOString()}`, `结束时间：${new Date(review.updatedAt).toISOString()}`,
     `模型：${review.effectiveModel ?? review.model}`, `会话：${review.threadId ?? '未建立或未取得会话 ID'}`,
-    `状态：${review.status === 'failed' ? '审查失败，不能视为通过' : report?.verdict === 'pass' ? '静态审查未发现可报告问题（不代表人工验收通过）' : '发现问题或证据不足，需要处理'}`, '',
+    `状态：${review.status === 'failed' ? '审查失败，不能视为通过' : report?.verdict === 'pass' ? '静态审查未发现可报告问题（不代表人工验收通过）' : report?.verdict === 'needs_evidence' ? '待补充依据，保留审查，不计代码返工' : '发现代码问题，需要修改'}`, '',
+    ...(report?.evidenceRequests ?? []).map((request) => `待补依据：${request}`), '',
   ]
   if (review.error) lines.push(`失败原因：${review.error}`, '')
   if (report) {

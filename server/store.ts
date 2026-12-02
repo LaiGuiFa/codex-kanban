@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createDemoBoard, isTaskProjectLocked, MAX_IN_PROGRESS_TASKS, pickProjectFields, taskProject, validateBoard, type BoardData } from '../src/data.ts'
 import { writeJsonAtomic } from './fs-atomic.ts'
 import { assertTaskBranch } from './git.ts'
+import { validateCoordinationGraph } from '../src/task-coordination.ts'
 
 export const HUMAN_BOARD_REQUEST_LIMIT = 5_000_000
 const HUMAN_SAVE_ENVELOPE_RESERVE = 64
@@ -111,6 +112,25 @@ export class BoardStore {
       const draftAllProjects = [...draft.projects, ...(draft.trashedProjects ?? [])]
       for (const task of [...draft.tasks, ...(draft.trashedTasks ?? [])]) {
         const previous = previousById.get(task.id)
+        // 旧客户端保存任务时省略新字段，不应清除已有确认和交接。
+        if (previous?.coordination && task.coordination === undefined) task.coordination = structuredClone(previous.coordination)
+        for (const dep of task.coordination?.dependencies ?? []) {
+          if (!draft.tasks.some((entry) => entry.id === dep.taskId) && !previous?.coordination?.dependencies?.some((entry) => entry.taskId === dep.taskId)) {
+            throw new BoardError(400, 'task_dependency', `前置任务 ${dep.taskId} 不存在或已移入垃圾箱。`)
+          }
+        }
+        if (previous?.coordination?.handoff?.ready && task.coordination?.handoff?.ready &&
+          (previous.title !== task.title || previous.description !== task.description || previous.targetBranch !== task.targetBranch ||
+            JSON.stringify(previous.attachments ?? []) !== JSON.stringify(task.attachments ?? []) ||
+            previous.coordination.group !== task.coordination.group ||
+            JSON.stringify(previous.coordination.dependencies ?? []) !== JSON.stringify(task.coordination.dependencies ?? []) ||
+            JSON.stringify(previous.coordination.decisions ?? []) !== JSON.stringify(task.coordination.decisions ?? []) ||
+            JSON.stringify(previous.checklist.map((item) => item.text)) !== JSON.stringify(task.checklist.map((item) => item.text)) ||
+            previous.status === 'done' && task.status !== 'done' ||
+            ['in_review', 'in_acceptance'].includes(previous.status) && task.status === 'todo')) {
+          task.coordination.handoff.ready = false
+          task.activity.push({ id: randomUUID(), kind: 'comment', text: '需求、依赖或决定变更，或任务重新打开、审查退回，原交接已失效；请核对后重新确认交接就绪。', createdAt: Date.now() })
+        }
         if (previous?.targetBranch !== undefined && previous.targetBranch !== task.targetBranch && isTaskProjectLocked(previous)) {
           throw new BoardError(409, 'task_branch_locked', '已开始任务的目标分支已锁定，不能修改或清除。请人工切换到绑定分支；需使用其他分支时请另建任务。')
         }
@@ -135,6 +155,8 @@ export class BoardStore {
           await assertTaskBranch(path, task.targetBranch, false)
         }
       }
+      try { validateCoordinationGraph([...draft.tasks, ...(draft.trashedTasks ?? [])]) }
+      catch (error) { throw new BoardError(400, 'task_dependency', error instanceof Error ? error.message : '任务依赖无效。') }
       const next = validateBoard(draft)
       next.revision = this.data.revision! + 1
       next.operations = [...(this.data.operations ?? []), ...(operationId ? [operationId] : [])].slice(-100)

@@ -68,6 +68,31 @@ test('所有敏感 JSON GET 默认要求 CSRF，合法认证仍进入对应接�
   } finally { await env.close() }
 })
 
+test('交接接口仅人工会话可写，校验 CSRF、版本和幂等；保存不流转任务', async () => {
+  const env = await startTestServer()
+  try {
+    const task = env.store.snapshot().tasks[0]
+    const path = `${env.origin}/api/tasks/${task.id}/coordination`
+    const payload = { expectedVersion: task.version, operationId: randomUUID(), coordination: { group: '关联迁移', decisions: [
+      { id: 'C4', topic: '字段', conclusion: '仅传 vtPatno', status: 'confirmed' },
+    ] } }
+    const body = JSON.stringify(payload)
+    assert.equal((await fetch(path, { method: 'POST', headers: { Origin: env.origin, 'Content-Type': 'application/json' }, body })).status, 401)
+    assert.equal((await fetch(path, { method: 'POST', headers: { Origin: env.origin, Cookie: env.cookie, 'Content-Type': 'application/json' }, body })).status, 403)
+    assert.equal((await fetch(path, { method: 'POST', headers: { Origin: env.origin, Authorization: `Bearer ${env.agentToken}`, 'Content-Type': 'application/json' }, body })).status, 403)
+    assert.equal((await fetch(path, { method: 'POST', headers: env.headers, body })).status, 200)
+    const saved = env.store.snapshot()
+    assert.equal(saved.tasks[0].status, task.status)
+    assert.deepEqual(saved.tasks[0].coordination, payload.coordination)
+    assert.equal((await fetch(path, { method: 'POST', headers: env.headers, body })).status, 200)
+    assert.deepEqual(env.store.snapshot(), saved)
+    assert.equal((await fetch(path, { method: 'POST', headers: env.headers, body: JSON.stringify({ ...payload, operationId: randomUUID() }) })).status, 409)
+    const invalid = { expectedVersion: saved.tasks[0].version, operationId: randomUUID(), coordination: { dependencies: [{ taskId: task.id, readyWhen: 'handoff', requirement: '错误自身依赖' }] } }
+    assert.equal((await fetch(path, { method: 'POST', headers: env.headers, body: JSON.stringify(invalid) })).status, 400)
+    assert.deepEqual(env.store.snapshot(), saved)
+  } finally { await env.close() }
+})
+
 test('整板 PUT 不能绕过审查/验收，覆盖活跃任务及垃圾箱的同 ID 流转', async () => {
   const env = await startTestServer()
   try {

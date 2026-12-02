@@ -15,6 +15,7 @@ import { OneTimeKeyStore } from './one-time-key.ts'
 import {
   assertOrdinaryTaskMove,
   handleAddComment,
+  handleUpdateCoordination,
   handleRestoreTask,
   handleTaskTransition,
   handleToggleChecklist,
@@ -412,13 +413,15 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         const board = await handleToggleChecklist({ store, codex: options.codex, supervisor: options.supervisor }, decodeParam(taskChecklistToggle[1]), decodeParam(taskChecklistToggle[2]), await readJson(request, 2_000))
         json(response, 200, board); return
       }
-      const taskAction = /^\/api\/tasks\/([^/]+)\/(comments|transition|trash|restore)$/.exec(url.pathname)
+      const taskAction = /^\/api\/tasks\/([^/]+)\/(comments|coordination|transition|trash|restore)$/.exec(url.pathname)
       if (taskAction) {
         if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
         const taskId = decodeParam(taskAction[1])
         const ctx = { store, codex: options.codex, supervisor: options.supervisor }
-        const body = await readJson(request, 20_000)
-        const board = taskAction[2] === 'comments'
+        const body = await readJson(request, taskAction[2] === 'coordination' ? 300_000 : 20_000)
+        const board = taskAction[2] === 'coordination'
+          ? await handleUpdateCoordination(ctx, taskId, body)
+          : taskAction[2] === 'comments'
           ? await handleAddComment(ctx, taskId, body)
           : taskAction[2] === 'transition'
             ? await handleTaskTransition(ctx, taskId, body)

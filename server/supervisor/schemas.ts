@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { validCoordination, type TaskCoordination } from '../../src/task-coordination.ts'
 import {
   isValidModelId,
   MAX_CHECKLIST_ITEMS,
@@ -75,6 +76,7 @@ export const supervisorTurnResponseSchema = z.object({
   proposals: z.array(z.discriminatedUnion('kind', [
     z.object({
       kind: z.literal('optimize_task'),
+      coordination: z.custom<TaskCoordination>(validCoordination).optional(),
       taskId: z.string().trim().min(1).max(100),
       summary: z.string().trim().min(1).max(500),
       title: z.string().trim().min(1).max(100).optional(),
@@ -83,6 +85,7 @@ export const supervisorTurnResponseSchema = z.object({
     }),
     z.object({
       kind: z.literal('create_task'),
+      coordination: z.custom<TaskCoordination>(validCoordination).optional(),
       projectId: z.string().trim().min(1).max(100),
       summary: z.string().trim().min(1).max(500),
       title: z.string().trim().min(1).max(100),
@@ -110,7 +113,8 @@ export const reviewFindingSchema = z.object({
 })
 
 export const codeReviewReportSchema = z.object({
-  verdict: z.enum(['pass', 'changes_requested']),
+  verdict: z.enum(['pass', 'changes_requested', 'needs_evidence']),
+  evidenceRequests: z.array(z.string().trim().min(1).max(2000)).max(10).optional(),
   summary: z.string().trim().min(1).max(4000),
   findings: z.array(reviewFindingSchema).max(50).default([]),
   verificationNotes: z.string().trim().max(4000).optional(),

@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
 import { samePath, writeJsonAtomic } from './fs-atomic.ts'
+import { coordinationContext, withCoordinationContext } from '../src/task-coordination.ts'
 import { assertTaskBranch, captureGitBaseline } from './git.ts'
 import type { AttachmentStore } from './attachments.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
@@ -37,7 +38,7 @@ const storedRunSchema = z.object({
   imageAttachments: z.array(z.object({ id: z.uuid(), name: z.string(), size: z.number().int().nonnegative(), mimeType: z.string().startsWith('image/'), createdAt: z.number() })).optional(),
   status: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'completed', 'failed', 'interrupted', 'disconnected']), priorTurnIds: z.array(z.string()).optional(), threadId: z.string().optional(), turnId: z.string().optional(),
 }).passthrough()
-type StoredRun = CodexRun & { fingerprint: string; priorTurnIds?: string[]; queuedArgs?: CodexStart }
+type StoredRun = CodexRun & { fingerprint: string; priorTurnIds?: string[]; queuedArgs?: CodexStart; basePrompt?: string }
 interface SlotCooldown { id: string; taskId: string; cwd: string; exitedAt: number; readyAt: number }
 
 export class CodexService {
@@ -45,6 +46,7 @@ export class CodexService {
   private cooldowns: SlotCooldown[] = []
   private startInterval?: { runId: string; readyAt?: number }
   private launchRollbacks = new Set<string>()
+  private queuedCoordinationVersions = new Map<string, number>()
   private startingTasks = new Map<string, string>()
   private connections = new Map<string, CodexConnection>()
   private approvals = new Map<string, { runId: string; rpcId: number | string; method: string }>()
@@ -95,7 +97,7 @@ export class CodexService {
 
   private notifyRunFinished(run: StoredRun) {
     if (!this.onRunFinished) return
-    const { fingerprint: _, priorTurnIds: __, queuedArgs: ___, ...publicRun } = structuredClone(run)
+    const { fingerprint: _, priorTurnIds: __, queuedArgs: ___, basePrompt: ____, ...publicRun } = structuredClone(run)
     try { this.onRunFinished(publicRun) }
     catch (error) { console.error('Codex 完成回调执行失败：', messageText(error)) }
   }
@@ -218,6 +220,7 @@ export class CodexService {
   private async save(run: StoredRun) {
     await this.writeShard(run)
     this.runs.set(run.id, run)
+    if (run.status !== 'queued') this.queuedCoordinationVersions.delete(run.id)
     await this.pruneExcessRuns(run.id)
     this.emitChanged({ taskId: run.taskId, runId: run.id, status: run.status })
   }
@@ -281,8 +284,20 @@ export class CodexService {
     return { canStart: true }
   }
 
+  private evaluateTaskSlot(board: BoardData, task: Task | undefined, cwd: string, permission: CodexStart['permission'], now = Date.now()): { canStart: boolean; reason?: string; earliestStartAt?: number } {
+    if (task) {
+      const blockers = coordinationContext(task, board).startBlockers
+      if (blockers.length) return { canStart: false, reason: blockers.join('；') }
+    }
+    // 同一检出目录的写入串行；独立目录与只读任务仍可使用全局并发名额。
+    const writer = permission !== 'read-only' && [...this.runs.values()].find((run) =>
+      run.taskId !== task?.id && active(run) && run.requested.permission !== 'read-only' && samePath(run.cwd, cwd))
+    if (writer) return { canStart: false, reason: `同目录任务 ${writer.taskId} 正在写入或结果未知，等待其结束，避免共享文件相互干扰` }
+    return this.evaluateSlot(board, task?.status === 'in_progress', now)
+  }
+
   private toPublicRun(run: StoredRun, queueMeta?: Map<string, { position: number; earliestStartAt?: number; reason: string }>): CodexRun {
-    const { fingerprint: _, priorTurnIds: __, queuedArgs: ___, ...publicRun } = structuredClone(run)
+    const { fingerprint: _, priorTurnIds: __, queuedArgs: ___, basePrompt: ____, ...publicRun } = structuredClone(run)
     if (publicRun.status === 'queued') {
       const meta = queueMeta?.get(publicRun.id)
       if (meta) {
@@ -300,7 +315,7 @@ export class CodexService {
     const map = new Map<string, { position: number; earliestStartAt?: number; reason: string }>()
     queued.forEach((run, index) => {
       const task = board.tasks.find((entry) => entry.id === run.taskId)
-      const evaluated = this.evaluateSlot(board, task?.status === 'in_progress', now)
+      const evaluated = this.evaluateTaskSlot(board, task, run.cwd, run.requested.permission, now)
       map.set(run.id, {
         position: index + 1,
         earliestStartAt: evaluated.earliestStartAt,
@@ -344,6 +359,17 @@ export class CodexService {
 
   private handleBoardMutated(previous: BoardData, next: BoardData) {
     if (this.closing) return
+    for (const run of this.queuedRunsSorted()) {
+      const before = previous.tasks.find((task) => task.id === run.taskId)
+      const after = next.tasks.find((task) => task.id === run.taskId)
+      if (!before || !after || before.version === after.version) continue
+      const scope = (task: Task) => JSON.stringify({ ...task, version: 0, updatedAt: 0, activity: [], coordination: undefined })
+      // 只沿用原执行范围内的协调更新；正文、附件、状态等变化仍取消排队。
+      if (before.version === (this.queuedCoordinationVersions.get(run.id) ?? run.taskVersion) &&
+        JSON.stringify(before.coordination) !== JSON.stringify(after.coordination) && scope(before) === scope(after)) {
+        this.queuedCoordinationVersions.set(run.id, after.version!)
+      } else this.queuedCoordinationVersions.delete(run.id)
+    }
     const now = Date.now()
     const occupied = this.occupiedTaskIds(previous)
     const wasFull = occupied.size + this.pruneCooldowns(now).filter((entry) => !occupied.has(entry.taskId)).length >= this.maxConcurrent
@@ -368,7 +394,7 @@ export class CodexService {
         }
       }
     }
-    if (exited) {
+    if (exited || this.queuedRunsSorted().length > 0) {
       this.emitChanged({})
       this.scheduleDispatch()
     }
@@ -383,7 +409,7 @@ export class CodexService {
     const board = this.board.snapshot()
     const canStartAny = queued.some((run) => {
       const task = board.tasks.find((entry) => entry.id === run.taskId)
-      return !task || !['todo', 'in_progress'].includes(task.status) || task.version !== run.taskVersion || this.evaluateSlot(board, task.status === 'in_progress', now).canStart
+      return !task || !['todo', 'in_progress'].includes(task.status) || task.version !== (this.queuedCoordinationVersions.get(run.id) ?? run.taskVersion) || this.evaluateTaskSlot(board, task, run.cwd, run.requested.permission, now).canStart
     })
     if (canStartAny) {
       this.track(this.dispatchQueue())
@@ -391,7 +417,7 @@ export class CodexService {
     }
     const deadlines = queued.flatMap((run) => {
       const task = board.tasks.find((entry) => entry.id === run.taskId)
-      const readyAt = this.evaluateSlot(board, task?.status === 'in_progress', now).earliestStartAt
+      const readyAt = this.evaluateTaskSlot(board, task, run.cwd, run.requested.permission, now).earliestStartAt
       return readyAt === undefined ? [] : [readyAt]
     })
     if (deadlines.length > 0) {
@@ -416,7 +442,7 @@ export class CodexService {
         if (!current || current.status !== 'queued') continue
         const board = this.board.snapshot()
         const task = board.tasks.find((entry) => entry.id === current.taskId)
-        if (!task || !['todo', 'in_progress'].includes(task.status) || task.version !== current.taskVersion || !current.queuedArgs) {
+        if (!task || !['todo', 'in_progress'].includes(task.status) || task.version !== (this.queuedCoordinationVersions.get(current.id) ?? current.taskVersion) || !current.queuedArgs) {
           const failed = structuredClone(current)
           failed.status = 'failed'
           failed.error = '排队期间任务状态或需求已变化，已取消自动启动，请刷新确认后重新启动。'
@@ -426,14 +452,16 @@ export class CodexService {
           await this.save(failed)
           continue
         }
-        const evaluated = this.evaluateSlot(board, task.status === 'in_progress', Date.now())
+        const evaluated = this.evaluateTaskSlot(board, task, current.cwd, current.requested.permission)
         if (!evaluated.canStart) continue
         const starting = structuredClone(current)
         const args = starting.queuedArgs!
+        starting.taskVersion = task.version!
+        args.expectedVersion = task.version!
         delete starting.queuedArgs
         starting.status = 'starting'
         starting.updatedAt = Date.now()
-        this.event(starting, '全局执行名额与启动间隔条件已满足，开始启动 Codex 执行。')
+        this.event(starting, '任务依赖、同目录写入及全局执行条件已满足，开始已获人工授权的本轮执行。')
         await this.save(starting)
         this.reserveStartInterval(starting.id, task.status === 'in_progress')
         this.track(this.launch(starting.id, args))
@@ -564,7 +592,7 @@ export class CodexService {
   private async buildInitialPrompt(
     task: Task,
     cwd: string,
-    options: { includeComments?: boolean; includeTextAttachments?: boolean } = {},
+    options: { includeComments?: boolean; includeTextAttachments?: boolean; includeCoordination?: boolean } = {},
   ): Promise<CodexPromptPreview> {
     const parts: string[] = [
       `请处理 Kanban 任务 ${task.id}：${task.title}`,
@@ -574,7 +602,6 @@ export class CodexService {
       '\n验收条件：',
       ...task.checklist.map((item, index) => `${index + 1}. ${item.text}`),
     ]
-
     let includedComments = 0
     if (options.includeComments) {
       const humanComments = task.activity
@@ -641,6 +668,7 @@ export class CodexService {
     }
 
     parts.push('\n执行边界：仅围绕当前任务需求与验收条件开展工作，遵守所在项目自身的代码规范与约定。不要修改看板的原始需求、验收条件或执行权限，不要代替人工审查/验收或将任务标记为已完成。未经用户明确说明，不要执行 Git 提交、推送等操作。完成后简要说明改动内容、验证结果与剩余问题。')
+    parts.push('协作要求：先查现有源码与调用链，复用已确认规则。待确认问题须说明受影响的具体步骤、已查依据、负责人和解除条件；局部问题不扩大为整卡阻塞，继续完成不受影响且已授权的部分。除任务明确要求外，不新增契约文档、ZIP、哈希或前后快照；使用看板已有执行记录和 Git 差异交付。共享文件变化时定向核对实际影响，不因无关变化要求人工证明整个目录稳定。')
 
     if (task.attachments?.length) {
       if (!options.includeTextAttachments) {
@@ -651,8 +679,9 @@ export class CodexService {
       }
     }
 
+    const prompt = parts.filter(Boolean).join('\n')
     return {
-      prompt: parts.filter(Boolean).join('\n'),
+      prompt: options.includeCoordination === false ? prompt : withCoordinationContext(prompt, task, this.board.snapshot()),
       includedComments,
       includedAttachments,
       skippedAttachments,
@@ -709,9 +738,10 @@ export class CodexService {
           if (!model?.supportedReasoningEfforts?.some((option) => option.reasoningEffort === args.reasoningEffort)) throw new BoardError(400, 'codex_effort', '所选模型不支持该思考强度，请刷新模型后重新选择。')
         }
         if (!!parent !== !!args.message) throw new BoardError(400, 'codex_message', '继续会话需要补充消息；首次执行使用任务需求快照。')
-        const context = await this.buildInitialPrompt(task, cwd, parent ? {} : {
-          includeComments: args.includeComments,
-          includeTextAttachments: args.includeTextAttachments,
+        const context = await this.buildInitialPrompt(task, cwd, {
+          includeComments: !parent && args.includeComments,
+          includeTextAttachments: !parent && args.includeTextAttachments,
+          includeCoordination: false,
         })
         if (context.imageAttachments.length !== (task.attachments ?? []).filter((file) => file.mimeType.startsWith('image/')).length) {
           throw new BoardError(400, 'codex_attachment', `任务图片无法读取，未发送执行请求：${context.skippedAttachments.join('、')}。`)
@@ -727,13 +757,13 @@ export class CodexService {
           : context.prompt
         const now = Date.now()
         const isAlreadyInProgress = latestTask.status === 'in_progress'
-        const slot = this.evaluateSlot(latestBoard, isAlreadyInProgress, now)
+        const slot = this.evaluateTaskSlot(latestBoard, latestTask, cwd, requested.permission, now)
         const hasEarlierQueued = !isAlreadyInProgress && this.queuedRunsSorted().length > 0
         const shouldQueue = !slot.canStart || hasEarlierQueued
         const record: StoredRun = { id: args.operationId, fingerprint, taskId, projectId: project.id, taskVersion: latestTask.version!, title: latestTask.title, cwd,
           ...(latestTask.targetBranch !== undefined ? { targetBranch: latestTask.targetBranch } : {}),
           createdAt: now, updatedAt: now, status: shouldQueue ? 'queued' : 'starting', requested,
-          parentRunId: parent?.id, threadId: parent?.threadId, prompt, imageAttachments: context.imageAttachments, output: '', truncated: false,
+          parentRunId: parent?.id, threadId: parent?.threadId, basePrompt: prompt, prompt: withCoordinationContext(prompt, latestTask, latestBoard), imageAttachments: context.imageAttachments, output: '', truncated: false,
           events: shouldQueue ? [{ time: now, text: `已加入执行排队：${slot.reason ?? '等待前序排队任务启动'}。` }] : [],
           pendingApprovals: [],
           ...(parent?.gitBaseline ? { gitBaseline: structuredClone(parent.gitBaseline) } : {}),
@@ -757,7 +787,7 @@ export class CodexService {
     let rpc: CodexConnection | undefined
     let submitted = false
     let connectionFailure: Error | undefined
-    let launchChange: { version?: number; status: Task['status']; updatedAt: number; activityId: string } | undefined
+    let launchChange: { version?: number; status: Task['status']; updatedAt: number; activityId: string; handoffReady?: boolean } | undefined
     try {
       const run = this.get(id)
       if (this.closing || this.get(id).status !== 'starting') return
@@ -806,7 +836,10 @@ export class CodexService {
         if (this.closing || this.get(id).status !== 'starting') throw new BoardError(503, 'closed', '服务已关闭或启动已取消，任务消息未发送。')
         const task = board.tasks.find((entry) => entry.id === run.taskId)
         if (!task || task.version !== args.expectedVersion || task.targetBranch !== run.targetBranch || !['todo', 'in_progress'].includes(task.status) || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
-        launchChange = { status: task.status, updatedAt: task.updatedAt, activityId: randomUUID() }
+        const blockers = coordinationContext(task, board).startBlockers
+        if (blockers.length) throw new BoardError(409, 'task_blocked', blockers.join('；'))
+        launchChange = { status: task.status, updatedAt: task.updatedAt, activityId: randomUUID(), handoffReady: task.coordination?.handoff?.ready }
+        if (task.coordination?.handoff) task.coordination.handoff.ready = false
         task.status = 'in_progress'; task.updatedAt = Date.now()
         task.activity.push({ id: launchChange.activityId, kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: Date.now() })
       })
@@ -821,13 +854,20 @@ export class CodexService {
       })
       // 连接、排队和权限核对期间都可能发生人工切分支，发送前再次读取。
       await assertTaskBranch(run.cwd, run.targetBranch)
+      const freshBoard = this.board.snapshot()
+      const freshTask = freshBoard.tasks.find((task) => task.id === run.taskId)
+      if (!freshTask) throw new BoardError(409, 'task', '任务已不存在，未发送执行请求。')
+      const blockers = coordinationContext(freshTask, freshBoard).startBlockers
+      if (blockers.length) throw new BoardError(409, 'task_blocked', blockers.join('；'))
+      const prompt = withCoordinationContext(run.basePrompt ?? run.prompt, freshTask, freshBoard)
+      await this.change(id, (current) => { current.prompt = prompt })
       submitted = true
       if (this.startInterval?.runId === id) {
         this.startInterval.readyAt = Date.now() + this.startIntervalMs
         this.emitChanged({})
         this.scheduleDispatch()
       }
-      const started = await rpc.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: run.prompt }, ...imageInputs] })
+      const started = await rpc.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: prompt }, ...imageInputs] })
       await this.change(id, (current) => { if (typeof started.turn?.id === 'string' && (!current.turnId || current.turnId === started.turn.id)) current.turnId = started.turn.id })
     } catch (error) {
       try {
@@ -840,6 +880,7 @@ export class CodexService {
               if (!task || task.version !== restore.version || task.status !== 'in_progress') return false
               this.launchRollbacks.add(taskId)
               task.status = restore.status; task.updatedAt = restore.updatedAt
+              if (task.coordination?.handoff && restore.handoffReady !== undefined) task.coordination.handoff.ready = restore.handoffReady
               task.activity = task.activity.filter((entry) => entry.id !== restore.activityId)
             })
           } finally { this.launchRollbacks.delete(taskId) }

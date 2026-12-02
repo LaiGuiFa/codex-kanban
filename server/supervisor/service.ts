@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { formatCoordinationContext } from '../../src/task-coordination.ts'
 import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { z } from 'zod'
@@ -372,6 +373,9 @@ export class SupervisorService {
         currentTask,
         gitSummary,
         this.state.reworkCounts[run.taskId] ?? 0,
+        formatCoordinationContext(currentTask, freshBoard),
+        this.codex?.list(run.taskId).filter((entry) => entry.id !== run.id).slice(0, 2).map((entry) =>
+          `此前轮次 ${entry.id} [${entry.status}]：${entry.output.slice(-2500)}`).join('\n') ?? '',
       )
       return {
         prompt,
@@ -497,7 +501,9 @@ export class SupervisorService {
           const task = draft.tasks.find((entry) => entry.id === found.taskId)
           if (!task) throw new BoardError(404, 'task', '目标任务已不存在，无法应用优化提案。')
           if (task.status === 'done') throw new BoardError(409, 'human_only', '已完成任务不能通过提案修改。')
+          if (found.coordination && task.version !== found.coordinationTaskVersion) throw new BoardError(409, 'task_version', '交接提案生成后任务已更新，请主管根据最新记录重新提出建议，避免覆盖已确认决定。')
           if (found.title) task.title = found.title
+          if (found.coordination) task.coordination = { ...task.coordination, ...structuredClone(found.coordination) }
           if (found.description !== undefined) task.description = found.description
           if (found.checklist) {
             const existingChecked = new Map(task.checklist.map((item) => [item.text, item.checked]))
@@ -526,6 +532,7 @@ export class SupervisorService {
           draft.tasks.unshift({
             id,
             title: found.title ?? '主管建议任务',
+            ...(found.coordination ? { coordination: structuredClone(found.coordination) } : {}),
             description: found.description ?? '',
             projectId: project.id,
             modelId,
@@ -659,6 +666,7 @@ export class SupervisorService {
       this.emitChanged()
       let prepared: Awaited<ReturnType<typeof prepare>> = null
       try {
+        const proposalVersions = new Map(this.board.snapshot().tasks.map((task) => [task.id, task.version ?? 1]))
         prepared = await prepare()
         if (!prepared || this.closing) return
         const cwd = await realpath(this.directory)
@@ -689,14 +697,14 @@ export class SupervisorService {
         if (parsed.success) {
           replyText = parsed.data.reply
           needsAttention = parsed.data.needsAttention ?? (trigger !== 'chat')
-          const outcome = await this.executeSupervisorActions(trigger, parsed.data.actions ?? [], prepared.guard)
+          const outcome = await this.executeSupervisorActions(trigger, parsed.data.actions ?? [], proposalVersions, prepared.guard)
           appliedActions = outcome.applied
           movedToReviewTaskIds = outcome.movedToReviewTaskIds
           if (outcome.staleNotice) {
             replyText = `${replyText}\n\n（注意：${outcome.staleNotice}）`
             needsAttention = true
           }
-          proposals = this.sanitizeProposals(parsed.data.proposals ?? [])
+          proposals = this.sanitizeProposals(parsed.data.proposals ?? [], proposalVersions)
         }
 
         const supervisorMessage: SupervisorMessage = {
@@ -761,7 +769,7 @@ export class SupervisorService {
       }, task.id)
       const latestRun = (this.codex?.list(task.id) ?? [])[0]
       const baseline = this.codex?.taskGitBaseline?.(task.id) ?? latestRun?.gitBaseline
-      const prompt = await buildCodeReviewPrompt(task, cwd, latestRun, baseline)
+      const prompt = await buildCodeReviewPrompt(task, cwd, latestRun, baseline, formatCoordinationContext(task, this.board.snapshot()))
       const result = await this.rpcRunner.runTurn({
         cwd,
         model: completed.model,
@@ -780,15 +788,17 @@ export class SupervisorService {
       let report: CodeReviewReport
       if (parsed.success) {
         const findings = parsed.data.findings as CodeReviewFinding[]
-        const inconsistentPass = parsed.data.verdict === 'pass' && findings.length > 0
+        const inconsistentPass = parsed.data.verdict !== 'changes_requested' && findings.length > 0
+        const evidenceOnly = parsed.data.verdict === 'changes_requested' && findings.length === 0
         report = {
-          verdict: inconsistentPass ? 'changes_requested' : parsed.data.verdict,
+          verdict: inconsistentPass ? 'changes_requested' : evidenceOnly ? 'needs_evidence' : parsed.data.verdict,
           summary: inconsistentPass
             ? `【服务端一致性校正：审查结果包含需处理的问题，已强制判定为需修改】${parsed.data.summary}`
-            : parsed.data.summary,
+            : evidenceOnly ? `【无已确认代码修复项，保留审查并补充依据】${parsed.data.summary}` : parsed.data.summary,
           findings,
           verificationNotes: parsed.data.verificationNotes,
           limitations: parsed.data.limitations,
+          evidenceRequests: parsed.data.evidenceRequests ?? (evidenceOnly ? [parsed.data.limitations] : undefined),
         }
       } else {
         throw new Error('代码审查 Agent 未返回完整的结构化结论（原因、影响、建议验证等字段），请查看原始输出并人工复核，不能视为通过。')
@@ -888,6 +898,7 @@ export class SupervisorService {
   private async executeSupervisorActions(
     trigger: SupervisorTrigger,
     actions: NonNullable<z.infer<typeof supervisorTurnResponseSchema>['actions']>,
+    proposalVersions: Map<string, number>,
     guard?: {
       scopedTaskId: string
       expectedVersion: number
@@ -906,9 +917,10 @@ export class SupervisorService {
     const applied: SupervisorAction[] = []
     const movedToReviewTaskIds: string[] = []
     const reworkOps: Array<{ taskId: string; op: 'inc' | 'clear' }> = []
+    const unchangedTaskIds = new Set<string>()
     let staleNotice: string | undefined
 
-    await this.board.mutate(undefined, (draft) => {
+    const updatedBoard = await this.board.mutate(undefined, (draft) => {
       if (guard) {
         const guardedTask = draft.tasks.find((entry) => entry.id === guard.scopedTaskId)
         const newerRun = guard.expectedRunId && this.codex && this.codex.list(guard.scopedTaskId)[0]?.id !== guard.expectedRunId
@@ -932,7 +944,23 @@ export class SupervisorService {
         if (guard && action.taskId !== guard.scopedTaskId) continue
         const task = draft.tasks.find((entry) => entry.id === action.taskId)
         if (!task) continue
+        if (task.version === proposalVersions.get(task.id)) unchangedTaskIds.add(task.id)
         if (action.kind === 'move_task') {
+          // 新排队或失败记录不替代已有结论，过期的通过报告也不能解除证据门禁。
+          const report = this.state.reviews.find((review) => review.taskId === task.id && review.status === 'completed' && review.report &&
+            (!guard?.expectedReviewId || review.id === guard.expectedReviewId) &&
+            (review.taskVersion === task.version || review.report.verdict === 'needs_evidence'))?.report
+          if (trigger === 'review_completed' || task.status === 'in_review' && report?.verdict === 'needs_evidence') {
+            // 证据不足既不通过也不返工，不能由模型输出绕过此边界。
+            if (!report || report.verdict === 'needs_evidence' || report.verdict === 'changes_requested' && !report.findings.length) {
+              staleNotice = '当前审查待补充依据，未执行移卡建议；任务保留待审查，不计代码返工。'
+              continue
+            }
+            if (report.verdict === 'changes_requested' && action.to === 'in_acceptance' || report.verdict === 'pass' && action.to === 'todo') {
+              staleNotice = '移卡建议与已保存的代码审查结论不符，未执行该建议。'
+              continue
+            }
+          }
           const from = task.status
           const to = action.to as Status
           if (from === to) continue
@@ -978,6 +1006,11 @@ export class SupervisorService {
       if (applied.length === 0) return false
     })
 
+    // 仅沿用本轮自身动作推进的版本；推理期间或动作提交后的外部修改仍使提案过期。
+    for (const task of updatedBoard.tasks) {
+      if (unchangedTaskIds.has(task.id)) proposalVersions.set(task.id, task.version!)
+    }
+
     if (reworkOps.length) await this.persist((draft) => {
       for (const item of reworkOps) {
         if (item.op === 'inc') draft.reworkCounts[item.taskId] = (draft.reworkCounts[item.taskId] ?? 0) + 1
@@ -990,6 +1023,7 @@ export class SupervisorService {
 
   private sanitizeProposals(
     raw: NonNullable<z.infer<typeof supervisorTurnResponseSchema>['proposals']>,
+    taskVersions: Map<string, number>,
   ): SupervisorProposal[] {
     const board = this.board.snapshot()
     const proposals: SupervisorProposal[] = []
@@ -998,13 +1032,15 @@ export class SupervisorService {
       if (item.kind === 'optimize_task') {
         const task = board.tasks.find((entry) => entry.id === item.taskId)
         if (!task || task.status === 'done') continue
-        if (!item.title && item.description === undefined && !item.checklist) continue
+        if (!item.title && item.description === undefined && !item.checklist && !item.coordination) continue
         proposals.push({
           id: randomUUID(),
           kind: 'optimize_task',
           status: 'pending',
           createdAt: now,
           summary: item.summary,
+          coordination: item.coordination,
+          ...(item.coordination ? { coordinationTaskVersion: taskVersions.get(task.id) } : {}),
           taskId: task.id,
           title: item.title,
           description: item.description,
@@ -1020,6 +1056,7 @@ export class SupervisorService {
           createdAt: now,
           summary: item.summary,
           projectId: project.id,
+          coordination: item.coordination,
           title: item.title,
           description: item.description ?? '',
           targetStatus: item.targetStatus ?? 'todo',

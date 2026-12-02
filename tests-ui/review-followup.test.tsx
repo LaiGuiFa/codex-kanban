@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { CodexPanel } from '../src/CodexPanel'
+import { ReviewPanel } from '../src/ReviewPanel'
 import { serviceRequest } from '../src/api'
 import { createDemoBoard, type Task } from '../src/data'
 import type { CodexRun } from '../src/codex-types'
@@ -50,6 +51,21 @@ async function importConclusion() {
   fireEvent.click(screen.getByRole('button', { name: '带入审查结论' }))
   await waitFor(() => expect(screen.getByRole('button', { name: '带入审查结论' }).matches(':disabled')).toBe(false))
 }
+
+it('证据不足显示待补依据并带入具体缺口，不要求代码返工', async () => {
+  reviews = [{ ...review, report: { verdict: 'needs_evidence', summary: '查询覆盖尚不明确', findings: [], evidenceRequests: ['指出当前字段映射的源码位置'] } }]
+  const input = await followup()
+  await importConclusion()
+  expect(input.value).toContain('待补充依据')
+  expect(input.value).toContain('指出当前字段映射的源码位置')
+  expect(input.value).not.toContain('需修改')
+  cleanup()
+  render(<ReviewPanel task={task} project={project} reworkCount={0} maxReworkCycles={3} onOpenSupervisor={vi.fn()} onRefreshSupervisor={async () => {}} />)
+  expect(await screen.findByText('待补充依据，保留审查')).toBeTruthy()
+  expect(screen.getByText('指出当前字段映射的源码位置')).toBeTruthy()
+  expect(screen.getByText(/没有据此要求代码返工/)).toBeTruthy()
+  expect(screen.queryByText('发现问题，需修改')).toBeNull()
+})
 
 it('KB-030：保留补充草稿、带入完整结论且不重复；编辑后才向原会话发送', async () => {
   const input = await followup()

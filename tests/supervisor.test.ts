@@ -24,7 +24,7 @@ interface MockTurnContext {
   approvalPolicy: string
 }
 
-function createMockCodex(responder: (ctx: MockTurnContext) => string, options: {
+function createMockCodex(responder: (ctx: MockTurnContext) => string | Promise<string>, options: {
   sandboxOverride?: Record<string, unknown>
   failResumeOnce?: boolean
   injectApprovalRequest?: boolean
@@ -75,7 +75,7 @@ function createMockCodex(responder: (ctx: MockTurnContext) => string, options: {
           const turnId = `turn-${++turnSeq}`
           const input = Array.isArray(params.input) ? params.input as Array<{ text?: unknown }> : []
           const prompt = String(input[0]?.text ?? '')
-          const reply = responder({
+          const reply = await responder({
             cwd,
             prompt,
             developerInstructions: lastDeveloperInstructions,
@@ -106,7 +106,7 @@ function createMockCodex(responder: (ctx: MockTurnContext) => string, options: {
 }
 
 async function setupEnv(
-  supervisorResponder: (ctx: MockTurnContext) => string,
+  supervisorResponder: (ctx: MockTurnContext) => string | Promise<string>,
   options: {
     workerResponder?: (ctx: MockTurnContext) => string
     supervisorMockOptions?: Parameters<typeof createMockCodex>[1]
@@ -556,6 +556,244 @@ test('专职代码审查 Agent 只做审查，有问题时由主管退回进行�
   } finally {
     await env.close()
   }
+})
+
+for (const verdict of ['needs_evidence', 'changes_requested'] as const) {
+  test(`证据不足保留审查、不返工也不通过，兼容空 findings 的 ${verdict} 并约束主管移卡`, async () => {
+    const env = await setupEnv(({ developerInstructions }) => {
+      if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) return JSON.stringify({
+        verdict, summary: '未确认代码缺陷，但无法确认查询调用链覆盖', findings: [],
+        evidenceRequests: ['请提供当前查询入口与字段映射；也可直接指出源码位置'], limitations: '本轮未运行程序',
+      })
+      return JSON.stringify({ reply: '记录覆盖缺口', actions: [
+        { kind: 'move_task', taskId: 'KB-001', to: 'todo', reason: '错误地把缺口当返工' },
+        { kind: 'move_task', taskId: 'KB-001', to: 'in_acceptance', reason: '错误地把无缺陷当通过' },
+        { kind: 'comment', taskId: 'KB-001', text: '补充查询入口依据后复审，无已确认代码缺陷。' },
+      ] })
+    })
+    try {
+      await env.board.mutate(undefined, (b) => { b.tasks[0].status = 'in_review' })
+      await env.supervisor.startCodeReview('KB-001')
+      await env.supervisor.waitIdle()
+      const report = env.supervisor.listReviews('KB-001')[0]
+      assert.equal(report.report?.verdict, 'needs_evidence')
+      assert.match(report.report!.evidenceRequests![0], /字段映射/)
+      assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+      assert.equal(env.supervisor.snapshot().reworkCounts['KB-001'], undefined)
+      assert.ok(env.supervisor.snapshot().messages.some((m) => m.text.includes('未执行移卡建议')))
+      assert.equal(env.codex.list('KB-001').length, 0)
+      assert.ok(env.board.snapshot().tasks[0].activity.some((e) => e.text.includes('无已确认代码缺陷')))
+      assert.match(await readFile(report.reportPath!, 'utf8'), /字段映射/)
+      await env.supervisor.chat({ message: '汇报最新情况', taskId: 'KB-001' })
+      await env.supervisor.waitIdle()
+      assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+    } finally { await env.close() }
+  })
+}
+
+for (const phase of ['queued', 'running', 'failed', 'stale_pass'] as const) {
+  test(`复审 ${phase} 不解除待补证据门禁，新有效结论才能继续流转`, { timeout: 10_000 }, async () => {
+    let reviewCount = 0
+    let moveTo: 'todo' | 'in_acceptance' | undefined
+    let releaseReview: (() => void) | undefined
+    let markReviewStarted!: () => void
+    const reviewStarted = new Promise<void>((resolve) => { markReviewStarted = resolve })
+    const env = await setupEnv(async ({ developerInstructions }) => {
+      if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
+        reviewCount++
+        if (reviewCount === 1) return JSON.stringify({ verdict: 'needs_evidence', summary: '调用链待补证据', findings: [] })
+        if (reviewCount === 2) {
+          if (phase === 'failed') return '模拟复审输出格式错误'
+          if (phase === 'stale_pass') await env.board.mutate(undefined, (b) => { b.tasks[0].description += '人工追加要求' })
+          else await new Promise<void>((resolve) => { releaseReview = resolve; markReviewStarted() })
+        }
+        return JSON.stringify({ verdict: 'pass', summary: '已核对调用链', findings: [] })
+      }
+      return JSON.stringify({ reply: `协调结果 ${moveTo ?? '初审'}`, actions: moveTo
+        ? [{ kind: 'move_task', taskId: 'KB-001', to: moveTo, reason: '尝试根据审查结论流转' }] : [] })
+    })
+    try {
+      await env.board.mutate(undefined, (b) => { b.tasks[0].status = 'in_review' })
+      await env.supervisor.startCodeReview('KB-001')
+      await env.supervisor.waitIdle()
+      if (phase === 'queued') {
+        await env.supervisor.startCodeReview('KB-002')
+        await reviewStarted
+      }
+      await env.supervisor.startCodeReview('KB-001')
+      if (phase === 'running') await reviewStarted
+      if (phase === 'failed' || phase === 'stale_pass') await env.supervisor.waitIdle()
+      const latest = env.supervisor.listReviews('KB-001')[0]
+      assert.equal(latest.status, phase === 'stale_pass' ? 'completed' : phase)
+      for (const target of ['todo', 'in_acceptance'] as const) {
+        moveTo = target
+        await env.supervisor.chat({ message: `尝试移至 ${target}`, taskId: 'KB-001' })
+        for (let i = 0; i < 200; i++) {
+          if (env.supervisor.snapshot().messages.some((m) => m.role === 'supervisor' && m.trigger === 'chat' && m.text.startsWith(`协调结果 ${target}`))) break
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        assert.ok(env.supervisor.snapshot().messages.some((m) => m.role === 'supervisor' && m.trigger === 'chat' && m.text.startsWith(`协调结果 ${target}`)))
+        assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+        assert.equal(env.supervisor.snapshot().reworkCounts['KB-001'], undefined)
+      }
+      releaseReview?.()
+      await env.supervisor.waitIdle()
+      if (phase === 'failed' || phase === 'stale_pass') {
+        await env.supervisor.startCodeReview('KB-001')
+        await env.supervisor.waitIdle()
+      }
+      assert.equal(env.supervisor.listReviews('KB-001')[0].report?.verdict, 'pass')
+      assert.equal(env.board.snapshot().tasks[0].status, 'in_acceptance')
+    } finally { releaseReview?.(); await env.close() }
+  })
+}
+
+for (const action of ['comment', 'move_task'] as const) {
+  test(`主管同轮 ${action} 不会使新交接提案立即过期`, async () => {
+    const env = await setupEnv(() => JSON.stringify({ reply: '记录情况并建议补充交接',
+      actions: [action === 'comment'
+        ? { kind: action, taskId: 'KB-001', text: '本轮协调说明' }
+        : { kind: action, taskId: 'KB-001', to: 'todo', reason: '暂停当前执行' }],
+      proposals: [{ kind: 'optimize_task', taskId: 'KB-001', summary: '补充任务组', coordination: { group: '业务迁移' } }],
+    }))
+    try {
+      await env.board.mutate(undefined, (b) => { b.tasks[0].status = 'in_progress' })
+      await env.supervisor.chat({ message: '记录情况并完善交接', taskId: 'KB-001' })
+      await env.supervisor.waitIdle()
+      const proposal = env.supervisor.snapshot().messages.flatMap((m) => m.proposals ?? [])[0]
+      assert.ok(proposal)
+      assert.equal(proposal.coordinationTaskVersion, env.board.snapshot().tasks[0].version)
+      await env.supervisor.applyProposal(proposal.id)
+      assert.equal(env.board.snapshot().tasks[0].coordination?.group, '业务迁移')
+    } finally { await env.close() }
+  })
+}
+
+test('同轮动作提交后人工再更新决定，提案仍须拒绝覆盖', async () => {
+  const env = await setupEnv(() => JSON.stringify({ reply: '记录情况并建议任务组',
+    actions: [{ kind: 'comment', taskId: 'KB-001', text: '触发本轮动作后的人工更新' }],
+    proposals: [{ kind: 'optimize_task', taskId: 'KB-001', summary: '任务组建议', coordination: { group: '业务迁移' } }],
+  }))
+  let changed: Promise<unknown> | undefined
+  const unsubscribe = env.board.onMutated((_previous, board) => {
+    if (changed || !board.tasks[0].activity.some((event) => event.text === '触发本轮动作后的人工更新')) return
+    changed = env.board.mutate(undefined, (draft) => {
+      draft.tasks[0].coordination = { decisions: [{ id: 'C1', topic: '查询字段', conclusion: '人工最新字段规则', status: 'confirmed' }] }
+    })
+  })
+  try {
+    await env.supervisor.chat({ message: '记录并完善交接', taskId: 'KB-001' })
+    await env.supervisor.waitIdle()
+    assert.ok(changed)
+    await changed
+    const proposal = env.supervisor.snapshot().messages.flatMap((m) => m.proposals ?? [])[0]
+    assert.ok(proposal)
+    await assert.rejects(env.supervisor.applyProposal(proposal.id), /任务已更新/)
+    assert.equal(env.board.snapshot().tasks[0].coordination?.decisions?.[0].conclusion, '人工最新字段规则')
+  } finally { unsubscribe(); await env.close() }
+})
+
+test('补证后形成新的有效代码缺陷结论，允许退回返工', async () => {
+  let reviewCount = 0
+  const env = await setupEnv(({ developerInstructions }) => {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) return JSON.stringify(++reviewCount === 1
+      ? { verdict: 'needs_evidence', summary: '调用链待补证据', findings: [] }
+      : { verdict: 'changes_requested', summary: '已找到参数遗漏', findings: [{ severity: 'minor', file: 'src/App.tsx', line: '1',
+        issue: '参数遗漏', suggestion: '补全参数', reason: '调用缺少必要参数', impact: '查询条件不完整', verification: '核对调用入参' }] })
+    return JSON.stringify({ reply: '按有效结论流转', actions: reviewCount > 1
+      ? [{ kind: 'move_task', taskId: 'KB-001', to: 'todo', reason: '已确认参数遗漏' }] : [] })
+  })
+  try {
+    await env.board.mutate(undefined, (b) => { b.tasks[0].status = 'in_review' })
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+    assert.equal(env.board.snapshot().tasks[0].status, 'in_review')
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+    assert.equal(env.board.snapshot().tasks[0].status, 'todo')
+    assert.equal(env.supervisor.snapshot().reworkCounts['KB-001'], 1)
+  } finally { await env.close() }
+})
+
+test('交接提案须人工采纳，局部优化保留原决定；过期提案和循环依赖不能覆盖新记录', async () => {
+  let nextCoordination: Record<string, unknown> = { group: '质控迁移' }
+  const env = await setupEnv(() => JSON.stringify({ reply: '建议合并关联规则为阶段清单', proposals: [
+    { kind: 'optimize_task', taskId: 'KB-001', summary: '补充交接关系', coordination: nextCoordination },
+  ] }))
+  const propose = async () => {
+    await env.supervisor.chat({ message: '改进这张卡的交接', taskId: 'KB-001' })
+    await env.supervisor.waitIdle()
+    return env.supervisor.snapshot().messages.flatMap((m) => m.proposals ?? []).findLast((p) => p.status === 'pending')!
+  }
+  try {
+    const original = [{ id: 'C4', topic: '查询字段', conclusion: '仅传 vtPatno', status: 'confirmed' as const }]
+    await env.board.mutate(undefined, (b) => { b.tasks[0].coordination = { decisions: original } })
+    const first = await propose()
+    assert.equal(env.board.snapshot().tasks[0].coordination?.group, undefined)
+    assert.deepEqual(first.coordination, { group: '质控迁移' })
+    await env.supervisor.applyProposal(first.id)
+    assert.deepEqual(env.board.snapshot().tasks[0].coordination, { group: '质控迁移', decisions: original })
+    const stale = await propose()
+    await env.board.mutate(undefined, (b) => { b.tasks[0].coordination!.decisions![0].conclusion = '人工作出新的字段决定' })
+    await assert.rejects(env.supervisor.applyProposal(stale.id), /任务已更新/)
+    nextCoordination = { dependencies: [{ taskId: 'KB-002', readyWhen: 'handoff', requirement: '界面' }] }
+    await env.board.mutate(undefined, (b) => { b.tasks[1].coordination = { dependencies: [{ taskId: 'KB-001', readyWhen: 'handoff', requirement: '接口' }] } })
+    const cycle = await propose()
+    await assert.rejects(env.supervisor.applyProposal(cycle.id), (e: any) => e.status === 400 && /成环/.test(e.message))
+    assert.equal(env.board.snapshot().tasks[0].coordination!.dependencies, undefined)
+    nextCoordination = { dependencies: [{ taskId: 'missing', readyWhen: 'done', requirement: '接口' }] }
+    await assert.rejects(env.supervisor.applyProposal((await propose()).id), /不存在/)
+  } finally { await env.close() }
+})
+
+test('主管推理期间人工更新决定，同轮备注也不能使旧提案冒用新版本', async () => {
+  let changed: Promise<unknown> | undefined
+  const env = await setupEnv(() => {
+    changed = env.board.mutate(undefined, (b) => { b.tasks[0].coordination!.decisions![0].conclusion = '推理期间人工作出的新结论' })
+    return JSON.stringify({ reply: '旧快照建议', actions: [{ kind: 'comment', taskId: 'KB-001', text: '本轮协调备注' }], proposals: [{ kind: 'optimize_task', taskId: 'KB-001', summary: '沿用旧字段',
+      coordination: { decisions: [{ id: 'C4', topic: '字段', conclusion: '旧快照的字段', status: 'confirmed' }] } }] })
+  })
+  try {
+    await env.board.mutate(undefined, (b) => { b.tasks[0].coordination = { decisions: [{ id: 'C4', topic: '字段', conclusion: '旧快照的字段', status: 'confirmed' }] } })
+    await env.supervisor.chat({ message: '优化交接记录' })
+    await env.supervisor.waitIdle()
+    await changed
+    const proposal = env.supervisor.snapshot().messages.flatMap((m) => m.proposals ?? [])[0]
+    assert.ok(proposal)
+    await assert.rejects(env.supervisor.applyProposal(proposal.id), /任务已更新/)
+    assert.equal(env.board.snapshot().tasks[0].coordination!.decisions![0].conclusion, '推理期间人工作出的新结论')
+  } finally { await env.close() }
+})
+
+test('执行与审查自动复用共享决定，零修改的后续轮次仍能看到此前交付', async () => {
+  const prompts: string[] = []
+  let round = 0
+  const env = await setupEnv(({ prompt, developerInstructions }) => {
+    prompts.push(prompt)
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) return JSON.stringify({ verdict: 'pass', summary: '未发现问题', findings: [] })
+    return JSON.stringify({ reply: '记录本轮结论', actions: [] })
+  }, { workerResponder: () => ++round === 1 ? '此前已完成查询基础层，入口 loadData，参数仅 vtPatno' : '本轮零修改，只解释已实现入口' })
+  try {
+    await env.board.mutate(undefined, (b) => {
+      b.tasks[0].coordination = { group: '质控' }
+      b.tasks[1].coordination = { group: '质控', decisions: [{ id: 'C4', topic: '字段', conclusion: '共享决定：仅 vtPatno', status: 'confirmed' }] }
+    })
+    await env.startWorker('KB-001')
+    await env.waitWorkerDone('KB-001')
+    await env.supervisor.waitIdle()
+    await env.startWorker('KB-001')
+    await env.waitWorkerDone('KB-001')
+    await env.supervisor.waitIdle()
+    const latest = prompts.filter((p) => p.includes('任务执行已结束')).at(-1)!
+    assert.match(latest, /本轮零修改/)
+    assert.match(latest, /此前已完成查询基础层/)
+    assert.match(latest, /共享决定：仅 vtPatno/)
+    const detail = JSON.parse(await readFile(join(env.directory, 'supervisor/context/tasks/KB-001.json'), 'utf8'))
+    assert.equal(detail.coordinationContext.decisions[0].sourceTaskId, 'KB-002')
+    await env.supervisor.startCodeReview('KB-001')
+    await env.supervisor.waitIdle()
+    assert.match(prompts.findLast((p) => p.includes('【待审查任务：'))!, /共享决定：仅 vtPatno/)
+  } finally { await env.close() }
 })
 
 test('开启 autoReviewOnInReview 时：执行完成 → 主管推入待审查 → 自动拉起只读审查 → 主管闭环流转', async () => {

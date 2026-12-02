@@ -38,9 +38,15 @@ import { ReviewPanel, type ReviewStatusSummary } from '../ReviewPanel'
 import { Modal, ProjectDot, relativeTime, SavingContext, STATUS_ICONS, UrgencyMark } from './ui'
 import { TaskDecisionForm } from './TaskDecisionForm'
 import { TaskDiscussion } from './TaskDiscussion'
+import { TaskCoordinationPanel } from './TaskCoordinationPanel'
+import type { BoardData } from '../data'
+import type { TaskCoordination } from '../task-coordination'
 
 export function TaskDetail({
   task,
+  board,
+  onSaveCoordination,
+  onOpenTask,
   project,
   codexModels,
   modelsLoaded,
@@ -65,6 +71,9 @@ export function TaskDetail({
   onRefreshSupervisor,
 }: {
   task: Task
+  board?: Pick<BoardData, 'tasks' | 'trashedTasks'>
+  onSaveCoordination?: (coordination: TaskCoordination, expectedVersion: number) => Promise<boolean>
+  onOpenTask?: (id: string) => void
   project?: Project
   codexModels: CodexModel[]
   modelsLoaded?: boolean
@@ -121,6 +130,8 @@ export function TaskDetail({
     ? { text: '审查中', tone: 'live' }
     : reviewSummary.latestVerdict === 'pass'
       ? { text: '通过', tone: 'pass' }
+      : reviewSummary.latestVerdict === 'needs_evidence'
+        ? { text: '待补依据', tone: 'warn' }
       : reviewSummary.latestVerdict === 'changes_requested' || reviewSummary.latestVerdict === 'failed'
         ? { text: '需修改', tone: 'warn' }
         : reviewSummary.count > 0
@@ -289,6 +300,8 @@ export function TaskDetail({
                     <p className="detail-empty compact-empty">尚未添加验收条件，编辑任务可添加核对清单。</p>
                   )}
                 </section>
+
+                {board && onSaveCoordination && <TaskCoordinationPanel task={task} board={board} disabled={unavailable || saving} onSave={onSaveCoordination} onOpenTask={onOpenTask} />}
 
                 <div className="detail-card">
                   <Attachments value={task.attachments ?? []} taskId={task.id} />

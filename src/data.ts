@@ -1,3 +1,5 @@
+import { validCoordination, validateCoordinationGraph, type TaskCoordination } from './task-coordination.ts'
+
 export const STATUSES = [
   { id: 'saved', label: '已保存', hint: '先收下灵感，稍后再安排', color: '#89929e' },
   { id: 'todo', label: '待办', hint: '准备就绪，随时开始', color: '#658bc7' },
@@ -92,6 +94,7 @@ export interface TaskActivity {
   }
 }
 export interface Task {
+  coordination?: TaskCoordination
   version?: number
   id: string
   title: string
@@ -345,6 +348,7 @@ export function validateBoard(value: unknown): BoardData {
       !STATUSES.some((s) => s.id === t.status) || !Number.isFinite(t.createdAt) || !Number.isFinite(t.updatedAt) ||
       !Number.isFinite(new Date(t.createdAt).getTime()) || !Number.isFinite(new Date(t.updatedAt).getTime()) ||
       (t.version !== undefined && (!Number.isSafeInteger(t.version) || t.version < 1))) throw new Error('invalid task')
+    if (t.coordination !== undefined && !validCoordination(t.coordination)) throw new Error('invalid task coordination')
     if (t.projectSnapshot !== undefined && (!validProject(t.projectSnapshot) || t.projectSnapshot.id !== t.projectId)) throw new Error('invalid task project')
     if (t.targetBranch !== undefined && (typeof t.targetBranch !== 'string' || !t.targetBranch || t.targetBranch.length > 1000 || /[\x00-\x20\x7f]/.test(t.targetBranch))) throw new Error('invalid target branch')
     const checklist = t.checklist === undefined ? [] : t.checklist
@@ -390,6 +394,7 @@ export function validateBoard(value: unknown): BoardData {
       return validateTaskEntry(t, allProjects)
     })
   const result: BoardData = { ...data, projects, tasks }
+  validateCoordinationGraph([...tasks, ...(trashedTasks ?? [])])
   if (trashedTasks !== undefined) result.trashedTasks = trashedTasks
   if (trashedProjects !== undefined) result.trashedProjects = trashedProjects
   return result

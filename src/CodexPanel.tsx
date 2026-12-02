@@ -337,8 +337,9 @@ export function CodexPanel({
     if (latest?.status === 'completed' && latest.report) {
       const report = latest.report
       conclusion = [
-        `审查结论：${report.verdict === 'pass' ? '通过' : '需修改'}（审查记录 ${latest.id}）`,
+        `审查结论：${report.verdict === 'pass' ? '通过' : report.verdict === 'needs_evidence' ? '待补充依据（不代表代码返工）' : '需修改'}（审查记录 ${latest.id}）`,
         report.summary,
+        ...(report.evidenceRequests ?? []).map((request) => `待补依据：${request}`),
         ...report.findings.map((finding, index) => [
           `${index + 1}. [P${REVIEW_PRIORITY[finding.severity]}] ${finding.issue}`,
           (finding.file || finding.line) && `位置：${[finding.file, finding.line].filter(Boolean).join(':')}`,

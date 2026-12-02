@@ -175,6 +175,7 @@ export function App() {
     decideTask,
     toggleChecklist,
     addComment,
+    saveCoordination,
     saveTask,
     trashTask,
     restoreTask,
@@ -775,6 +776,9 @@ export function App() {
           <TaskDetail
             key={detail.id}
             task={detail}
+            board={data}
+            onSaveCoordination={(coordination, expectedVersion) => saveCoordination(detail.id, coordination, expectedVersion)}
+            onOpenTask={openTaskDetail}
             codexModels={codexModels}
             modelsLoaded={modelsLoaded}
             initialTab={detailTab}

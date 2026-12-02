@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { validCoordination, validateCoordinationGraph, type TaskCoordination } from '../src/task-coordination.ts'
 import { BoardError, type BoardStore } from './store.ts'
 import type { CodexService } from './codex.ts'
 import type { SupervisorService } from './supervisor.ts'
@@ -33,6 +34,12 @@ const commentCreateSchema = z.object({
   expectedVersion: z.number().int().positive(),
   operationId: z.uuid(),
   text: z.string().trim().min(1, '评论不能为空，请填写内容。').max(MAX_COMMENT_TEXT, `评论不能超过 ${MAX_COMMENT_TEXT} 字。`),
+}).strict()
+
+const coordinationUpdateSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+  operationId: z.uuid(),
+  coordination: z.custom<TaskCoordination>(validCoordination),
 }).strict()
 
 const transitionSchema = z.discriminatedUnion('mode', [
@@ -115,6 +122,37 @@ export async function handleAddComment(
       kind: 'comment',
       text,
       createdAt: now,
+    })
+  }, operationId)
+}
+
+export async function handleUpdateCoordination(
+  ctx: GranularTaskContext,
+  taskId: string,
+  body: unknown,
+): Promise<BoardData> {
+  const parsed = coordinationUpdateSchema.safeParse(body)
+  if (!parsed.success) throw new BoardError(400, 'coordination_input', '交接信息无效，请补全决定、依赖条件及阻塞的范围、负责人和解除条件。')
+  const { expectedVersion, operationId, coordination } = parsed.data
+  return ctx.store.mutate(undefined, (draft) => {
+    const task = draft.tasks.find((entry) => entry.id === taskId)
+    if (!task) throw new BoardError(404, 'task', '任务不存在。')
+    if (task.version !== expectedVersion) throw new BoardError(409, 'task_version', '任务已更新，请保留当前输入并重新载入交接信息。')
+    for (const dep of coordination.dependencies ?? []) {
+      const source = draft.tasks.find((entry) => entry.id === dep.taskId)
+      const retained = task.coordination?.dependencies?.some((entry) => entry.taskId === dep.taskId)
+      if (!source && !retained) throw new BoardError(400, 'task_dependency', `前置任务 ${dep.taskId} 不存在或已移入垃圾箱。`)
+    }
+    if (JSON.stringify(task.coordination ?? {}) === JSON.stringify(coordination)) return false
+    const previous = task.coordination
+    task.coordination = structuredClone(coordination)
+    try { validateCoordinationGraph([...draft.tasks, ...(draft.trashedTasks ?? [])]) }
+    catch (error) { throw new BoardError(400, 'task_dependency', error instanceof Error ? error.message : '任务依赖无效。') }
+    const now = Date.now()
+    task.updatedAt = now
+    task.activity.push({
+      id: randomUUID(), kind: 'comment', createdAt: now,
+      text: `人工保存任务交接（仅记录协调信息，不代表启动执行或最终验收）。\n此前：${JSON.stringify(previous ?? {})}\n当前：${JSON.stringify(coordination)}`,
     })
   }, operationId)
 }

@@ -1375,6 +1375,14 @@
 .git-baseline-tag.tag-task_new { background: #e3f4ec; color: #197b60; }
 .git-baseline-tag.tag-task_modified { background: #fff4df; color: #a86b15; }
 .git-baseline-tag.tag-preexisting { background: #eceff1; color: #617078; }
+.coordination-panel p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.coordination-entry { padding: 10px 0; border-top: 1px solid var(--border); }
+.coordination-editor { border: 0; padding: 0; margin: 12px 0 0; min-width: 0; }
+.coordination-editor label { display: grid; gap: 5px; margin: 8px 0; }
+.coordination-editor input:not([type="checkbox"]), .coordination-editor textarea, .coordination-editor select { width: 100%; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface, #fff); }
+.coordination-editor .coordination-checkbox { display: flex; align-items: center; gap: 8px; }
+.coordination-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.coordination-warning { padding: 9px; background: #fff4df; color: #785015; border-radius: 6px; }
 .git-patch { min-width: 0; }
 .git-patch-title { padding: 12px; background: #f5f7f5; font: 12px monospace; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); }
 .git-patch p { margin: 12px; }
