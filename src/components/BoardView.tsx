@@ -4,6 +4,7 @@ import { MAX_IN_PROGRESS_TASKS, STATUSES, taskProject, type Project, type Status
 import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
 import { DRAG_TYPE, STATUS_ICONS } from './ui'
 import { TaskCard } from './TaskCard'
+import type { ExecutionSummary } from '../execution-overview'
 
 export function BoardView({
   filtered,
@@ -19,6 +20,8 @@ export function BoardView({
   onSetDropTrash,
   onMoveTask,
   onOpenTask,
+  executions = [],
+  onOpenExecution,
   onTrashTask,
   onQuickAdd,
   onResetFilters,
@@ -36,6 +39,8 @@ export function BoardView({
   onSetDropTrash: (value: boolean) => void
   onMoveTask: (id: string, status: Status) => void
   onOpenTask: (id: string) => void
+  executions?: ExecutionSummary[]
+  onOpenExecution?: (id: string) => void
   onTrashTask: (id: string) => void
   onQuickAdd: (status: Status) => void
   onResetFilters: () => void
@@ -96,6 +101,8 @@ export function BoardView({
                     task={task}
                     project={taskProject(task, projects)}
                     codexModels={codexModels}
+                    execution={executions.find((entry) => entry.taskId === task.id)}
+                    onOpenExecution={() => (onOpenExecution ?? onOpenTask)(task.id)}
                     queueInfo={queueStatus?.queuedRuns.find((entry) => entry.taskId === task.id)}
                     nowTick={nowTick}
                     isDragging={dragId === task.id}

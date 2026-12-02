@@ -46,6 +46,9 @@ import { TaskDetail } from './components/TaskDetail'
 import { ProjectForm } from './components/ProjectForm'
 import { useBoardWorkspace } from './hooks/useBoardWorkspace'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
+import { useExecutionOverview } from './hooks/useExecutionOverview'
+import { NotificationSettings } from './components/NotificationSettings'
+import { ATTENTION_LABELS, matchesAttention, type AttentionFilter } from './execution-overview'
 import {
   isProjectAvailable,
   loadUiPreferences,
@@ -82,6 +85,10 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(initialPrefs.sidebarCollapsed)
   const searchRef = useRef<HTMLInputElement>(null)
+  const [attention, setAttention] = useState<AttentionFilter>('all')
+  const openExecution = useCallback((id: string) => {
+    setSection('tasks'); setSupervisorOpen(false); setDetailId(id); setDetailTab('codex')
+  }, [])
 
   const openTaskDetail = useCallback((taskId: string) => {
     setSupervisorOpen(false)
@@ -185,6 +192,7 @@ export function App() {
     purgeProject,
     emptyTrash,
   } = workspace
+  const executionOverview = useExecutionOverview(connected, data.tasks, openExecution, workspace.clearPrivateData)
 
   const trashedTasks = data.trashedTasks ?? []
   const trashedProjects = data.trashedProjects ?? []
@@ -269,6 +277,7 @@ export function App() {
   const needle = query.trim().toLowerCase()
   const ranks: Record<Urgency, number> = { urgent: 0, normal: 1, relaxed: 2 }
   const filtered = projectTasks
+    .filter((task) => matchesAttention(task, executionOverview.summaries.find((entry) => entry.taskId === task.id), attention))
     .filter((t) =>
       (urgency === 'all' || t.urgency === urgency) &&
       (!needle || `${t.id} ${t.title} ${t.description}`.toLowerCase().includes(needle)),
@@ -327,9 +336,10 @@ export function App() {
   const resetFilters = () => {
     setQuery('')
     setUrgency('all')
+    setAttention('all')
   }
 
-  const hasFilters = Boolean(needle || urgency !== 'all')
+  const hasFilters = Boolean(needle || urgency !== 'all' || attention !== 'all')
   const completionPct = projectTasks.length ? Math.round((done / projectTasks.length) * 100) : 0
 
   return (
@@ -411,6 +421,7 @@ export function App() {
             </div>
 
             <div className="topbar-right">
+              <NotificationSettings />
               <button
                 className={`button supervisor-trigger ${supervisorState?.busy ? 'is-busy' : ''}`}
                 disabled={!connected}
@@ -568,6 +579,9 @@ export function App() {
                     </div>
 
                     <div className="toolbar-actions">
+                      <label className="toolbar-select"><select aria-label="待处理事项" value={attention} onChange={(event) => setAttention(event.target.value as AttentionFilter)}>
+                        {Object.entries(ATTENTION_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                      </select></label>
                       <div className="search-box">
                         <Search size={14} />
                         <input
@@ -645,6 +659,7 @@ export function App() {
                     </div>
                   )}
 
+                  {executionOverview.stale && connected && <p className="storage-warning" role="status">执行摘要暂未同步，请打开执行面板核对；恢复连接后自动重读。</p>}
                   {serviceError && !pairingModalOpen && (
                     <div className="storage-warning" role="alert">
                       <span>{serviceError}</span>
@@ -683,6 +698,8 @@ export function App() {
                       onSetDropTrash={setDropTrash}
                       onMoveTask={(id, status) => { void moveTask(id, status) }}
                       onOpenTask={openTaskDetail}
+                      executions={executionOverview.summaries}
+                      onOpenExecution={openExecution}
                       onTrashTask={(id) => { void trashTask(id) }}
                       onQuickAdd={(status) => openNewTask(status)}
                       onResetFilters={resetFilters}
@@ -694,6 +711,8 @@ export function App() {
                       codexModels={codexModels}
                       hasFilters={hasFilters}
                       onOpenTask={openTaskDetail}
+                      executions={executionOverview.summaries}
+                      onOpenExecution={openExecution}
                       onTrashTask={(id) => { void trashTask(id) }}
                       onResetFilters={resetFilters}
                       onNewTask={() => openNewTask('todo')}
@@ -752,7 +771,7 @@ export function App() {
           </div>
         )}
 
-        {form && (
+        {form && !workspace.authenticationRevoked && (
           <TaskForm
             key={form.task?.id ?? `new-${form.status}`}
             projects={data.projects}
@@ -772,7 +791,7 @@ export function App() {
             feedback={toast?.error ? toast.text : undefined}
           />
         )}
-        {detail && !form && (
+        {detail && !form && !workspace.authenticationRevoked && (
           <TaskDetail
             key={detail.id}
             task={detail}

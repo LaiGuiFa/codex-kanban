@@ -18,6 +18,7 @@ import { isSseLive, onServerEvent, setServerEventsEnabled } from '../sse'
 import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
 import type { SupervisorState } from '../supervisor-types'
 import type { TaskCoordination } from '../task-coordination'
+import { closeDesktopNotifications } from '../desktop-notifications'
 
 export interface ToastMessage {
   text: string
@@ -50,6 +51,7 @@ export function useBoardWorkspace(options: {
   const dataRef = useRef(data)
   dataRef.current = data
   const [connected, setConnected] = useState(false)
+  const [authenticationRevoked, setAuthenticationRevoked] = useState(false)
   const [boardLoaded, setBoardLoaded] = useState(false)
   const [sseLive, setSseLive] = useState(() => isSseLive())
   const [serviceError, setServiceError] = useState('正在连接本地台账…')
@@ -73,6 +75,19 @@ export function useBoardWorkspace(options: {
   pairingOpenRef.current = pairingModalOpen
   const syncNowRef = useRef<() => Promise<void>>(async () => {})
   const [toast, setToast] = useState<ToastMessage | null>(null)
+  const authGeneration = useRef(0)
+  const clearPrivateData = useCallback(() => {
+    authGeneration.current++
+    closeDesktopNotifications()
+    setAuthenticationRevoked(true)
+    setConnected(false)
+    setBoardLoaded(false)
+    const cleared = { ...dataRef.current, tasks: [], projects: [], trashedTasks: [], trashedProjects: [] }
+    dataRef.current = cleared
+    setData(cleared)
+    setModelsLoading(false)
+    setSupervisorState(null); setQueueStatus(null); setCodexModels([]); setModelsLoaded(false)
+  }, [])
 
   useEffect(() => {
     return onServerEvent('status', ({ live }) => setSseLive(live))
@@ -89,19 +104,22 @@ export function useBoardWorkspace(options: {
     const sync = async (force = false) => {
       if (writing.current) return
       if (!force && pairingOpenRef.current) return
+      const generation = authGeneration.current
       try {
         const next = await boardRequest()
-        if (active && !writing.current) {
+        if (active && generation === authGeneration.current && !writing.current) {
           setData((current) => (next.revision ?? 0) >= (current.revision ?? -1) ? next : current)
           setBoardLoaded(true)
           setConnected(!uncertainWrite.current)
+          setAuthenticationRevoked(false)
           setPairingPrompt(null)
           if (!uncertainWrite.current) setServiceError('')
         }
       } catch (error) {
-        if (!active) return
+        if (!active || generation !== authGeneration.current) return
         setConnected(false)
         if (error instanceof BoardRequestError && error.status === 401) {
+          clearPrivateData()
           const nextStatus: PairingKeyStatus = error.keyStatus ?? (error.code === 'pairing_used' ? 'used' : error.code === 'pairing_invalidated' ? 'invalidated' : 'available')
           setPairingPrompt((current) => ({ status: nextStatus, dismissed: current?.dismissed ?? false }))
           setServiceError(error.message)
@@ -120,6 +138,7 @@ export function useBoardWorkspace(options: {
   }, [sseLive, pageVisible])
 
   const loadCodexModels = useCallback(async (opts: { projectId?: string; refresh?: boolean } = {}) => {
+    const generation = authGeneration.current
     setModelsLoading(true)
     if (opts.refresh) setModelsError('')
     try {
@@ -128,20 +147,23 @@ export function useBoardWorkspace(options: {
       if (opts.refresh) params.set('refresh', '1')
       const suffix = params.toString()
       const value = await serviceRequest(`/api/codex/models${suffix ? `?${suffix}` : ''}`) as { models: CodexModel[] }
+      if (generation !== authGeneration.current) return
       setCodexModels(value.models)
       setModelsLoaded(true)
       setModelsError('')
     } catch (error) {
+      if (generation !== authGeneration.current) return
       setModelsError(error instanceof Error ? error.message : '无法读取本机 Codex 模型列表。')
     } finally {
-      setModelsLoading(false)
+      if (generation === authGeneration.current) setModelsLoading(false)
     }
   }, [])
 
   const refreshSupervisor = useCallback(async () => {
+    const generation = authGeneration.current
     try {
       const next = await serviceRequest('/api/supervisor') as SupervisorState
-      setSupervisorState(next)
+      if (generation === authGeneration.current) setSupervisorState(next)
     } catch { /* 静默跳过背景轮询错误，避免打断看板操作。 */ }
   }, [])
 
@@ -154,8 +176,9 @@ export function useBoardWorkspace(options: {
     if (!connected || !pageVisible) return
     let active = true
     const syncSupervisor = () => {
+      const generation = authGeneration.current
       void serviceRequest('/api/supervisor')
-        .then((next) => { if (active) setSupervisorState(next as SupervisorState) })
+        .then((next) => { if (active && generation === authGeneration.current) setSupervisorState(next as SupervisorState) })
         .catch(() => {})
     }
     syncSupervisor()
@@ -169,8 +192,9 @@ export function useBoardWorkspace(options: {
     if (!connected || !pageVisible) return
     let active = true
     const syncQueue = () => {
+      const generation = authGeneration.current
       void serviceRequest('/api/codex/queue')
-        .then((next) => { if (active) setQueueStatus(next as CodexQueueSnapshot) })
+        .then((next) => { if (active && generation === authGeneration.current) setQueueStatus(next as CodexQueueSnapshot) })
         .catch(() => {})
     }
     syncQueue()
@@ -210,17 +234,21 @@ export function useBoardWorkspace(options: {
     }
     writing.current = true
     setSaving(true)
+    const generation = authGeneration.current
     const operationId = crypto.randomUUID()
     const resolveMessage = (saved: BoardData) => (typeof message === 'function' ? message(saved) : message)
     try {
       const saved = await execute(operationId)
+      if (generation !== authGeneration.current) return false
       dataRef.current = saved
       setData(saved)
       setToast({ text: resolveMessage(saved), action: toastAction })
       return true
     } catch (error) {
+      if (generation !== authGeneration.current) return false
       try {
         const current = await boardRequest()
+        if (generation !== authGeneration.current) return false
         dataRef.current = current
         setData(current)
         if (current.operations?.includes(operationId)) {
@@ -505,6 +533,8 @@ export function useBoardWorkspace(options: {
 
   return {
     initial,
+    clearPrivateData,
+    authenticationRevoked,
     data,
     setData,
     connected,

@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ErrorBoundary } from '../src/components/ErrorBoundary'
 import { TaskDetail } from '../src/components/TaskDetail'
@@ -206,6 +206,70 @@ it('渲染异常显示可操作的恢复提示', () => {
   render(<ErrorBoundary><Broken /></ErrorBoundary>)
   expect(screen.getByRole('alert').textContent).toContain('页面显示遇到问题')
   expect(screen.getByRole('button', { name: '重新加载' })).toBeTruthy()
+})
+
+it('认证撤销废弃此前在途的板、模型和主管成功回包', async () => {
+  const fetcher = mockApi()
+  let finishBoard: ((value: Response) => void) | undefined
+  let finishModels: ((value: Response) => void) | undefined
+  let finishSupervisor: ((value: Response) => void) | undefined
+  const original = fetcher.getMockImplementation()!
+  fetcher.mockImplementation(async (input) => {
+    const path = String(input)
+    if (path.endsWith('/board')) return new Promise<Response>((done) => { finishBoard = done })
+    if (path.includes('/models')) return new Promise<Response>((done) => { finishModels = done })
+    if (path.endsWith('/supervisor')) return new Promise<Response>((done) => { finishSupervisor = done })
+    return original(input)
+  })
+  const { result } = renderHook(() => useBoardWorkspace({ browserSettingsOpen: false, supervisorOpen: false,
+    onClearDetailAndForm: vi.fn(), onCloseFormAndSelectProject: vi.fn(), onOpenDecision: vi.fn(), onClearDecision: vi.fn() }))
+  await waitFor(() => expect(finishBoard).toBeTruthy())
+  let models: Promise<void>, supervisor: Promise<void>
+  act(() => { models = result.current.loadCodexModels(); supervisor = result.current.refreshSupervisor() })
+  await waitFor(() => expect(finishModels && finishSupervisor).toBeTruthy())
+  act(() => result.current.clearPrivateData())
+  await act(async () => {
+    finishBoard?.(new Response(JSON.stringify({ ...demo, revision: 1 })))
+    finishModels?.(new Response(JSON.stringify({ models: [{ id: 'private', name: '私有模型', isDefault: true }] })))
+    finishSupervisor?.(new Response(JSON.stringify({ private: true })))
+    await Promise.all([models!, supervisor!])
+  })
+  expect(result.current.connected).toBe(false)
+  expect(result.current.authenticationRevoked).toBe(true)
+  expect(result.current.data.tasks).toEqual([])
+  expect(result.current.codexModels).toEqual([])
+  expect(result.current.supervisorState).toBeNull()
+})
+
+it('同任务详情接收新的执行定位，不必关闭重开', async () => {
+  mockApi()
+  const props = { task, project, codexModels: [], onModelsLoaded: vi.fn(), onClose: vi.fn(), onEdit: vi.fn(), onDelete: vi.fn(), onMove: vi.fn(), decision: null,
+    onRequestDecision: vi.fn(), onCancelDecision: vi.fn(), onDecide: vi.fn(), onToggleChecklist: vi.fn(), onComment: vi.fn(), reworkCount: 0, maxReworkCycles: 2, onOpenSupervisor: vi.fn(), onRefreshSupervisor: vi.fn() }
+  const view = render(<TaskDetail {...props} initialTab="overview" />)
+  expect(screen.getByRole('tab', { name: /需求与验收/ }).getAttribute('aria-selected')).toBe('true')
+  view.rerender(<TaskDetail {...props} initialTab="codex" />)
+  await waitFor(() => expect(screen.getByRole('tab', { name: /Codex 执行/ }).getAttribute('aria-selected')).toBe('true'))
+})
+
+it('认证撤销后，迟到的写入成功回执不能恢复台账', async () => {
+  const fetcher = mockApi()
+  const original = fetcher.getMockImplementation()!
+  let finish: ((value: Response) => void) | undefined
+  fetcher.mockImplementation(async (input, init) => {
+    if (String(input).endsWith('/comments')) return new Promise<Response>((done) => { finish = done })
+    return original(input, init)
+  })
+  const { result } = renderHook(() => useBoardWorkspace({ browserSettingsOpen: false, supervisorOpen: false,
+    onClearDetailAndForm: vi.fn(), onCloseFormAndSelectProject: vi.fn(), onOpenDecision: vi.fn(), onClearDecision: vi.fn() }))
+  await waitFor(() => expect(result.current.connected).toBe(true))
+  let pending: Promise<boolean>
+  act(() => { pending = result.current.addComment(demo.tasks[0].id, '在途评论') })
+  await waitFor(() => expect(finish).toBeTruthy())
+  act(() => result.current.clearPrivateData())
+  await act(async () => { finish?.(new Response(JSON.stringify({ ...demo, revision: 2 }))); await pending! })
+  expect(result.current.data.tasks).toEqual([])
+  expect(result.current.authenticationRevoked).toBe(true)
+  expect(await pending!).toBe(false)
 })
 
 it('SSE CLOSED 重建采用有上限的指数退避，ready 后重置等待', async () => {

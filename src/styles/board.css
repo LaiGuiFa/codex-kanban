@@ -1005,3 +1005,21 @@
   width: 100%;
 }
 
+.execution-badge {
+  display: block;
+  border: 1px solid var(--border, #d8dce3);
+  border-radius: 5px;
+  padding: 4px 6px;
+  margin: 5px 0;
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  background: var(--surface, #fff);
+  color: inherit;
+  cursor: pointer;
+}
+.execution-waiting_approval, .execution-failed, .execution-disconnected { color: #a34a15; }
+.notification-settings { position: relative; font-size: 12px; }
+.notification-settings > summary { cursor: pointer; }
+.notification-settings > div { position: absolute; right: 0; z-index: 25; width: 280px; padding: 12px; background: var(--surface, #fff); border: 1px solid var(--border, #d8dce3); border-radius: 8px; box-shadow: 0 8px 24px #0002; }
+.notification-settings label { display: block; margin-top: 10px; }

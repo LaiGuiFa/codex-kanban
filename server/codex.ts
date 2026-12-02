@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { BoardError, type BoardStore } from './store.ts'
 import { samePath, writeJsonAtomic } from './fs-atomic.ts'
 import { coordinationContext, withCoordinationContext } from '../src/task-coordination.ts'
+import { selectExecutionRun, summarizeExecution } from '../src/execution-overview.ts'
 import { assertTaskBranch, captureGitBaseline } from './git.ts'
 import type { AttachmentStore } from './attachments.ts'
 import { CodexRpc, type CodexConnection, type CodexConnector, type RpcMessage } from './codex-rpc.ts'
@@ -473,6 +474,18 @@ export class CodexService {
   list(taskId: string): CodexRun[] {
     const { map } = this.buildQueueMeta()
     return [...this.runs.values()].filter((run) => run.taskId === taskId).sort((a, b) => b.createdAt - a.createdAt).map((run) => this.toPublicRun(run, map))
+  }
+  summaries() {
+    const byTask = new Map<string, StoredRun[]>()
+    const taskIds = new Set(this.board.snapshot().tasks.map((task) => task.id))
+    for (const run of this.runs.values()) {
+      if (!taskIds.has(run.taskId)) continue
+      const group = byTask.get(run.taskId) ?? []
+      group.push(run)
+      byTask.set(run.taskId, group)
+    }
+    const { map } = this.buildQueueMeta()
+    return [...byTask.values()].map((runs) => summarizeExecution(this.toPublicRun(selectExecutionRun(runs)!, map)))
   }
   listAll(): CodexRun[] {
     const { map } = this.buildQueueMeta()

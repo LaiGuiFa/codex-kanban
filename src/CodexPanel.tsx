@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown, Copy, Eye, Play, RefreshCw, ShieldAlert, Square, Terminal } from 'lucide-react'
 import { BoardRequestError, serviceRequest } from './api'
+import { selectExecutionRun } from './execution-overview'
 import { usePageVisible } from './hooks/usePageVisible'
 import { isSseLive, onServerEvent } from './sse'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
@@ -112,7 +113,7 @@ export function CodexPanel({
     fromSaved: initialUseSavedModel,
   })
   const endpoint = `/api/tasks/${encodeURIComponent(task.id)}/codex/runs`
-  const current = runs.find((run) => run.id === selected) ?? runs[0]
+  const current = runs.find((run) => run.id === selected) ?? selectExecutionRun(runs)
   const currentId = current?.id
   const currentPermission = current?.requested.permission
   const currentApproval = current?.requested.approval

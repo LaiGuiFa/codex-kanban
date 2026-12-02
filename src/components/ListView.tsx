@@ -2,6 +2,8 @@ import { ListChecks, Plus, Search, Trash2 } from 'lucide-react'
 import { modelLabel, STATUSES, taskProject, type Project, type Task } from '../data'
 import type { CodexModel } from '../codex-types'
 import { ProjectDot, relativeTime, STATUS_ICONS, UrgencyMark } from './ui'
+import type { ExecutionSummary } from '../execution-overview'
+import { ExecutionBadge } from './ExecutionBadge'
 
 export function ListView({
   filtered,
@@ -9,6 +11,8 @@ export function ListView({
   codexModels,
   hasFilters,
   onOpenTask,
+  executions = [],
+  onOpenExecution,
   onTrashTask,
   onResetFilters,
   onNewTask,
@@ -18,6 +22,8 @@ export function ListView({
   codexModels: CodexModel[]
   hasFilters: boolean
   onOpenTask: (id: string) => void
+  executions?: ExecutionSummary[]
+  onOpenExecution?: (id: string) => void
   onTrashTask: (id: string) => void
   onResetFilters: () => void
   onNewTask: () => void
@@ -56,6 +62,7 @@ export function ListView({
                     <span className="task-id">{task.id}</span>
                     <strong>{task.title}</strong>
                   </button>
+                  <ExecutionBadge summary={executions.find((entry) => entry.taskId === task.id)} onOpen={() => (onOpenExecution ?? onOpenTask)(task.id)} />
                 </td>
                 <td>
                   <span className="status-pill" style={{ color: s.color }}>

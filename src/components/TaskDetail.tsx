@@ -1,4 +1,4 @@
-import { useCallback, useContext, useState } from 'react'
+import { useCallback, useContext, useEffect, useState } from 'react'
 import {
   Bot,
   Check,
@@ -100,6 +100,7 @@ export function TaskDetail({
   const saving = useContext(SavingContext)
   const [showDiff, setShowDiff] = useState(false)
   const [activeTab, setActiveTab] = useState<DetailTab>(initialTab)
+  useEffect(() => { setActiveTab(initialTab) }, [initialTab])
   const selectTab = (tab: DetailTab) => {
     setActiveTab(tab)
     onTabChange?.(tab)

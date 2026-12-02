@@ -256,12 +256,20 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       if (url.pathname === '/api/board' && request.method === 'GET') { json(response, 200, store.snapshot()); return }
       const codexGlobalModels = url.pathname === '/api/codex/models'
       const codexQueue = url.pathname === '/api/codex/queue'
+      const codexSummaries = url.pathname === '/api/codex/summaries'
       const codexModels = /^\/api\/projects\/([^/]+)\/codex\/models$/.exec(url.pathname)
       const codexTask = /^\/api\/tasks\/([^/]+)\/codex\/runs$/.exec(url.pathname)
       const codexPreview = /^\/api\/tasks\/([^/]+)\/codex\/prompt-preview$/.exec(url.pathname)
       const codexAction = /^\/api\/codex\/runs\/([a-f0-9-]{36})\/(stop|refresh|approval)$/.exec(url.pathname)
-      if (codexGlobalModels || codexQueue || codexModels || codexTask || codexPreview || codexAction) {
+      if (codexGlobalModels || codexQueue || codexSummaries || codexModels || codexTask || codexPreview || codexAction) {
         if (!options.codex) throw new BoardError(503, 'codex_disabled', 'Codex 会话服务未启用。')
+        if (codexSummaries && request.method === 'GET') {
+          const acceptance = store.snapshot().tasks.filter((task) => task.status === 'in_acceptance').map((task) => ({
+            taskId: task.id,
+            eventId: [...task.activity].reverse().find((event) => event.kind === 'review' || event.kind === 'status')?.id ?? String(task.createdAt),
+          }))
+          json(response, 200, { summaries: options.codex.summaries(), acceptance }); return
+        }
         if (codexQueue && request.method === 'GET') {
           json(response, 200, options.codex.queueSnapshot()); return
         }
