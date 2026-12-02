@@ -1397,3 +1397,15 @@
   .git-files { max-height: 150px; border-right: 0; border-bottom: 1px solid var(--border); }
   .git-patch pre { max-height: 40vh; }
 }
+
+.git-numbered-patch { max-height: 47vh; overflow: auto; padding: 8px 0; font: 12px/1.8 Consolas, monospace; tab-size: 4; }
+.diff-line { display: flex; min-width: 100%; width: max-content; }
+.diff-line-number { flex: 0 0 44px; width: 44px; padding: 0 6px; border: 0; border-right: 1px solid var(--border); color: #67736d; background: transparent; text-align: right; font: inherit; }
+.diff-line-number:not(:disabled):hover { background: #cde6db; color: #164d39; }
+.diff-line code { display: block; padding: 0 10px; white-space: pre; }
+.diff-feedback-editor { margin: 12px; font-size: 12px; }
+.diff-feedback-item { padding: 10px 0; border-top: 1px solid var(--border); }
+.diff-feedback-editor pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f7f5; padding: 8px; }
+.diff-feedback-editor textarea { width: 100%; }
+.execution-report { margin-top: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
+.execution-report h5 { margin: 14px 0 4px; font-size: 12px; }

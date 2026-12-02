@@ -100,7 +100,7 @@ export function Modal({
       className={`modal ${className}`}
       aria-labelledby={titleId}
       aria-busy={saving}
-      onCancel={(e) => { if (e.target !== e.currentTarget) return; if (saving) e.preventDefault(); else onClose() }}
+      onCancel={(e) => { if (e.target !== e.currentTarget) return; e.preventDefault(); if (!saving) onClose() }}
       onClick={(e) => {
         if (saving) return
         if (e.target === e.currentTarget) {

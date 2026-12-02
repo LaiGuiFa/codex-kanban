@@ -42,8 +42,10 @@ export function CodexPanel({
   actionContainer = null,
   onStatusSummary,
   active = true,
+  reviewFeedback,
 }: {
   active?: boolean
+  reviewFeedback?: { id: string; text: string }
   task: Task
   project?: Project
   initialModels?: CodexModel[]
@@ -366,6 +368,18 @@ export function CodexPanel({
     }
     setMessage(next)
   })
+  const importedFeedback = useRef('')
+  useEffect(() => {
+    if (!reviewFeedback || !loaded || importedFeedback.current === reviewFeedback.id) return
+    importedFeedback.current = reviewFeedback.id
+    if (!canStart || !current?.threadId || live(current) || attempt || busy) {
+      setError('当前会话不可续聊；行内反馈保留在任务详情中，请恢复可续聊状态后重新填入。')
+      return
+    }
+    const next = message.trim() ? `${message}\n\n${reviewFeedback.text}` : reviewFeedback.text
+    if (next.length > MAX_FOLLOWUP_MESSAGE_LENGTH) { setError('补充消息超过 10000 字，原输入和行内反馈均已保留。'); return }
+    setMessage(next); setContinuing(true); setFullAccess(false); setError('')
+  }, [reviewFeedback, loaded, canStart, current, attempt, busy, message])
   const submitDisabled = busy || (!attempt && (!canStart || (permission === 'danger-full-access' && !fullAccess) || (continuing && !message.trim())))
   const submitButton = (
     <button type="submit" form={formId} className="button primary" disabled={submitDisabled}>

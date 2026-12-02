@@ -44,4 +44,4 @@ export interface GitOverview {
     taskChangedCount: number
   }
 }
-export interface GitPatch { text: string; truncated: boolean; binary: boolean }
+export interface GitPatch { text: string; truncated: boolean; binary: boolean; version?: string }

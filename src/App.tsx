@@ -86,11 +86,18 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(initialPrefs.sidebarCollapsed)
   const searchRef = useRef<HTMLInputElement>(null)
   const [attention, setAttention] = useState<AttentionFilter>('all')
+  const unsavedFeedback = useRef(false)
+  const detailIdRef = useRef(detailId)
+  detailIdRef.current = detailId
+  const handleUnsavedFeedback = useCallback((dirty: boolean) => { unsavedFeedback.current = dirty }, [])
+  const allowTaskSwitch = (id: string) => detailIdRef.current === id || !unsavedFeedback.current || window.confirm('当前任务有未保存的行内反馈。切换任务将丢弃这些草稿，确定继续？')
   const openExecution = useCallback((id: string) => {
+    if (!allowTaskSwitch(id)) return
     setSection('tasks'); setSupervisorOpen(false); setDetailId(id); setDetailTab('codex')
   }, [])
 
   const openTaskDetail = useCallback((taskId: string) => {
+    if (!allowTaskSwitch(taskId)) return
     setSupervisorOpen(false)
     setDetailTab('overview')
     setDetailId(taskId)
@@ -794,6 +801,7 @@ export function App() {
         {detail && !form && !workspace.authenticationRevoked && (
           <TaskDetail
             key={detail.id}
+            onUnsavedFeedbackChange={handleUnsavedFeedback}
             task={detail}
             board={data}
             onSaveCoordination={(coordination, expectedVersion) => saveCoordination(detail.id, coordination, expectedVersion)}

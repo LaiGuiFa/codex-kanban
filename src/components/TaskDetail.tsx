@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import {
   Bot,
   Check,
@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import {
   isTaskProjectLocked,
+  MAX_COMMENT_TEXT,
   modelLabel,
   STATUSES,
   TASK_DECISIONS,
@@ -33,6 +34,10 @@ import type { CodexModel } from '../codex-types'
 import type { DetailTab } from '../ui-preferences'
 import { Attachments } from '../Attachments'
 import { GitDiff } from '../GitDiff'
+import { serviceRequest } from '../api'
+import type { GitPatch } from '../git-types'
+import { formatDiffFeedback, MAX_DIFF_FEEDBACK, type DiffFeedback } from '../diff-feedback'
+import { DiffFeedbackEditor } from './DiffFeedbackEditor'
 import { CodexPanel, type CodexStatusSummary } from '../CodexPanel'
 import { ReviewPanel, type ReviewStatusSummary } from '../ReviewPanel'
 import { Modal, ProjectDot, relativeTime, SavingContext, STATUS_ICONS, UrgencyMark } from './ui'
@@ -46,6 +51,7 @@ export function TaskDetail({
   task,
   board,
   onSaveCoordination,
+  onUnsavedFeedbackChange,
   onOpenTask,
   project,
   codexModels,
@@ -72,6 +78,7 @@ export function TaskDetail({
 }: {
   task: Task
   board?: Pick<BoardData, 'tasks' | 'trashedTasks'>
+  onUnsavedFeedbackChange?: (dirty: boolean) => void
   onSaveCoordination?: (coordination: TaskCoordination, expectedVersion: number) => Promise<boolean>
   onOpenTask?: (id: string) => void
   project?: Project
@@ -99,6 +106,81 @@ export function TaskDetail({
 }) {
   const saving = useContext(SavingContext)
   const [showDiff, setShowDiff] = useState(false)
+  const [diffFeedback, setDiffFeedback] = useState<DiffFeedback[]>([])
+  const feedbackRef = useRef(diffFeedback)
+  feedbackRef.current = diffFeedback
+  const [feedbackBusy, setFeedbackBusy] = useState(false)
+  const busyRef = useRef(false)
+  const alive = useRef(true)
+  const validationSequence = useRef(0)
+  const scope = `${task.id}\0${task.projectId}\0${project?.id ?? ''}\0${project?.path ?? ''}\0${task.targetBranch ?? ''}`
+  const scopeRef = useRef(scope)
+  if (scopeRef.current !== scope) { scopeRef.current = scope; validationSequence.current++ }
+  const [feedbackError, setFeedbackError] = useState('')
+  const [continuationFeedback, setContinuationFeedback] = useState<{ id: string; text: string }>()
+  const endpoint = `/api/projects/${encodeURIComponent(project?.id ?? '')}/git?taskId=${encodeURIComponent(task.id)}`
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  useEffect(() => {
+    const dirty = diffFeedback.length > 0
+    onUnsavedFeedbackChange?.(dirty)
+    const warn = (event: BeforeUnloadEvent) => { if (dirty) { event.preventDefault(); event.returnValue = '' } }
+    window.addEventListener('beforeunload', warn)
+    return () => { onUnsavedFeedbackChange?.(false); window.removeEventListener('beforeunload', warn) }
+  }, [diffFeedback.length, onUnsavedFeedbackChange])
+  const checkFeedback = useCallback(async () => {
+    const validation = ++validationSequence.current
+    const requestedScope = scopeRef.current
+    const snapshot = feedbackRef.current
+    if (!snapshot.length || !project?.path) return []
+    const requests = new Map<string, Promise<GitPatch | undefined>>()
+    for (const item of snapshot) {
+      const key = `${item.mode}\0${item.path}`
+      if (!requests.has(key)) requests.set(key, serviceRequest(`${endpoint}&mode=${item.mode}&path=${encodeURIComponent(item.path)}`).then((value) => value as GitPatch).catch(() => undefined))
+    }
+    const results = new Map<string, GitPatch | undefined>()
+    await Promise.all([...requests].map(async ([key, request]) => { results.set(key, await request) }))
+    const checked = snapshot.map((item): DiffFeedback => {
+      const patch = results.get(`${item.mode}\0${item.path}`)
+      return { ...item, state: item.projectId !== project.id || item.taskId !== task.id ? 'stale' : !patch ? 'unchecked' : patch.version !== item.version || patch.binary || patch.truncated ? 'stale' : 'current' }
+    })
+    if (!alive.current || validation !== validationSequence.current || requestedScope !== scopeRef.current) return []
+    setDiffFeedback((current) => current.map((item) => ({ ...item, state: checked.find((entry) => entry.id === item.id)?.state ?? item.state })))
+    return checked
+  }, [endpoint, project?.path, project?.id, task.id])
+  const refreshFeedback = useCallback(() => { if (!busyRef.current && !document.hidden) void checkFeedback() }, [checkFeedback])
+  useEffect(() => {
+    if (!diffFeedback.length) return
+    refreshFeedback()
+    const timer = setInterval(refreshFeedback, 15_000)
+    window.addEventListener('focus', refreshFeedback)
+    return () => { clearInterval(timer); window.removeEventListener('focus', refreshFeedback) }
+  }, [diffFeedback.length, refreshFeedback, task.version])
+  const exportFeedback = async (destination: 'check' | 'comment' | 'continue') => {
+    if (busyRef.current) return
+    busyRef.current = true; setFeedbackBusy(true); setFeedbackError('')
+    try {
+      const checked = await checkFeedback()
+      if (!alive.current || destination === 'check') return
+      if (!checked.length || checked.some((item) => item.state !== 'current')) throw new Error('有过期或未核对的意见，请先重新定位；原上下文和输入已保留。')
+      if (checked.some((item) => !item.comment.trim())) throw new Error('请填写每条意见，或删除不需要的意见。')
+      const text = formatDiffFeedback(checked)
+      const max = destination === 'comment' ? MAX_COMMENT_TEXT : 10_000
+      if (text.length > max) throw new Error(`汇总超过 ${max} 字，请精简或分批保存；当前草稿已保留。`)
+      if (destination === 'comment') {
+        if (!await onComment(text)) throw new Error('保存评论未成功，草稿已保留，请核对后重试。')
+        if (alive.current) setDiffFeedback([])
+      } else {
+        setContinuationFeedback({ id: crypto.randomUUID(), text }); setShowDiff(false); selectTab('codex')
+      }
+    } catch (error) { if (alive.current) setFeedbackError(error instanceof Error ? error.message : '反馈操作失败，草稿已保留。') }
+    finally { busyRef.current = false; if (alive.current) setFeedbackBusy(false) }
+  }
+  const confirmLeave = () => {
+    if (busyRef.current) { setFeedbackError('正在核对或保存反馈，请稍后再关闭。'); return false }
+    return !feedbackRef.current.length || window.confirm('当前任务有未保存的行内反馈。离开将丢弃这些草稿，确定继续？')
+  }
+  const feedbackEditor = <DiffFeedbackEditor items={diffFeedback} busy={feedbackBusy} error={feedbackError} onChange={setDiffFeedback} onCheck={() => void exportFeedback('check')} onSave={() => void exportFeedback('comment')} onContinue={() => void exportFeedback('continue')} />
+
   const [activeTab, setActiveTab] = useState<DetailTab>(initialTab)
   useEffect(() => { setActiveTab(initialTab) }, [initialTab])
   const selectTab = (tab: DetailTab) => {
@@ -154,7 +236,7 @@ export function TaskDetail({
       }
       headerActions={
         <>
-          <button type="button" className="button secondary compact-btn" disabled={unavailable || saving} onClick={onEdit}>
+          <button type="button" className="button secondary compact-btn" disabled={unavailable || saving} onClick={() => { if (confirmLeave()) onEdit() }}>
             <Pencil size={13} />
             编辑
           </button>
@@ -164,14 +246,14 @@ export function TaskDetail({
             aria-label="移入垃圾箱"
             title="移入垃圾箱（可随时还原）"
             disabled={unavailable || saving}
-            onClick={onDelete}
+            onClick={() => { if (confirmLeave()) onDelete() }}
           >
             <Trash2 size={13} />
             移入垃圾箱
           </button>
         </>
       }
-      onClose={onClose}
+      onClose={() => { if (confirmLeave()) onClose() }}
       className="detail-modal"
       feedback={feedback}
       unavailable={unavailable}
@@ -189,6 +271,7 @@ export function TaskDetail({
         </div>
       )}
 
+      {!showDiff && feedbackEditor}
       <div className="detail-workspace">
         <div className="detail-main">
           <nav className="detail-tabs" role="tablist" aria-label="任务信息分类">
@@ -255,7 +338,7 @@ export function TaskDetail({
                       <h4>任务描述</h4>
                     </div>
                     {!task.description && (
-                      <button type="button" className="text-button inline-tool-btn" onClick={onEdit}>
+                      <button type="button" className="text-button inline-tool-btn" onClick={() => { if (confirmLeave()) onEdit() }}>
                         <Pencil size={12} />补充描述
                       </button>
                     )}
@@ -276,7 +359,7 @@ export function TaskDetail({
                         {checked}/{totalChecklist} 已完成 ({checklistPct}%)
                       </span>
                     ) : (
-                      <button type="button" className="text-button inline-tool-btn" onClick={onEdit}>
+                      <button type="button" className="text-button inline-tool-btn" onClick={() => { if (confirmLeave()) onEdit() }}>
                         <Plus size={12} />添加条件
                       </button>
                     )}
@@ -316,6 +399,7 @@ export function TaskDetail({
                 task={task}
                 project={project}
                 active={activeTab === 'codex'}
+                reviewFeedback={continuationFeedback}
                 initialModels={codexModels}
                 initialModelsLoaded={modelsLoaded}
                 onModelsLoaded={onModelsLoaded}
@@ -330,7 +414,7 @@ export function TaskDetail({
                 project={project}
                 reworkCount={reworkCount}
                 maxReworkCycles={maxReworkCycles}
-                onOpenSupervisor={onOpenSupervisor}
+                onOpenSupervisor={(id) => { if (confirmLeave()) onOpenSupervisor(id) }}
                 onRefreshSupervisor={onRefreshSupervisor}
                 onStatusSummary={handleReviewSummary}
               />
@@ -460,7 +544,7 @@ export function TaskDetail({
                 </button>
               )}
               {task.status !== 'done' && (
-                <button type="button" className="button secondary full-width" onClick={() => onOpenSupervisor(task.id)}>
+                <button type="button" className="button secondary full-width" onClick={() => { if (confirmLeave()) onOpenSupervisor(task.id) }}>
                   <Bot size={14} />请主管分析 / 优化
                 </button>
               )}
@@ -481,7 +565,7 @@ export function TaskDetail({
               className="sidebar-delete-trigger"
               aria-label="移入垃圾箱"
               title="移入垃圾箱，可随时还原"
-              onClick={onDelete}
+              onClick={() => { if (confirmLeave()) onDelete() }}
             >
               <Trash2 size={13} />
               移入垃圾箱
@@ -492,7 +576,11 @@ export function TaskDetail({
 
       {showDiff && project && (
         <Modal title="项目 Git diff" onClose={() => setShowDiff(false)} className="git-modal">
-          <GitDiff project={project} taskId={task.id} />
+          <GitDiff project={project} taskId={task.id} feedbackEditor={feedbackEditor} onRefreshFeedback={refreshFeedback} onAddFeedback={(item) => {
+            if (busyRef.current) return
+            if (feedbackRef.current.length >= MAX_DIFF_FEEDBACK) { setFeedbackError('最多保留 20 条意见，请先保存或删除。'); return }
+            setDiffFeedback((items) => [...items, item]); setFeedbackError('')
+          }} />
         </Modal>
       )}
     </Modal>

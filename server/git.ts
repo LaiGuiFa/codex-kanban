@@ -273,7 +273,7 @@ export async function projectGitOverview(path: string, baseline?: GitBaseline): 
   return current
 }
 
-export async function projectGitPatch(projectPath: string, path: string, mode: GitMode): Promise<GitPatch> {
+async function readGitPatch(projectPath: string, path: string, mode: GitMode): Promise<GitPatch> {
   const repo = await repository(projectPath)
   const root = repo.root
   await checkedPath(root, path)
@@ -294,10 +294,18 @@ export async function projectGitPatch(projectPath: string, path: string, mode: G
       try { text = new TextDecoder('utf-8', { fatal: true }).decode(data, { stream: info.size > MAX_DIFF_BYTES }) }
       catch { return { text: '二进制或非 UTF-8 文件，不提供文本预览。', truncated: info.size > MAX_DIFF_BYTES, binary: true } }
       if (data.includes(0)) return { text: '二进制文件，不提供文本预览。', truncated: false, binary: true }
-      return capPatch(`diff --git a/${path} b/${path}\nnew file\n--- /dev/null\n+++ b/${path}\n` + text.split('\n').map((line) => `+${line}`).join('\n'), info.size > MAX_DIFF_BYTES)
+      const lines = text ? text.split('\n') : []
+      if (text.endsWith('\n')) lines.pop()
+      return capPatch(`diff --git a/${path} b/${path}\nnew file\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines.length} @@\n` + lines.map((line) => `+${line}`).join('\n') + (text && !text.endsWith('\n') ? '\n\\ No newline at end of file' : ''), info.size > MAX_DIFF_BYTES)
     } finally { await handle.close() }
   }
   const result = await git(repo, ['diff', ...diffArgs, ...(mode === 'staged' ? ['--cached'] : []), '--unified=3', '-M', '--', ...(file.oldPath ? [file.oldPath] : []), path], MAX_DIFF_BYTES, true)
   const stat = mode === 'staged' ? file.staged : file.unstaged
   return capPatch(result.text || '该文件当前没有可显示的文本差异，请刷新核对。', result.truncated, stat?.added === null)
+}
+
+// 轻量内容标识用于核对行内意见，不保存文件快照或写 Git 对象。
+export async function projectGitPatch(projectPath: string, path: string, mode: GitMode): Promise<GitPatch> {
+  const patch = await readGitPatch(projectPath, path, mode)
+  return { ...patch, version: createHash('sha256').update(JSON.stringify([projectPath, path, mode, patch.text, patch.binary, patch.truncated])).digest('hex') }
 }

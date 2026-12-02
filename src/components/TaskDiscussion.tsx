@@ -3,6 +3,7 @@ import { Circle, MessageSquare, Send } from 'lucide-react'
 import { ACTIVITY_LABELS, MAX_COMMENT_TEXT, type Task } from '../data'
 import { loadUiPreferences, saveUiPreferences, type DiscussionFilter } from '../ui-preferences'
 import { relativeTime } from './ui'
+import { ExecutionReport } from './ExecutionReport'
 
 export function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: string) => Promise<boolean> }) {
   const [body, setBody] = useState('')
@@ -64,6 +65,7 @@ export function TaskDiscussion({ task, onComment }: { task: Task; onComment: (bo
                     </time>
                   </div>
                   <p>{event.text}</p>
+                  <ExecutionReport event={event} task={task} />
                 </div>
               </li>
             ))}
