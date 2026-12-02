@@ -82,6 +82,7 @@ export type SupervisorProposalStatus = 'pending' | 'applied' | 'dismissed'
 
 export interface SupervisorProposal {
   coordination?: TaskCoordination
+  taskVersion?: number
   coordinationTaskVersion?: number
   id: string
   kind: SupervisorProposalKind

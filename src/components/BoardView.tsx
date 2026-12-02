@@ -5,6 +5,7 @@ import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
 import { DRAG_TYPE, STATUS_ICONS } from './ui'
 import { TaskCard } from './TaskCard'
 import type { ExecutionSummary } from '../execution-overview'
+import type { BoardData } from '../data'
 
 export function BoardView({
   filtered,
@@ -21,6 +22,7 @@ export function BoardView({
   onMoveTask,
   onOpenTask,
   executions = [],
+  coordinationBoard,
   onOpenExecution,
   onTrashTask,
   onQuickAdd,
@@ -40,6 +42,7 @@ export function BoardView({
   onMoveTask: (id: string, status: Status) => void
   onOpenTask: (id: string) => void
   executions?: ExecutionSummary[]
+  coordinationBoard?: Pick<BoardData, 'tasks' | 'trashedTasks'>
   onOpenExecution?: (id: string) => void
   onTrashTask: (id: string) => void
   onQuickAdd: (status: Status) => void
@@ -102,6 +105,7 @@ export function BoardView({
                     project={taskProject(task, projects)}
                     codexModels={codexModels}
                     execution={executions.find((entry) => entry.taskId === task.id)}
+                    coordinationBoard={coordinationBoard}
                     onOpenExecution={() => (onOpenExecution ?? onOpenTask)(task.id)}
                     queueInfo={queueStatus?.queuedRuns.find((entry) => entry.taskId === task.id)}
                     nowTick={nowTick}

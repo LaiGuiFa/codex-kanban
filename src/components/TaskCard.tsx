@@ -13,6 +13,8 @@ import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
 import { DRAG_TYPE, formatCooldown, ProjectDot, relativeTime, UrgencyMark } from './ui'
 import type { ExecutionSummary } from '../execution-overview'
 import { ExecutionBadge } from './ExecutionBadge'
+import { CoordinationBadge } from './CoordinationBadge'
+import type { BoardData } from '../data'
 
 export function TaskCard({
   task,
@@ -20,6 +22,7 @@ export function TaskCard({
   codexModels,
   queueInfo,
   execution,
+  coordinationBoard,
   onOpenExecution,
   nowTick,
   isDragging = false,
@@ -32,6 +35,7 @@ export function TaskCard({
   codexModels: CodexModel[]
   queueInfo?: CodexQueueSnapshot['queuedRuns'][number]
   execution?: ExecutionSummary
+  coordinationBoard?: Pick<BoardData, 'tasks' | 'trashedTasks'>
   onOpenExecution?: () => void
   nowTick: number
   isDragging?: boolean
@@ -91,6 +95,7 @@ export function TaskCard({
 
       <h3>{task.title}</h3>
       <ExecutionBadge summary={execution} onOpen={onOpenExecution ?? onOpen} />
+      <CoordinationBadge task={task} board={coordinationBoard} onOpen={onOpen} />
 
       {summaryLine && <p className="card-description">{summaryLine}</p>}
 

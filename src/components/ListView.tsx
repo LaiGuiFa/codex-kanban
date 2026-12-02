@@ -4,6 +4,8 @@ import type { CodexModel } from '../codex-types'
 import { ProjectDot, relativeTime, STATUS_ICONS, UrgencyMark } from './ui'
 import type { ExecutionSummary } from '../execution-overview'
 import { ExecutionBadge } from './ExecutionBadge'
+import { CoordinationBadge } from './CoordinationBadge'
+import type { BoardData } from '../data'
 
 export function ListView({
   filtered,
@@ -12,6 +14,7 @@ export function ListView({
   hasFilters,
   onOpenTask,
   executions = [],
+  coordinationBoard,
   onOpenExecution,
   onTrashTask,
   onResetFilters,
@@ -23,6 +26,7 @@ export function ListView({
   hasFilters: boolean
   onOpenTask: (id: string) => void
   executions?: ExecutionSummary[]
+  coordinationBoard?: Pick<BoardData, 'tasks' | 'trashedTasks'>
   onOpenExecution?: (id: string) => void
   onTrashTask: (id: string) => void
   onResetFilters: () => void
@@ -63,6 +67,7 @@ export function ListView({
                     <strong>{task.title}</strong>
                   </button>
                   <ExecutionBadge summary={executions.find((entry) => entry.taskId === task.id)} onOpen={() => (onOpenExecution ?? onOpenTask)(task.id)} />
+                  <CoordinationBadge task={task} board={coordinationBoard} onOpen={() => onOpenTask(task.id)} />
                 </td>
                 <td>
                   <span className="status-pill" style={{ color: s.color }}>

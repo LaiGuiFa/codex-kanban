@@ -773,6 +773,7 @@ export function App() {
                   {view === 'board' ? (
                     <BoardView
                       filtered={filtered}
+                      coordinationBoard={data}
                       projects={data.projects}
                       codexModels={codexModels}
                       queueStatus={queueStatus}
@@ -794,6 +795,7 @@ export function App() {
                   ) : (
                     <ListView
                       filtered={filtered}
+                      coordinationBoard={data}
                       projects={data.projects}
                       codexModels={codexModels}
                       hasFilters={hasFilters}

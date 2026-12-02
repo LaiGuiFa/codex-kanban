@@ -869,18 +869,34 @@ export class CodexService {
       await assertTaskBranch(run.cwd, run.targetBranch)
       const freshBoard = this.board.snapshot()
       const freshTask = freshBoard.tasks.find((task) => task.id === run.taskId)
-      if (!freshTask) throw new BoardError(409, 'task', '任务已不存在，未发送执行请求。')
+      if (!freshTask || freshTask.version !== launchedVersion) throw new BoardError(409, 'conflict', '启动前任务已更新，未发送执行请求，请核对最新内容后重新启动。')
       const blockers = coordinationContext(freshTask, freshBoard).startBlockers
       if (blockers.length) throw new BoardError(409, 'task_blocked', blockers.join('；'))
       const prompt = withCoordinationContext(run.basePrompt ?? run.prompt, freshTask, freshBoard)
       await this.change(id, (current) => { current.prompt = prompt })
-      submitted = true
+      // 等待已入队的台账保存，在同一同步回调中复核并发出 RPC，避免保存提示词期间的范围变化被漏过。
+      // 不等待模型结果占用台账队列；提前接住拒绝，发送结果未知仍按原规则保留占位。
+      let turnResult: Promise<{ value?: any; error?: unknown }> | undefined
+      await this.board.mutate(undefined, (board) => {
+        if (connectionFailure) throw connectionFailure
+        if (this.closing || this.get(id).status !== 'running') throw new BoardError(503, 'closed', '服务已关闭或启动已取消，任务消息未发送。')
+        const task = board.tasks.find((entry) => entry.id === run.taskId)
+        if (!task || task.version !== launchedVersion || task.status !== 'in_progress' || task.targetBranch !== run.targetBranch || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '发送前任务或项目已更新，未发送执行请求，请重新确认。')
+        const blockers = coordinationContext(task, board).startBlockers
+        if (blockers.length) throw new BoardError(409, 'task_blocked', blockers.join('；'))
+        if (withCoordinationContext(run.basePrompt ?? run.prompt, task, board) !== prompt) throw new BoardError(409, 'conflict', '发送前交接或共享决定已更新，未发送执行请求，请重新确认。')
+        submitted = true
+        turnResult = rpc!.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: prompt }, ...imageInputs] }).then((value) => ({ value }), (error: unknown) => ({ error }))
+        return false
+      })
       if (this.startInterval?.runId === id) {
         this.startInterval.readyAt = Date.now() + this.startIntervalMs
         this.emitChanged({})
         this.scheduleDispatch()
       }
-      const started = await rpc.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: prompt }, ...imageInputs] })
+      const outcome = await turnResult!
+      if ('error' in outcome) throw outcome.error
+      const started = outcome.value
       await this.change(id, (current) => { if (typeof started.turn?.id === 'string' && (!current.turnId || current.turnId === started.turn.id)) current.turnId = started.turn.id })
     } catch (error) {
       try {

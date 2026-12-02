@@ -501,7 +501,9 @@ export class SupervisorService {
           const task = draft.tasks.find((entry) => entry.id === found.taskId)
           if (!task) throw new BoardError(404, 'task', '目标任务已不存在，无法应用优化提案。')
           if (task.status === 'done') throw new BoardError(409, 'human_only', '已完成任务不能通过提案修改。')
-          if (found.coordination && task.version !== found.coordinationTaskVersion) throw new BoardError(409, 'task_version', '交接提案生成后任务已更新，请主管根据最新记录重新提出建议，避免覆盖已确认决定。')
+          // 旧交接提案可沿用原版本字段；无版本的历史正文提案须重新生成。
+          const proposalVersion = found.taskVersion ?? (found.coordination ? found.coordinationTaskVersion : undefined)
+          if (proposalVersion === undefined || task.version !== proposalVersion) throw new BoardError(409, 'task_version', '提案生成后任务已更新或缺少版本依据，请主管根据最新记录重新提出建议，避免覆盖人工修改。')
           if (found.title) task.title = found.title
           if (found.coordination) task.coordination = { ...task.coordination, ...structuredClone(found.coordination) }
           if (found.description !== undefined) task.description = found.description
@@ -1040,6 +1042,7 @@ export class SupervisorService {
           createdAt: now,
           summary: item.summary,
           coordination: item.coordination,
+          taskVersion: taskVersions.get(task.id),
           ...(item.coordination ? { coordinationTaskVersion: taskVersions.get(task.id) } : {}),
           taskId: task.id,
           title: item.title,

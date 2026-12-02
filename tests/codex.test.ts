@@ -467,6 +467,54 @@ test('连接等待期间任务已修改时拒绝发送，不覆盖人工状态',
   } finally { f.mock.releaseConnect(); await f.close() }
 })
 
+for (const point of ['status_saved', 'prompt_saved'] as const) {
+  for (const change of ['scope', 'decision', 'project'] as const) {
+    test(`发送末段 ${point} 后 ${change} 变化，按任务范围及固定目录核验`, async () => {
+      const f = await fixture({ hold: true })
+      await f.board.mutate(undefined, (board) => {
+        board.tasks[0].coordination = { group: '迁移' }
+        board.tasks.push({ ...structuredClone(board.tasks[0]), id: 'decision-source', coordination: {
+          group: '迁移', decisions: [{ id: 'd1', topic: '字段', conclusion: '旧结论', status: 'confirmed' }],
+        } })
+      })
+      let runningEvents = 0
+      let edited: Promise<unknown> | undefined
+      const unsubscribe = f.service.onChanged((event) => {
+        if (event.status !== 'running' || edited) return
+        if (++runningEvents !== (point === 'status_saved' ? 1 : 2)) return
+        edited = f.board.mutate(undefined, (board) => {
+          if (change === 'scope') board.tasks[0].title = '人工更新的任务范围'
+          if (change === 'decision') board.tasks[1].coordination!.decisions![0].conclusion = '人工最新结论'
+          if (change === 'project') board.projects[0].path = join(f.directory, 'changed-project')
+        })
+      })
+      try {
+        await f.service.start(f.taskId, f.args())
+        if (change === 'project') {
+          await waitFor(f.service, f.taskId, (run) => !!run.turnId)
+          assert.equal(f.mock.calls.find((call) => call.method === 'turn/start')!.params.cwd, f.directory)
+          assert.equal(f.board.snapshot().tasks[0].projectSnapshot?.path, f.directory)
+        } else if (point === 'status_saved' && change === 'decision') {
+          const run = await waitFor(f.service, f.taskId, (run) => run.status === 'failed' || !!run.turnId)
+          const sent = f.mock.calls.find((call) => call.method === 'turn/start')
+          if (run.status === 'failed') assert.equal(sent, undefined)
+          else assert.match(sent!.params.input[0].text, /人工最新结论/)
+        } else {
+          const failed = await waitFor(f.service, f.taskId, (run) => run.status === 'failed')
+          assert.match(failed.error!, /已更新/)
+          assert.equal(f.mock.calls.some((call) => call.method === 'turn/start'), false)
+        }
+        assert.ok(edited)
+        await edited
+        const board = f.board.snapshot()
+        if (change === 'scope') assert.equal(board.tasks[0].title, '人工更新的任务范围')
+        if (change === 'decision') assert.equal(board.tasks[1].coordination!.decisions![0].conclusion, '人工最新结论')
+        if (change === 'project') assert.equal(board.projects[0].path, join(f.directory, 'changed-project'))
+      } finally { unsubscribe(); await f.close() }
+    })
+  }
+}
+
 test('同一任务多次满载退出只占一个冷却槽位，进行中任务可复用名额', async () => {
   const f = await fixture({}, { maxConcurrent: 2, cooldownMs: 300_000 })
   try {

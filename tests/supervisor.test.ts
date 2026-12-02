@@ -3,13 +3,17 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { BoardStore } from '../server/store.ts'
 import { CodexService } from '../server/codex.ts'
 import { SupervisorService, extractJsonObject } from '../server/supervisor.ts'
 import { createBoardServer } from '../server/http.ts'
 import { createDemoBoard, EXECUTION_COOLDOWN_MS, MAX_IN_PROGRESS_TASKS } from '../src/data.ts'
+import { handleUpdateCoordination } from '../server/task-routes.ts'
+import { coordinationContext } from '../src/task-coordination.ts'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type { CodexConnector, RpcMessage } from '../server/codex-rpc.ts'
 import type { CodexStart } from '../src/codex-types.ts'
 import { MAX_SUPERVISOR_PROMPT_SHORTCUTS, MAX_SUPERVISOR_PROMPT_TITLE, MAX_SUPERVISOR_PROMPT_LENGTH } from '../src/supervisor-types.ts'
@@ -108,6 +112,7 @@ function createMockCodex(responder: (ctx: MockTurnContext) => string | Promise<s
 async function setupEnv(
   supervisorResponder: (ctx: MockTurnContext) => string | Promise<string>,
   options: {
+    projectPath?: string
     workerResponder?: (ctx: MockTurnContext) => string
     supervisorMockOptions?: Parameters<typeof createMockCodex>[1]
   } = {},
@@ -115,12 +120,13 @@ async function setupEnv(
   const directory = await mkdtemp(join(tmpdir(), 'kanban-supervisor-'))
   const board = await BoardStore.open(directory)
   const data = createDemoBoard()
-  data.projects = [{ ...data.projects[0], path: directory }]
+  data.projects = [{ ...data.projects[0], path: options.projectPath ?? directory }]
   data.tasks = [
     { ...data.tasks[0], id: 'KB-001', projectId: 'kanban', status: 'todo', title: '修复登录校验逻辑', description: '请修改服务端登录校验逻辑并补充测试。' },
     { ...data.tasks[1], id: 'KB-002', projectId: 'kanban', status: 'todo', title: '排查启动慢的原因', description: '只排查和输出诊断报告，不要修改代码。' },
   ]
   data.nextNumber = 3
+  if (options.projectPath) for (const task of data.tasks) task.targetBranch = 'main'
   await board.replace(0, data)
 
   const workerMock = createMockCodex(options.workerResponder ?? (() => '已完成代码修改，共修改 2 个文件并通过单测。'))
@@ -166,6 +172,119 @@ async function setupEnv(
     },
   }
 }
+
+test('阶段四专用仓库流程：提案、交接排队、决定撤销、阻塞、删除还原及补证闭环', { skip: !process.env.KANBAN_FLOW_REPO }, async () => {
+  const repository = process.env.KANBAN_FLOW_REPO!
+  const git = promisify(execFile)
+  const capture = async () => {
+    const files: Array<[string, string]> = []
+    const walk = async (relative = '') => {
+      for (const entry of await readdir(join(repository, relative), { withFileTypes: true })) {
+        if (entry.name === '.git') continue
+        const path = join(relative, entry.name)
+        if (entry.isDirectory()) await walk(path)
+        else if (entry.isFile()) files.push([path, createHash('sha256').update(await readFile(join(repository, path))).digest('hex')])
+      }
+    }
+    await walk()
+    return {
+      files: files.sort(([a], [b]) => a.localeCompare(b)),
+      status: (await git('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall'], { cwd: repository, windowsHide: true })).stdout,
+      head: (await git('git', ['rev-parse', 'HEAD'], { cwd: repository, windowsHide: true })).stdout,
+      index: await readFile(join(repository, '.git', 'index')).then((value) => createHash('sha256').update(value).digest('hex')).catch((error) => { if (error.code === 'ENOENT') return null; throw error }),
+    }
+  }
+  const before = await capture()
+  let propose = true
+  let reviewRound = 0
+  const env = await setupEnv(({ developerInstructions, prompt }) => {
+    if (developerInstructions?.includes('你是专职的「代码审查 Agent」')) {
+      reviewRound++
+      if (reviewRound === 2) throw new Error('模拟复审连接失败')
+      if (reviewRound === 1) return JSON.stringify({ verdict: 'needs_evidence', summary: '需要调用链依据', findings: [], evidenceRequests: ['核对实际调用参数：静态片段不足，请补调用点及测试输出'] })
+      if (reviewRound === 3) return JSON.stringify({ verdict: 'pass', summary: '补证后未发现问题', findings: [] })
+      return JSON.stringify({ verdict: 'changes_requested', summary: '补证确认调用缺陷', findings: [{ severity: 'minor', file: 'src/slugify.mjs', line: '1', issue: '模拟参数遗漏', suggestion: '补参数', reason: '模拟调用缺参', impact: '模拟查询不全', verification: '人工核对调用点' }] })
+    }
+    if (propose) {
+      propose = false
+      return JSON.stringify({ reply: '强耦合工作保留阶段清单，独立诊断可单独建卡', proposals: [
+        { kind: 'optimize_task', taskId: 'KB-002', summary: '明确交付边界', description: '仅消费基础接口；局部结果编辑待确认，不阻塞其他步骤。', checklist: ['核对查询入口', '记录独立验证依据'] },
+        { kind: 'create_task', projectId: 'kanban', title: '独立诊断报告', summary: '可独立交付的诊断工作', description: '只输出诊断报告', checklist: ['提交诊断依据'] },
+      ] })
+    }
+    return JSON.stringify({ reply: '保留人工决定及证据边界', actions: prompt.includes('review_completed') || prompt.includes('复审失败后尝试流转')
+      ? [{ kind: 'move_task', taskId: 'KB-002', to: reviewRound === 4 ? 'todo' : 'in_acceptance', reason: '模拟依审查结论流转' }] : [] })
+  }, { projectPath: repository })
+  const save = async (taskId: string, coordination: NonNullable<ReturnType<typeof env.board.snapshot>['tasks'][number]['coordination']>) => {
+    const task = env.board.snapshot().tasks.find((entry) => entry.id === taskId)!
+    await handleUpdateCoordination({ store: env.board }, taskId, { operationId: randomUUID(), expectedVersion: task.version, coordination })
+  }
+  const context = () => { const board = env.board.snapshot(); return coordinationContext(board.tasks.find((task) => task.id === 'KB-002')!, board) }
+  try {
+    await env.supervisor.chat({ message: '阶段四拆卡建议' })
+    await env.supervisor.waitIdle()
+    const proposals = env.supervisor.snapshot().messages.flatMap((message) => message.proposals ?? [])
+    assert.equal(proposals.length, 2)
+    assert.equal(env.board.snapshot().tasks.length, 2, '提案没有自动建卡')
+    await env.supervisor.applyProposal(proposals[0].id)
+    await env.supervisor.applyProposal(proposals[1].id)
+    assert.equal(env.board.snapshot().tasks.length, 3)
+    const decision = { id: 'd1', topic: '查询参数', conclusion: '仅传业务编号', status: 'confirmed' as const }
+    const blocker = { id: 'b1', kind: 'decision' as const, scope: 'step' as const, affectedWork: '结果编辑', reason: '空值规则待确认', owner: '业务负责人', resolution: '明确空值显示', status: 'open' as const }
+    await save('KB-001', { group: '迁移', decisions: [decision] })
+    await save('KB-002', { group: '迁移', dependencies: [{ taskId: 'KB-001', readyWhen: 'handoff', requirement: '可调用接口' }], blockers: [blocker] })
+    const queued = await env.startWorker('KB-002', 'read-only')
+    assert.equal(queued.status, 'queued')
+    assert.equal(env.workerMock.calls.some((call) => call.method === 'turn/start'), false)
+    await save('KB-001', { group: '迁移', decisions: [{ ...decision, conclusion: '最新确认：仅传 vtPatno' }], handoff: { ready: true, summary: '接口交付' } })
+    const completed = await env.waitWorkerDone('KB-002')
+    await env.supervisor.waitIdle()
+    assert.equal(completed.status, 'completed')
+    const input = env.workerMock.calls.find((call) => call.method === 'turn/start')!.params.input as Array<{ text: string }>
+    assert.match(input[0].text, /最新确认：仅传 vtPatno/)
+    assert.match(input[0].text, /仅限步骤，不阻塞整卡/)
+    const starts = env.workerMock.calls.filter((call) => call.method === 'turn/start').length
+    await save('KB-001', { group: '迁移', decisions: [{ ...decision, status: 'withdrawn' }], handoff: { ready: false, summary: '待重新确认' } })
+    assert.equal(context().dependencies[0].satisfied, false)
+    assert.match(context().decisions[0].status, /withdrawn/)
+    await env.board.mutate(undefined, (board) => {
+      const source = board.tasks.find((task) => task.id === 'KB-001')!
+      board.tasks = board.tasks.filter((task) => task.id !== source.id)
+      board.trashedTasks = [{ ...source, trashedAt: Date.now() }]
+    })
+    assert.match(context().dependencies[0].reason, /垃圾箱/)
+    await env.board.mutate(undefined, (board) => {
+      const { trashedAt: _trashedAt, ...source } = board.trashedTasks![0]
+      board.tasks.push(source); board.trashedTasks = []
+    })
+    await save('KB-001', { group: '迁移', handoff: { ready: true, summary: '重新确认交付' } })
+    await save('KB-002', { ...env.board.snapshot().tasks.find((task) => task.id === 'KB-002')!.coordination, blockers: [{ ...blocker, scope: 'task' }] })
+    assert.match(context().startBlockers[0], /空值规则/)
+    await save('KB-002', { ...env.board.snapshot().tasks.find((task) => task.id === 'KB-002')!.coordination, blockers: [{ ...blocker, status: 'resolved' }] })
+    assert.deepEqual(context().startBlockers, [])
+    assert.equal(env.workerMock.calls.filter((call) => call.method === 'turn/start').length, starts, '保存就绪不产生新执行')
+    await env.board.mutate(undefined, (board) => { board.tasks.find((task) => task.id === 'KB-002')!.status = 'in_review' })
+    for (const expected of ['needs_evidence', undefined, 'pass', 'changes_requested']) {
+      if (expected === 'pass' || expected === 'changes_requested') await env.board.mutate(undefined, (board) => {
+        const task = board.tasks.find((entry) => entry.id === 'KB-002')!
+        task.status = 'in_review'
+        task.activity.push({ id: randomUUID(), kind: 'comment', text: '人工补充调用点与测试输出（模拟依据）', createdAt: Date.now() })
+      })
+      await env.supervisor.startCodeReview('KB-002')
+      await env.supervisor.waitIdle()
+      const latest = env.supervisor.listReviews('KB-002')[0]
+      assert.equal(latest.report?.verdict, expected)
+      assert.equal(latest.status, expected ? 'completed' : 'failed')
+      if (!expected) {
+        await env.supervisor.chat({ message: '复审失败后尝试流转', taskId: 'KB-002' })
+        await env.supervisor.waitIdle()
+      }
+      assert.equal(env.board.snapshot().tasks.find((task) => task.id === 'KB-002')!.status, expected === 'pass' ? 'in_acceptance' : expected === 'changes_requested' ? 'todo' : 'in_review')
+    }
+    assert.equal(env.supervisor.snapshot().reworkCounts['KB-002'], 1, '只按有效缺陷结论计返工')
+    assert.deepEqual(await capture(), before, '专用仓库文件、索引及 HEAD 未改变')
+  } finally { await env.close() }
+})
 
 test('extractJsonObject 支持 fenced JSON、纯 JSON 与前后夹杂文字', () => {
   assert.deepEqual(extractJsonObject('```json\n{"reply":"ok"}\n```'), { reply: 'ok' })
@@ -668,6 +787,62 @@ for (const action of ['comment', 'move_task'] as const) {
     } finally { await env.close() }
   })
 }
+
+for (const field of ['title', 'description', 'checklist'] as const) {
+  test(`纯 ${field} 提案基于任务版本，拒绝覆盖推理期间及生成后的人工修改`, async () => {
+    let editDuringReasoning = false
+    let edited: Promise<unknown> | undefined
+    const patch = field === 'checklist' ? ['主管旧清单'] : '主管旧建议'
+    const env = await setupEnv(() => {
+      if (editDuringReasoning) edited = env.board.mutate(undefined, (b) => { b.tasks[0].description = '推理期间人工新需求' })
+      return JSON.stringify({ reply: '建议优化', actions: [{ kind: 'comment', taskId: 'KB-001', text: '本轮说明' }],
+        proposals: [{ kind: 'optimize_task', taskId: 'KB-001', summary: '完善需求', [field]: patch }] })
+    })
+    const propose = async () => {
+      await env.supervisor.chat({ message: '优化需求', taskId: 'KB-001' })
+      await env.supervisor.waitIdle()
+      return env.supervisor.snapshot().messages.flatMap((m) => m.proposals ?? []).findLast((p) => p.status === 'pending')!
+    }
+    try {
+      const fresh = await propose()
+      assert.equal(fresh.taskVersion, env.board.snapshot().tasks[0].version)
+      await env.supervisor.applyProposal(fresh.id)
+      const after = await propose()
+      await env.board.mutate(undefined, (b) => { b.tasks[0].description = '提案后人工新需求' })
+      const latest = env.board.snapshot()
+      await assert.rejects(env.supervisor.applyProposal(after.id), /任务已更新/)
+      assert.deepEqual(env.board.snapshot(), latest)
+      editDuringReasoning = true
+      const stale = await propose()
+      await edited
+      await assert.rejects(env.supervisor.applyProposal(stale.id), /任务已更新/)
+      assert.equal(env.board.snapshot().tasks[0].description, '推理期间人工新需求')
+    } finally { await env.close() }
+  })
+}
+
+test('重启保留提案版本；无版本历史正文提案拒绝应用，旧交接版本仍可用', async () => {
+  const env = await setupEnv(() => JSON.stringify({ reply: '建议', proposals: [
+    { kind: 'optimize_task', taskId: 'KB-001', summary: '正文', description: '旧正文' },
+    { kind: 'optimize_task', taskId: 'KB-002', summary: '交接', coordination: { group: '迁移' } },
+  ] }))
+  let reopened: SupervisorService | undefined
+  try {
+    await env.supervisor.chat({ message: '完善需求' })
+    await env.supervisor.waitIdle()
+    await env.supervisor.close()
+    const path = join(env.directory, 'supervisor', 'state.json')
+    const state = JSON.parse(await readFile(path, 'utf8'))
+    const proposals = state.messages.flatMap((m: any) => m.proposals ?? [])
+    assert.equal(proposals[0].taskVersion, env.board.snapshot().tasks[0].version)
+    for (const proposal of proposals) delete proposal.taskVersion
+    await writeFile(path, JSON.stringify(state))
+    reopened = await SupervisorService.open(env.directory, env.board, { connect: env.supervisorMock.connect })
+    await assert.rejects(reopened.applyProposal(proposals[0].id), /缺少版本依据/)
+    await reopened.applyProposal(proposals[1].id)
+    assert.equal(env.board.snapshot().tasks[1].coordination?.group, '迁移')
+  } finally { await reopened?.close(); await env.close() }
+})
 
 test('同轮动作提交后人工再更新决定，提案仍须拒绝覆盖', async () => {
   const env = await setupEnv(() => JSON.stringify({ reply: '记录情况并建议任务组',
