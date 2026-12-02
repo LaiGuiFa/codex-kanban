@@ -13,6 +13,12 @@ export interface ReviewStatusSummary {
   latestVerdict?: 'pass' | 'changes_requested' | 'needs_evidence' | 'failed'
 }
 
+export function summarizeReviews(reviews: CodeReviewRun[]): ReviewStatusSummary {
+  const latest = reviews[0]
+  const latestVerdict = !latest ? undefined : latest.status === 'failed' ? 'failed' : latest.status === 'completed' ? (latest.report?.verdict ?? 'changes_requested') : undefined
+  return { count: reviews.length, running: reviews.some((entry) => entry.status === 'running'), latestVerdict }
+}
+
 const SEVERITY_LABELS: Record<ReviewSeverity, string> = {
   blocker: '阻塞',
   major: '严重',
@@ -60,15 +66,7 @@ export function ReviewPanel({
   }
 
   useEffect(() => {
-    const latest = reviews[0]
-    const latestVerdict = !latest
-      ? undefined
-      : latest.status === 'failed'
-        ? 'failed'
-        : latest.status === 'completed'
-          ? (latest.report?.verdict ?? 'changes_requested')
-          : undefined
-    onStatusSummary?.({ count: reviews.length, running, latestVerdict })
+    onStatusSummary?.(summarizeReviews(reviews))
   }, [reviews, running, onStatusSummary])
 
   useEffect(() => onServerEvent('status', ({ live }) => setSseLive(live)), [])

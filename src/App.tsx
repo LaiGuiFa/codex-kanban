@@ -43,11 +43,13 @@ import { ListView } from './components/ListView'
 import { TrashView } from './components/TrashView'
 import { TaskForm } from './components/TaskForm'
 import { TaskDetail } from './components/TaskDetail'
+import { summarizeReviews } from './ReviewPanel'
 import { ProjectForm } from './components/ProjectForm'
 import { useBoardWorkspace } from './hooks/useBoardWorkspace'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
 import { useExecutionOverview } from './hooks/useExecutionOverview'
 import { NotificationSettings } from './components/NotificationSettings'
+import { readTaskLocation, taskLocationUrl, type TaskLocation } from './task-location'
 import { ATTENTION_LABELS, matchesAttention, type AttentionFilter } from './execution-overview'
 import {
   isProjectAvailable,
@@ -60,23 +62,33 @@ import {
 
 export function App() {
   const [initialPrefs] = useState(loadUiPreferences)
-  const [section, setSection] = useState<'tasks' | 'trash'>(initialPrefs.section)
-  const [projectId, setProjectId] = useState(initialPrefs.projectId)
+  const [initialLocation] = useState(() => readTaskLocation(window.location.search))
+  const [pendingLocation, setPendingLocation] = useState<TaskLocation | null>(initialLocation)
+  const navigateTaskRef = useRef<(id: string, tab: DetailTab) => void>(() => {})
+  const routeStarted = useRef(false)
+  const previousUrl = useRef(window.location.href)
+  const historyIndex = useRef(Number.isSafeInteger(window.history.state?.kanbanLocationIndex) ? Number(window.history.state.kanbanLocationIndex) : 0)
+  const displayedHistoryIndex = useRef(historyIndex.current)
+  const pendingPop = useRef<{ index: number | null } | null>(null)
+  const restoringHistory = useRef(false)
+  const replaceLocation = useRef(false)
+  const [section, setSection] = useState<'tasks' | 'trash'>(initialLocation ? 'tasks' : initialPrefs.section)
+  const [projectId, setProjectId] = useState(initialLocation?.projectId ?? initialPrefs.projectId)
   const [urgency, setUrgency] = useState<'all' | Urgency>(initialPrefs.urgency)
   const [query, setQuery] = useState(initialPrefs.query)
   const [sort, setSort] = useState<BoardSortMode>(initialPrefs.sort)
   const [view, setView] = useState<BoardViewMode>(initialPrefs.view)
   const [form, setForm] = useState<{ task?: Task; status: Status } | null>(null)
   const [detailId, setDetailId] = useState<string | null>(
-    initialPrefs.section === 'tasks' && !initialPrefs.supervisorOpen ? initialPrefs.detailId : null,
+    initialLocation ? initialLocation.taskId : initialPrefs.section === 'tasks' && !initialPrefs.supervisorOpen ? initialPrefs.detailId : null,
   )
-  const [detailTab, setDetailTab] = useState<DetailTab>(initialPrefs.detailTab)
+  const [detailTab, setDetailTab] = useState<DetailTab>(initialLocation?.tab ?? initialPrefs.detailTab)
   const [decision, setDecision] = useState<{ taskId: string; kind: TaskDecision } | null>(null)
   const [projectForm, setProjectForm] = useState<{ project?: Project } | null>(null)
   const [confirmTrashProject, setConfirmTrashProject] = useState<Project | null>(null)
   const [agentSettings, setAgentSettings] = useState(false)
   const [browserSettings, setBrowserSettings] = useState(false)
-  const [supervisorOpen, setSupervisorOpen] = useState(initialPrefs.supervisorOpen)
+  const [supervisorOpen, setSupervisorOpen] = useState(initialLocation ? false : initialPrefs.supervisorOpen)
   const [supervisorPromptOpen, setSupervisorPromptOpen] = useState(false)
   const [supervisorFocusTaskId, setSupervisorFocusTaskId] = useState<string | undefined>(undefined)
   const [dragId, setDragId] = useState<string | null>(null)
@@ -90,18 +102,9 @@ export function App() {
   const detailIdRef = useRef(detailId)
   detailIdRef.current = detailId
   const handleUnsavedFeedback = useCallback((dirty: boolean) => { unsavedFeedback.current = dirty }, [])
-  const allowTaskSwitch = (id: string) => detailIdRef.current === id || !unsavedFeedback.current || window.confirm('当前任务有未保存的行内反馈。切换任务将丢弃这些草稿，确定继续？')
-  const openExecution = useCallback((id: string) => {
-    if (!allowTaskSwitch(id)) return
-    setSection('tasks'); setSupervisorOpen(false); setDetailId(id); setDetailTab('codex')
-  }, [])
-
-  const openTaskDetail = useCallback((taskId: string) => {
-    if (!allowTaskSwitch(taskId)) return
-    setSupervisorOpen(false)
-    setDetailTab('overview')
-    setDetailId(taskId)
-  }, [])
+  const allowTaskSwitch = (id: string | null) => detailIdRef.current === id || !unsavedFeedback.current || window.confirm('当前任务有未保存的行内反馈。切换任务将丢弃这些草稿，确定继续？')
+  const openExecution = useCallback((id: string) => navigateTaskRef.current(id, 'codex'), [])
+  const openTaskDetail = useCallback((id: string) => navigateTaskRef.current(id, 'overview'), [])
 
   const handleClearDetailAndForm = useCallback((taskId: string) => {
     setDetailId((current) => {
@@ -240,9 +243,86 @@ export function App() {
     }
     setForm({ status })
   }, [data.projects.length, setToast])
+  const locationReady = boardLoaded && connected && !pairingModalOpen && !workspace.authenticationRevoked
+  const cancelLocation = () => {
+    const pop = pendingPop.current
+    pendingPop.current = null
+    setPendingLocation(null)
+    if (!pop) return
+    const delta = pop?.index == null ? 0 : displayedHistoryIndex.current - pop.index
+    if (delta) {
+      restoringHistory.current = true
+      window.history.go(delta)
+    } else {
+      // 非本应用创建的历史项没有索引，追加返回点，保留目标项供以后再次访问。
+      historyIndex.current++
+      displayedHistoryIndex.current = historyIndex.current
+      window.history.pushState({ kanbanLocationIndex: historyIndex.current }, '', previousUrl.current)
+    }
+  }
+  navigateTaskRef.current = (id, tab) => {
+    if (saving || form) { setToast({ text: '请先完成或关闭当前编辑，再打开任务定位。', error: true }); return }
+    pendingPop.current = null
+    setPendingLocation({ projectId: 'all', taskId: id, tab })
+  }
+  useEffect(() => {
+    const pop = (event: PopStateEvent) => {
+      const index = Number.isSafeInteger(event.state?.kanbanLocationIndex) ? Number(event.state.kanbanLocationIndex) : null
+      if (index !== null) historyIndex.current = index
+      if (restoringHistory.current) { restoringHistory.current = false; return }
+      pendingPop.current = { index }
+      const location = readTaskLocation(window.location.search) ?? { projectId: 'all', taskId: null, tab: 'overview' as const }
+      if (saving || form) {
+        cancelLocation()
+        return
+      }
+      setPendingLocation(location)
+    }
+    window.addEventListener('popstate', pop)
+    return () => window.removeEventListener('popstate', pop)
+  }, [saving, form])
+  useEffect(() => {
+    if (!locationReady || !pendingLocation) return
+    const target = data.tasks.find((task) => task.id === pendingLocation.taskId)
+    // 导航可能等待断线恢复；落地时重新核对等待期间新增的草稿与保存状态。
+    if (saving || form || !allowTaskSwitch(target?.id ?? null)) {
+      cancelLocation()
+      return
+    }
+    replaceLocation.current = pendingPop.current !== null
+    pendingPop.current = null
+    setSection('tasks'); setSupervisorOpen(false)
+    if (detailIdRef.current !== target?.id) setDecision(null)
+    if (pendingLocation.taskId && !target) {
+      const trashed = data.trashedTasks?.some((task) => task.id === pendingLocation.taskId)
+      setToast({ text: trashed ? '该任务位于垃圾箱，请还原后再打开。' : '该任务已删除或当前台账不可用。', error: true })
+      if (trashed) setSection('trash')
+    }
+    setProjectId(target?.projectId ?? (isProjectAvailable(pendingLocation.projectId, data.projects) ? pendingLocation.projectId : 'all'))
+    setDetailId(target?.id ?? null)
+    setDetailTab(target ? pendingLocation.tab : 'overview')
+    setPendingLocation(null)
+  }, [locationReady, pendingLocation, data.tasks, data.trashedTasks, data.projects, setToast, saving, form])
+  useEffect(() => {
+    if (!locationReady || pendingLocation || restoringHistory.current) return
+    const target = data.tasks.find((task) => task.id === detailId)
+    const url = taskLocationUrl(window.location.href, { projectId: target?.projectId ?? projectId, taskId: section === 'tasks' ? detailId : null, tab: detailTab })
+    if (url !== window.location.href || !routeStarted.current) {
+      if (routeStarted.current && !replaceLocation.current) {
+        historyIndex.current++
+        window.history.pushState({ kanbanLocationIndex: historyIndex.current }, '', url)
+      } else window.history.replaceState({ kanbanLocationIndex: historyIndex.current }, '', url)
+    }
+    replaceLocation.current = false
+    displayedHistoryIndex.current = historyIndex.current
+    previousUrl.current = url
+    routeStarted.current = true
+  }, [locationReady, pendingLocation, section, projectId, detailId, detailTab, data.tasks])
+
   const liveDetail = data.tasks.find((t) => t.id === detailId)
   const detailSnapshot = useRef<Task | undefined>(undefined)
-  if (liveDetail) detailSnapshot.current = liveDetail
+  if (workspace.authenticationRevoked) detailSnapshot.current = undefined
+  else if (liveDetail) detailSnapshot.current = liveDetail
   const detail = liveDetail ?? (detailSnapshot.current?.id === detailId ? detailSnapshot.current : undefined)
   const supervisorDrawerOpen = supervisorOpen && boardLoaded && connected && !pairingModalOpen
 
@@ -803,6 +883,8 @@ export function App() {
             key={detail.id}
             onUnsavedFeedbackChange={handleUnsavedFeedback}
             task={detail}
+            executionOverview={executionOverview.summaries.find((entry) => entry.taskId === detail.id)}
+            reviewOverview={summarizeReviews((supervisorState?.reviews ?? []).filter((entry) => entry.taskId === detail.id))}
             board={data}
             onSaveCoordination={(coordination, expectedVersion) => saveCoordination(detail.id, coordination, expectedVersion)}
             onOpenTask={openTaskDetail}

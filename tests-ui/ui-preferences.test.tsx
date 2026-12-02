@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { App } from '../src/App'
 import { CodexPanel } from '../src/CodexPanel'
@@ -39,6 +39,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup()
+  window.history.replaceState(null, '', '/')
   clearUiPreferences()
   setServerEventsEnabled(false)
   forgetBrowserAuthentication()
@@ -219,6 +220,185 @@ describe('版本号与本地偏好校验基础能力', () => {
 })
 
 describe('页面菜单、筛选项与打开状态自动记忆（含动态失效校验）', () => {
+  it('任务链接优先于旧筛选，加载后定位、复制、刷新与前后退保留页签且不增加历史循环', async () => {
+    const user = userEvent.setup()
+    const board = { ...createDemoBoard(), revision: 1 }
+    const target = board.tasks[0]
+    saveUiPreferences({ projectId: 'other', query: '不匹配的筛选', detailId: board.tasks[1].id })
+    window.history.replaceState(null, '', `/?task=${target.id}&tab=discussion&key=private`)
+    stubAppBackend({ board })
+    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+    const first = render(<App />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: /评论与动态/ }).getAttribute('aria-selected')).toBe('true'))
+    await waitFor(() => expect((screen.getByLabelText('筛选项目') as HTMLSelectElement).value).toBe(target.projectId))
+    await user.click(screen.getByRole('button', { name: '复制任务链接' }))
+    expect(copy).toHaveBeenCalledWith(`${window.location.origin}/?project=${target.projectId}&task=${target.id}&tab=discussion`)
+    expect(window.location.search).not.toContain('private')
+    first.unmount()
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: /评论与动态/ }).getAttribute('aria-selected')).toBe('true'))
+    await user.click(screen.getByRole('tab', { name: /需求与验收/ }))
+    await waitFor(() => expect(window.location.search).toContain('tab=overview'))
+    const historySize = window.history.length
+    await actHistory('back')
+    await waitFor(() => expect(screen.getByRole('tab', { name: /评论与动态/ }).getAttribute('aria-selected')).toBe('true'))
+    expect(window.history.length).toBe(historySize)
+    await actHistory('forward')
+    await waitFor(() => expect(screen.getByRole('tab', { name: /需求与验收/ }).getAttribute('aria-selected')).toBe('true'))
+    expect(window.history.length).toBe(historySize)
+  })
+
+  it('链接等待认证及台账加载，垃圾箱和删除任务不给旧详情兜底', async () => {
+    const board = { ...createDemoBoard(), revision: 1 }
+    const target = board.tasks[0]
+    window.history.replaceState(null, '', `/?task=${target.id}&tab=codex`)
+    const fetcher = stubAppBackend({ board })
+    const original = fetcher.getMockImplementation()!
+    let release!: (value: Response) => void
+    fetcher.mockImplementation((input, init) => String(input).includes('/api/board') ? new Promise<Response>((resolve) => { release = resolve }) : original(input, init))
+    render(<App />)
+    await waitFor(() => expect(release).toBeTypeOf('function'))
+    expect(screen.queryByRole('tab')).toBeNull()
+    expect(fetcher.mock.calls.some(([input]) => String(input).includes('/codex/runs'))).toBe(false)
+    release(new Response(JSON.stringify({ ...board, tasks: board.tasks.slice(1), trashedTasks: [{ ...target, trashedAt: 1 }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    await screen.findByText('该任务位于垃圾箱，请还原后再打开。')
+    expect(screen.queryByRole('tab')).toBeNull()
+    window.history.pushState(null, '', '/?task=KB-deleted&tab=review')
+    fireEvent.popState(window)
+    await screen.findByText('该任务已删除或当前台账不可用。')
+    expect(screen.queryByRole('tab')).toBeNull()
+  })
+
+  it('同任务的历史页签定位保留正在填写的验收意见', async () => {
+    const board = { ...createDemoBoard(), revision: 1 }
+    board.tasks[0] = { ...board.tasks[0], status: 'in_acceptance' }
+    window.history.replaceState(null, '', `/?task=${board.tasks[0].id}&tab=overview`)
+    stubAppBackend({ board })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '验收通过', exact: true }))
+    const input = await screen.findByPlaceholderText('补充检查范围、验证结果或交付说明…')
+    fireEvent.change(input, { target: { value: '尚未提交的人工验收依据' } })
+    window.history.pushState(null, '', `/?task=${board.tasks[0].id}&tab=discussion`)
+    fireEvent.popState(window)
+    await waitFor(() => expect(screen.getByRole('tab', { name: /评论与动态/ }).getAttribute('aria-selected')).toBe('true'))
+    expect(screen.getByPlaceholderText('补充检查范围、验证结果或交付说明…')).toBe(input)
+    expect((input as HTMLTextAreaElement).value).toBe('尚未提交的人工验收依据')
+  })
+
+  it('延迟定位落地前重新检查断连期间新增的反馈，取消后保留任务、草稿和当前链接', async () => {
+    const board = { ...createDemoBoard(), revision: 1 }
+    board.projects = board.projects.map((project) => ({ ...project, path: 'E:\\test-only' }))
+    const target = board.tasks[0]
+    window.history.replaceState(null, '', `/?task=${target.id}&tab=overview`)
+    const fetcher = stubAppBackend({ board })
+    const original = fetcher.getMockImplementation()!
+    let offline = false
+    fetcher.mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (offline && url.includes('/api/board')) throw new Error('模拟断连')
+      if (url.includes('/git?')) return new Response(JSON.stringify(url.includes('&path=')
+        ? { text: '@@ -1 +1 @@\n-old\n+new', version: 'sha', binary: false, truncated: false }
+        : { branch: 'main', root: 'E:\\test-only', files: [{ path: 'a.ts', index: ' ', worktree: 'M', untracked: false }], truncated: false }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      return original(input, init)
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '查看项目 Git diff' }))
+    fireEvent.click(await screen.findByRole('button', { name: /a.ts/ }))
+    await screen.findByRole('button', { name: '评论新侧第 1 行' })
+    offline = true
+    await togglePageVisibility()
+    await screen.findByText('模拟断连')
+    window.history.pushState(null, '', `/?task=${board.tasks[1].id}&tab=overview`)
+    fireEvent.popState(window)
+    fireEvent.click(screen.getByRole('button', { name: '评论新侧第 1 行' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '意见 1' }), { target: { value: '断连期间新增的意见' } })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    offline = false
+    await togglePageVisibility()
+    await waitFor(() => expect(confirm).toHaveBeenCalledOnce())
+    expect((screen.getByRole('textbox', { name: '意见 1' }) as HTMLTextAreaElement).value).toBe('断连期间新增的意见')
+    expect(window.location.search).toContain(`task=${target.id}`)
+    expect(screen.getByRole('heading', { name: target.title, level: 2 })).toBeTruthy()
+    fireEvent.click(screen.getAllByLabelText('关闭弹窗').at(-1)!)
+    board.tasks = board.tasks.filter((entry) => entry.id !== target.id)
+    board.revision++
+    await togglePageVisibility()
+    await screen.findByText('任务已在其他页面删除。当前草稿仍保留，请复制需要的内容后关闭。')
+    window.history.pushState(null, '', `/?task=${target.id}&tab=discussion`)
+    fireEvent.popState(window)
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    expect((screen.getByRole('textbox', { name: '意见 1' }) as HTMLTextAreaElement).value).toBe('断连期间新增的意见')
+    expect(screen.getByRole('heading', { name: target.title, level: 2 })).toBeTruthy()
+  })
+
+  it('撤销认证清除详情快照，重新配对后不能复活最新台账已删除的任务', async () => {
+    const board = { ...createDemoBoard(), revision: 1 }
+    const target = board.tasks[0]
+    window.history.replaceState(null, '', `/?task=${target.id}&tab=discussion`)
+    const fetcher = stubAppBackend({ board })
+    const original = fetcher.getMockImplementation()!
+    let denied = false
+    fetcher.mockImplementation(async (input, init) => denied && String(input).includes('/api/board')
+      ? new Response(JSON.stringify({ error: 'unauthorized', message: '模拟撤销认证' }), { status: 401, headers: { 'Content-Type': 'application/json' } }) : original(input, init))
+    render(<App />)
+    await screen.findByRole('tab', { name: /评论与动态/ })
+    denied = true
+    await togglePageVisibility()
+    await waitFor(() => expect(screen.queryByRole('tab')).toBeNull())
+    board.tasks = board.tasks.filter((entry) => entry.id !== target.id)
+    board.revision++
+    denied = false
+    await togglePageVisibility()
+    await screen.findByText(board.tasks.find((entry) => entry.projectId === target.projectId)!.title)
+    expect(screen.queryByRole('heading', { name: target.title, level: 2 })).toBeNull()
+    expect(screen.queryByText('任务已在其他页面删除。当前草稿仍保留，请复制需要的内容后关闭。')).toBeNull()
+  })
+
+  it('取消真实Back恢复原历史位置，清空意见后仍能后退和前进，不覆写目标历史', async () => {
+    const board = { ...createDemoBoard(), revision: 1 }
+    board.projects = board.projects.map((project) => ({ ...project, path: 'E:\\test-only' }))
+    const target = board.tasks[0]
+    window.history.replaceState(null, '', `/?task=${target.id}&tab=overview`)
+    const fetcher = stubAppBackend({ board })
+    const original = fetcher.getMockImplementation()!
+    fetcher.mockImplementation(async (input, init) => String(input).includes('/git?')
+      ? new Response(JSON.stringify(String(input).includes('&path=')
+        ? { text: '@@ -1 +1 @@\n-old\n+new', version: 'sha', binary: false, truncated: false }
+        : { branch: 'main', files: [{ path: 'a.ts', index: ' ', worktree: 'M', untracked: false }], truncated: false }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      : original(input, init))
+    render(<App />)
+    await screen.findByRole('tab', { name: /需求与验收/ })
+    await waitFor(() => expect(window.location.search).toContain('project='))
+    fireEvent.click(screen.getByLabelText('关闭弹窗'))
+    await waitFor(() => expect(window.location.search).not.toContain('task='))
+    fireEvent.click(screen.getByText(target.title))
+    fireEvent.click(await screen.findByRole('button', { name: '查看项目 Git diff' }))
+    fireEvent.click(await screen.findByRole('button', { name: /a.ts/ }))
+    fireEvent.click(await screen.findByRole('button', { name: '评论新侧第 1 行' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '意见 1' }), { target: { value: '待保存' } })
+    fireEvent.click(screen.getAllByLabelText('关闭弹窗').at(-1)!)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const size = window.history.length
+    const another = board.tasks.find((entry) => entry.projectId === target.projectId && entry.id !== target.id)!
+    fireEvent.click(screen.getByText(another.title))
+    await waitFor(() => expect(confirm).toHaveBeenCalledOnce())
+    expect(window.history.length).toBe(size)
+    expect(window.location.search).toContain(`task=${target.id}`)
+    confirm.mockClear()
+    await actHistory('back')
+    await waitFor(() => expect(confirm).toHaveBeenCalledOnce())
+    await waitFor(() => expect(window.location.search).toContain(`task=${target.id}`))
+    expect(window.history.length).toBe(size)
+    expect(screen.getByRole('textbox', { name: '意见 1' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '删除意见 1' }))
+    await actHistory('back')
+    await waitFor(() => expect(screen.queryByRole('tab')).toBeNull())
+    expect(window.location.search).not.toContain('task=')
+    await actHistory('forward')
+    await screen.findByRole('tab', { name: /需求与验收/ })
+    expect(window.location.search).toContain(`task=${target.id}`)
+  })
+
   it('刷新后自动恢复上次选中的项目、视图、筛选项、排序、搜索词、侧边栏折叠态与打开的任务详情页签', async () => {
     const user = userEvent.setup()
     const demo = createDemoBoard()
@@ -361,6 +541,18 @@ describe('页面菜单、筛选项与打开状态自动记忆（含动态失效�
     expect(screen.getByRole('button', { name: '仅评论' }).getAttribute('aria-pressed')).toBe('true')
   })
 })
+
+async function actHistory(direction: 'back' | 'forward') {
+  const moved = new Promise<void>((resolve) => window.addEventListener('popstate', () => resolve(), { once: true }))
+  await act(async () => { window.history[direction](); await moved })
+}
+
+async function togglePageVisibility() {
+  for (const state of ['hidden', 'visible']) {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(state as DocumentVisibilityState)
+    await act(async () => { fireEvent(document, new Event('visibilitychange')) })
+  }
+}
 
 describe('Codex 执行参数配置自动记忆与动态模型校验', () => {
   it('记住模型、思考强度、执行权限、审批策略和附带上下文勾选；刷新后异步加载模型也能正确恢复', async () => {

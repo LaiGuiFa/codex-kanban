@@ -1409,3 +1409,26 @@
 .diff-feedback-editor textarea { width: 100%; }
 .execution-report { margin-top: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
 .execution-report h5 { margin: 14px 0 4px; font-size: 12px; }
+
+.detail-workbench { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.detail-workbench > .detail-workspace { width: 100%; }
+.detail-modal-split { width: min(1660px, calc(100vw - 32px)); }
+.detail-workbench.is-split { display: grid; overflow: hidden; }
+.is-split > .detail-workspace { grid-template-columns: minmax(0, 1fr) 216px; }
+.is-split .detail-tabs { padding-inline: 8px; gap: 0; }
+.is-split .detail-tab { padding-inline: 8px; font-size: 12px; }
+.detail-diff-pane { min-width: 0; min-height: 0; overflow: auto; border-left: 1px solid var(--border); background: #fff; }
+.detail-diff-pane .git-view { padding: 12px; }
+.detail-diff-pane .git-layout { grid-template-columns: minmax(0, 1fr); }
+.detail-diff-pane .git-files { max-height: 140px; border-right: 0; border-bottom: 1px solid var(--border); }
+.detail-splitter { cursor: col-resize; background: #e6ece7; touch-action: none; }
+.detail-splitter:hover, .detail-splitter:focus-visible { background: #9bc9b8; outline: 2px solid var(--green); outline-offset: -2px; }
+.detail-next-action { margin: 0; padding: 8px 20px; font-size: 12px; background: #eef6f1; color: #365a48; flex-shrink: 0; }
+.detail-feedback-host { flex-shrink: 0; max-height: 36%; overflow: auto; }
+.detail-modal .modal-header-actions { flex-wrap: wrap; }
+.detail-modal .modal-header { flex-wrap: wrap; }
+.detail-modal .modal-header-main { flex: 1 1 220px; min-width: 0; }
+.detail-modal .modal-header-actions { flex: 0 1 auto; max-width: 100%; }
+@media (max-width: 860px) {
+  .detail-workbench > .detail-workspace { display: block; }
+}

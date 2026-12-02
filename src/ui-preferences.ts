@@ -35,6 +35,8 @@ export interface UiPreferences {
   sort: BoardSortMode
   detailId: string | null
   detailTab: DetailTab
+  detailSplit: boolean
+  detailRatio: number
   trashQuery: string
   trashProject: string
   trashCollapsedGroups: string[]
@@ -59,6 +61,8 @@ const DEFAULT_UI_PREFERENCES: UiPreferences = {
   sort: 'created',
   detailId: null,
   detailTab: 'overview',
+  detailSplit: false,
+  detailRatio: 55,
   trashQuery: '',
   trashProject: 'all',
   trashCollapsedGroups: [],
@@ -164,6 +168,8 @@ export function sanitizeUiPreferences(raw: unknown): UiPreferences {
     sort,
     detailId,
     detailTab,
+    detailSplit: raw.detailSplit === true,
+    detailRatio: typeof raw.detailRatio === 'number' && Number.isFinite(raw.detailRatio) && raw.detailRatio >= 35 && raw.detailRatio <= 65 ? raw.detailRatio : 55,
     trashQuery,
     trashProject,
     trashCollapsedGroups,

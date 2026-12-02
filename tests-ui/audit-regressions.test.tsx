@@ -95,7 +95,7 @@ it('审查排队显示等待状态并阻止重复送审', async () => {
   expect(screen.queryByText('发现问题，需修改')).toBeNull()
 })
 
-it('保存期间详情顶栏不可编辑或移入垃圾箱，隐藏执行页签不读取模型', async () => {
+it('保存期间详情顶栏不可编辑或移入垃圾箱，未访问执行页签不读取会话或模型', async () => {
   const fetcher = mockApi()
   const edit = vi.fn()
   const remove = vi.fn()
@@ -105,7 +105,8 @@ it('保存期间详情顶栏不可编辑或移入垃圾箱，隐藏执行页签�
     onRequestDecision={vi.fn()} onCancelDecision={vi.fn()} onDecide={vi.fn()} onToggleChecklist={vi.fn()}
     onComment={vi.fn()} reworkCount={0} maxReworkCycles={2} onOpenSupervisor={vi.fn()} onRefreshSupervisor={vi.fn()}
   /></SavingContext.Provider>)
-  await waitFor(() => expect(fetcher.mock.calls.some(([path]) => String(path).endsWith('/runs'))).toBe(true))
+  await act(async () => {})
+  expect(fetcher.mock.calls.some(([path]) => String(path).endsWith('/runs'))).toBe(false)
   const editButton = screen.getByRole('button', { name: '编辑' }) as HTMLButtonElement
   const trashButton = screen.getAllByRole('button', { name: '移入垃圾箱' })[0] as HTMLButtonElement
   expect(editButton.disabled).toBe(true)

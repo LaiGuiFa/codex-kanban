@@ -6,7 +6,7 @@ import { TaskDetail } from '../src/components/TaskDetail'
 import { TaskDiscussion } from '../src/components/TaskDiscussion'
 import { createDemoBoard, type Task } from '../src/data'
 import { forgetBrowserAuthentication } from '../src/api'
-import { clearUiPreferences } from '../src/ui-preferences'
+import { clearUiPreferences, loadUiPreferences, sanitizeUiPreferences } from '../src/ui-preferences'
 import { setServerEventsEnabled } from '../src/sse'
 
 beforeAll(() => {
@@ -54,6 +54,53 @@ it('Diff gutter 使用真实行号和旧/新侧；二进制与截断内容不能
   fireEvent.click(screen.getByRole('button', { name: /刷新差异/ }))
   fireEvent.click(await screen.findByRole('button', { name: /中文 名.txt/ }))
   await waitFor(() => expect((screen.getByRole('button', { name: '评论新侧第 20 行' }) as HTMLButtonElement).disabled).toBe(true))
+})
+
+it('双栏比例可键盘调节并记忆，窄屏回退及恢复默认保留意见与评论草稿，执行面板不重复挂载', async () => {
+  const { fetcher } = api()
+  vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1440)
+  detail()
+  await addOpinion()
+  fireEvent.click(screen.getAllByLabelText('关闭弹窗').at(-1)!)
+  fireEvent.click(screen.getByRole('tab', { name: /评论与动态/ }))
+  fireEvent.change(screen.getByPlaceholderText('追加需求、记录进展，或留下交接说明…'), { target: { value: '还未提交的评论' } })
+  fireEvent.click(screen.getByRole('tab', { name: /Codex 执行/ }))
+  fireEvent.click(await screen.findByRole('checkbox', { name: /继续当前选中的历史会话/ }))
+  const continuation = await screen.findByRole('textbox', { name: '补充消息' })
+  fireEvent.change(continuation, { target: { value: '续聊输入保留' } })
+  const beforeRuns = fetcher.mock.calls.filter(([input]) => String(input).endsWith('/codex/runs')).length
+  fireEvent.click(screen.getByRole('button', { name: '双栏对照' }))
+  const separator = screen.getByRole('separator', { name: '调整执行与差异宽度' })
+  fireEvent.keyDown(separator, { key: 'End' })
+  expect(separator.getAttribute('aria-valuenow')).toBe('65')
+  fireEvent.keyDown(separator, { key: 'ArrowRight' })
+  expect(loadUiPreferences().detailRatio).toBe(65)
+  fireEvent.keyDown(separator, { key: 'Home' })
+  expect(loadUiPreferences().detailRatio).toBe(35)
+  expect(screen.getAllByRole('textbox', { name: '补充消息' })).toHaveLength(1)
+  expect(continuation).toBe(screen.getByRole('textbox', { name: '补充消息' }))
+  vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(800)
+  fireEvent.resize(window)
+  expect(screen.queryByRole('separator')).toBeNull()
+  expect((screen.getByRole('textbox', { name: '意见 1' }) as HTMLTextAreaElement).value).toBe('修正该分支')
+  expect((continuation as HTMLTextAreaElement).value).toBe('续聊输入保留')
+  fireEvent.click(screen.getByRole('button', { name: '恢复默认布局' }))
+  expect(loadUiPreferences()).toMatchObject({ detailSplit: false, detailRatio: 55 })
+  fireEvent.click(screen.getByRole('tab', { name: /评论与动态/ }))
+  expect((screen.getByPlaceholderText('追加需求、记录进展，或留下交接说明…') as HTMLTextAreaElement).value).toBe('还未提交的评论')
+  expect(fetcher.mock.calls.filter(([input]) => String(input).endsWith('/codex/runs'))).toHaveLength(beforeRuns)
+  expect(sanitizeUiPreferences({ detailSplit: 'yes', detailRatio: Infinity })).toMatchObject({ detailSplit: false, detailRatio: 55 })
+})
+
+it('首次打开概览使用已有轻量摘要展示待审批与待补依据，不读取完整会话或报告', async () => {
+  const { fetcher } = api()
+  const view = detail(undefined, undefined, { executionOverview: { taskId: task.id, runId: 'pending', status: 'waiting_approval', pendingApprovalCount: 1, updatedAt: 1 }, reviewOverview: { count: 1, running: false, latestVerdict: 'needs_evidence' } })
+  expect(screen.getByRole('tab', { name: /Codex 执行.*待审批/ })).toBeTruthy()
+  expect(screen.getByRole('tab', { name: /代码审查.*待补依据/ })).toBeTruthy()
+  expect(screen.getByRole('button', { name: '有待审批事项，前往执行页签人工处理' })).toBeTruthy()
+  expect(fetcher.mock.calls.some(([path]) => /\/(runs|reviews)$/.test(String(path)))).toBe(false)
+  view.rerenderDetail({ executionOverview: { taskId: task.id, runId: 'ended', status: 'completed', pendingApprovalCount: 0, updatedAt: 2 } })
+  expect(screen.getByRole('tab', { name: /Codex 执行.*有记录/ })).toBeTruthy()
 })
 
 it('关闭内层 Diff 保留外层草稿；取消关闭详情保留输入，保存失败可重试且不自动执行', async () => {

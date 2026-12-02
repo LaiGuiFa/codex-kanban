@@ -31,7 +31,9 @@ import {
   type TaskDecision,
 } from '../data'
 import type { CodexModel } from '../codex-types'
-import type { DetailTab } from '../ui-preferences'
+import type { ExecutionSummary } from '../execution-overview'
+import { loadUiPreferences, saveUiPreferences, type DetailTab } from '../ui-preferences'
+import { taskLocationUrl } from '../task-location'
 import { Attachments } from '../Attachments'
 import { GitDiff } from '../GitDiff'
 import { serviceRequest } from '../api'
@@ -56,6 +58,8 @@ export function TaskDetail({
   project,
   codexModels,
   modelsLoaded,
+  executionOverview,
+  reviewOverview,
   initialTab = 'overview',
   onTabChange,
   onModelsLoaded,
@@ -84,6 +88,8 @@ export function TaskDetail({
   project?: Project
   codexModels: CodexModel[]
   modelsLoaded?: boolean
+  executionOverview?: ExecutionSummary
+  reviewOverview?: ReviewStatusSummary
   initialTab?: DetailTab
   onTabChange?: (tab: DetailTab) => void
   onModelsLoaded: (models: CodexModel[]) => void
@@ -181,14 +187,32 @@ export function TaskDetail({
   }
   const feedbackEditor = <DiffFeedbackEditor items={diffFeedback} busy={feedbackBusy} error={feedbackError} onChange={setDiffFeedback} onCheck={() => void exportFeedback('check')} onSave={() => void exportFeedback('comment')} onContinue={() => void exportFeedback('continue')} />
 
+  const [layoutPrefs] = useState(loadUiPreferences)
+  const [split, setSplit] = useState(layoutPrefs.detailSplit)
+  const [ratio, setRatio] = useState(layoutPrefs.detailRatio)
+  const [wide, setWide] = useState(() => window.innerWidth >= 1280)
+  const [layoutNotice, setLayoutNotice] = useState('')
+  const workbench = useRef<HTMLDivElement>(null)
+  const draggingSplit = useRef(false)
+  const splitActive = split && wide && Boolean(project)
+  useEffect(() => {
+    const resize = () => setWide(window.innerWidth >= 1280)
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [])
+  useEffect(() => { saveUiPreferences({ detailSplit: split, detailRatio: ratio }) }, [split, ratio])
+  const [openedTabs, setOpenedTabs] = useState(() => new Set<DetailTab>([initialTab]))
   const [activeTab, setActiveTab] = useState<DetailTab>(initialTab)
-  useEffect(() => { setActiveTab(initialTab) }, [initialTab])
+  useEffect(() => { setActiveTab(initialTab); setOpenedTabs((tabs) => new Set([...tabs, initialTab])) }, [initialTab])
   const selectTab = (tab: DetailTab) => {
     setActiveTab(tab)
+    setOpenedTabs((tabs) => new Set([...tabs, tab]))
     onTabChange?.(tab)
   }
-  const [codexSummary, setCodexSummary] = useState<CodexStatusSummary>({ count: 0, hasPendingApproval: false })
-  const [reviewSummary, setReviewSummary] = useState<ReviewStatusSummary>({ count: 0, running: false })
+  const [loadedCodexSummary, setCodexSummary] = useState<CodexStatusSummary>({ count: 0, hasPendingApproval: false })
+  const [loadedReviewSummary, setReviewSummary] = useState<ReviewStatusSummary>({ count: 0, running: false })
+  const codexSummary = openedTabs.has('codex') ? loadedCodexSummary : { count: 0, hasPendingApproval: Boolean(executionOverview && (executionOverview.pendingApprovalCount > 0 || executionOverview.status === 'waiting_approval')), liveStatus: executionOverview?.status }
+  const reviewSummary = openedTabs.has('review') ? loadedReviewSummary : reviewOverview ?? { count: 0, running: false }
   const handleCodexSummary = useCallback((summary: CodexStatusSummary) => setCodexSummary(summary), [])
   const handleReviewSummary = useCallback((summary: ReviewStatusSummary) => setReviewSummary(summary), [])
 
@@ -207,7 +231,7 @@ export function TaskDetail({
         ? { text: '排队中', tone: 'warn' }
         : codexSummary.count > 0
           ? { text: String(codexSummary.count), tone: 'neutral' }
-          : null
+          : !openedTabs.has('codex') && executionOverview ? { text: '有记录', tone: 'neutral' } : null
 
   const reviewBadge = reviewSummary.running
     ? { text: '审查中', tone: 'live' }
@@ -220,6 +244,12 @@ export function TaskDetail({
         : reviewSummary.count > 0
           ? { text: String(reviewSummary.count), tone: 'neutral' }
           : null
+
+  const renderDiff = () => project && <GitDiff project={project} taskId={task.id} feedbackEditor={feedbackEditor} onRefreshFeedback={refreshFeedback} onAddFeedback={(item) => {
+    if (busyRef.current) return
+    if (feedbackRef.current.length >= MAX_DIFF_FEEDBACK) { setFeedbackError('最多保留 20 条意见，请先保存或删除。'); return }
+    setDiffFeedback((items) => [...items, item]); setFeedbackError('')
+  }} />
 
   return (
     <Modal
@@ -236,6 +266,12 @@ export function TaskDetail({
       }
       headerActions={
         <>
+          {project && <button type="button" className="button secondary compact-btn" aria-pressed={split} onClick={() => { setSplit((value) => !value); setShowDiff(false) }}>{split ? '页签布局' : '双栏对照'}</button>}
+          <button type="button" className="text-button" onClick={() => { setSplit(false); setRatio(55); setShowDiff(false); selectTab('overview'); setLayoutNotice('已恢复默认布局。') }}>恢复默认布局</button>
+          <button type="button" className="text-button" onClick={async () => {
+            try { await navigator.clipboard.writeText(taskLocationUrl(window.location.href, { projectId: task.projectId, taskId: task.id, tab: activeTab })); setLayoutNotice('任务链接已复制。') }
+            catch { setLayoutNotice('复制失败，请从地址栏复制任务定位链接。') }
+          }}>复制任务链接</button>
           <button type="button" className="button secondary compact-btn" disabled={unavailable || saving} onClick={() => { if (confirmLeave()) onEdit() }}>
             <Pencil size={13} />
             编辑
@@ -254,7 +290,7 @@ export function TaskDetail({
         </>
       }
       onClose={() => { if (confirmLeave()) onClose() }}
-      className="detail-modal"
+      className={`detail-modal ${splitActive ? 'detail-modal-split' : ''}`}
       feedback={feedback}
       unavailable={unavailable}
     >
@@ -271,7 +307,13 @@ export function TaskDetail({
         </div>
       )}
 
-      {!showDiff && feedbackEditor}
+      {layoutNotice && <p className="detail-next-action" role="status">{layoutNotice}</p>}
+      {split && !wide && <p className="detail-next-action" role="status">窗口较窄，已回到页签布局；双栏偏好与反馈草稿保留。</p>}
+      <div className="detail-next-action" role="status">
+        {codexSummary.hasPendingApproval ? <button type="button" className="text-button" onClick={() => selectTab('codex')}>有待审批事项，前往执行页签人工处理</button> : reviewSummary.latestVerdict === 'needs_evidence' ? <button type="button" className="text-button" onClick={() => selectTab('review')}>审查待补依据，前往核对具体缺口</button> : task.status === 'in_acceptance' ? '下一步：核对执行报告、审查局限与验收清单，再人工验收。' : task.status === 'in_review' ? '下一步：核对审查结论与证据，待补依据不等于代码返工。' : task.status === 'in_progress' ? '下一步：关注执行/审批，核对改动与验证后再人工提交审查。' : task.status === 'done' ? '已人工验收；历史报告仍须按其适用版本核对。' : '下一步：核对任务范围、交接与共享决定，再人工启动。'}
+      </div>
+      {!showDiff && !splitActive && <div className="detail-feedback-host">{feedbackEditor}</div>}
+      <div ref={workbench} className={`detail-workbench ${splitActive ? 'is-split' : ''}`} style={splitActive ? { gridTemplateColumns: `minmax(620px, ${ratio}fr) 8px minmax(380px, ${100 - ratio}fr)` } : undefined}>
       <div className="detail-workspace">
         <div className="detail-main">
           <nav className="detail-tabs" role="tablist" aria-label="任务信息分类">
@@ -329,8 +371,8 @@ export function TaskDetail({
           </nav>
 
           <div className="detail-tab-scroll">
-            {activeTab === 'overview' && (
-              <div className="detail-tab-pane" role="tabpanel">
+            {openedTabs.has('overview') && (
+              <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'overview'}>
                 <section className="detail-card" aria-label="任务描述">
                   <div className="detail-card-header">
                     <div className="detail-card-title">
@@ -393,7 +435,7 @@ export function TaskDetail({
               </div>
             )}
 
-            <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'codex'}>
+            {openedTabs.has('codex') && <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'codex'}>
               <CodexPanel
                 key={task.id}
                 task={task}
@@ -405,9 +447,9 @@ export function TaskDetail({
                 onModelsLoaded={onModelsLoaded}
                 onStatusSummary={handleCodexSummary}
               />
-            </div>
+            </div>}
 
-            <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'review'}>
+            {openedTabs.has('review') && <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'review'}>
               <ReviewPanel
                 active={activeTab === 'review'}
                 task={task}
@@ -418,10 +460,10 @@ export function TaskDetail({
                 onRefreshSupervisor={onRefreshSupervisor}
                 onStatusSummary={handleReviewSummary}
               />
-            </div>
+            </div>}
 
-            {activeTab === 'discussion' && (
-              <div className="detail-tab-pane" role="tabpanel">
+            {openedTabs.has('discussion') && (
+              <div className="detail-tab-pane" role="tabpanel" hidden={activeTab !== 'discussion'}>
                 <TaskDiscussion task={task} onComment={onComment} />
               </div>
             )}
@@ -538,7 +580,7 @@ export function TaskDetail({
                   className="button secondary full-width"
                   disabled={!project.path}
                   title={!project.path ? '请先在项目中设置 Git 目录' : '查看项目工作区 Git diff'}
-                  onClick={() => setShowDiff(true)}
+                  onClick={() => { if (splitActive) workbench.current?.querySelector<HTMLElement>('.detail-diff-pane button')?.focus(); else setShowDiff(true) }}
                 >
                   <Code2 size={14} />查看项目 Git diff
                 </button>
@@ -574,13 +616,19 @@ export function TaskDetail({
         </aside>
       </div>
 
-      {showDiff && project && (
+      {splitActive && <>
+        <div className="detail-splitter" role="separator" aria-label="调整执行与差异宽度" aria-orientation="vertical" aria-valuemin={35} aria-valuemax={65} aria-valuenow={Math.round(ratio)} tabIndex={0}
+          onKeyDown={(event) => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { event.preventDefault(); setRatio((value) => event.key === 'Home' ? 35 : event.key === 'End' ? 65 : Math.max(35, Math.min(65, value + (event.key === 'ArrowLeft' ? -2 : 2)))) } }}
+          onPointerDown={(event) => { draggingSplit.current = true; event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault() }}
+          onPointerMove={(event) => { if (!draggingSplit.current || !workbench.current) return; const rect = workbench.current.getBoundingClientRect(); setRatio(Math.max(35, Math.min(65, (event.clientX - rect.left) / rect.width * 100))) }}
+          onPointerUp={() => { draggingSplit.current = false }} onPointerCancel={() => { draggingSplit.current = false }} onLostPointerCapture={() => { draggingSplit.current = false }}
+        />
+        <section className="detail-diff-pane" aria-label="并排文件差异">{renderDiff()}</section>
+      </>}
+      </div>
+      {!splitActive && showDiff && project && (
         <Modal title="项目 Git diff" onClose={() => setShowDiff(false)} className="git-modal">
-          <GitDiff project={project} taskId={task.id} feedbackEditor={feedbackEditor} onRefreshFeedback={refreshFeedback} onAddFeedback={(item) => {
-            if (busyRef.current) return
-            if (feedbackRef.current.length >= MAX_DIFF_FEEDBACK) { setFeedbackError('最多保留 20 条意见，请先保存或删除。'); return }
-            setDiffFeedback((items) => [...items, item]); setFeedbackError('')
-          }} />
+          {renderDiff()}
         </Modal>
       )}
     </Modal>
