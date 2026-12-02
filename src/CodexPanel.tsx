@@ -6,6 +6,7 @@ import { usePageVisible } from './hooks/usePageVisible'
 import { isSseLive, onServerEvent } from './sse'
 import { isLegacyPlaceholderModel, type Project, type Task } from './data'
 import { CODEX_PERMISSIONS, CODEX_RUN_LABELS, reasoningEffortLabel, type CodexApproval, type CodexModel, type CodexPermission, type CodexPromptPreview, type CodexRun, type CodexRunStatus, type CodexStart } from './codex-types'
+import { REVIEW_PRIORITY, type CodeReviewRun } from './supervisor-types'
 
 export interface CodexStatusSummary {
   count: number
@@ -15,6 +16,7 @@ export interface CodexStatusSummary {
 
 const live = (run: CodexRun) => ['queued', 'starting', 'running', 'waiting_approval', 'disconnected'].includes(run.status)
 const initialTaskModel = (modelId: string) => modelId && !isLegacyPlaceholderModel(modelId) ? modelId : 'default'
+const MAX_FOLLOWUP_MESSAGE_LENGTH = 10_000
 function formatCountdown(target?: number, now = Date.now()) {
   if (!target) return ''
   const remain = Math.max(0, Math.ceil((target - now) / 1000))
@@ -196,6 +198,42 @@ export function CodexPanel({
     }
   })
   const action = (name: string, body: unknown = {}) => perform(() => serviceRequest(`/api/codex/runs/${current!.id}/${name}`, 'POST', body))
+  const importReview = () => perform(async () => {
+    const { reviews } = await serviceRequest(`/api/tasks/${encodeURIComponent(task.id)}/reviews`) as { reviews: CodeReviewRun[] }
+    if (!mounted.current) return
+    const latest = reviews[0]
+    const decision = [...task.activity].reverse().find((event) => event.kind === 'review' && event.source?.kind !== 'agent')
+    let conclusion = ''
+    if (latest?.status === 'completed' && latest.report) {
+      const report = latest.report
+      conclusion = [
+        `审查结论：${report.verdict === 'pass' ? '通过' : '需修改'}（审查记录 ${latest.id}）`,
+        report.summary,
+        ...report.findings.map((finding, index) => [
+          `${index + 1}. [P${REVIEW_PRIORITY[finding.severity]}] ${finding.issue}`,
+          (finding.file || finding.line) && `位置：${[finding.file, finding.line].filter(Boolean).join(':')}`,
+          finding.reason && `原因：${finding.reason}`,
+          finding.impact && `影响：${finding.impact}`,
+          `建议：${finding.suggestion}`,
+          finding.verification && `建议验证：${finding.verification}`,
+        ].filter(Boolean).join('\n')),
+        report.verificationNotes && `验证覆盖观察：${report.verificationNotes}`,
+        report.limitations && `审查限制：${report.limitations}`,
+      ].filter(Boolean).join('\n\n')
+    }
+    if (decision && (!latest || decision.createdAt > latest.updatedAt)) {
+      conclusion = [`人工审查结论：\n${decision.text}`, conclusion].filter(Boolean).join('\n\n')
+    }
+    if (!conclusion) {
+      throw new Error('暂无可带入的已完成审查结论，请先在「代码审查」页核对最新记录。')
+    }
+    if (message.includes(conclusion)) return
+    const next = message.trim() ? `${message}\n\n${conclusion}` : conclusion
+    if (next.length > MAX_FOLLOWUP_MESSAGE_LENGTH) {
+      throw new Error(`带入后补充消息将超过 ${MAX_FOLLOWUP_MESSAGE_LENGTH} 字，请精简已有内容或手动摘录审查结论；当前输入已保留。`)
+    }
+    setMessage(next)
+  })
   const submitDisabled = busy || (!attempt && (!canStart || (permission === 'danger-full-access' && !fullAccess) || (continuing && !message.trim())))
   const submitButton = (
     <button type="submit" form={formId} className="button primary" disabled={submitDisabled}>
@@ -332,17 +370,23 @@ export function CodexPanel({
             )}
 
             {continuing && (
-              <label className="field codex-followup-field">
-                <span>补充消息</span>
+              <div className="field codex-followup-field">
+                <div className="field-label-row">
+                  <label htmlFor={`${formId}-message`}>补充消息</label>
+                  <button type="button" className="text-button inline-tool-btn" onClick={() => void importReview()}>
+                    <Copy size={12} />带入审查结论
+                  </button>
+                </div>
                 <textarea
+                  id={`${formId}-message`}
                   required
-                  maxLength={10_000}
+                  maxLength={MAX_FOLLOWUP_MESSAGE_LENGTH}
                   rows={3}
                   value={message}
                   onChange={(event) => setMessage(event.target.value)}
                   placeholder="说明本轮需要继续处理的内容…"
                 />
-              </label>
+              </div>
             )}
           </fieldset>
 

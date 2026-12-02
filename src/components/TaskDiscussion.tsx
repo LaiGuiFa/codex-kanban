@@ -6,8 +6,8 @@ import { relativeTime } from './ui'
 export function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: string) => Promise<boolean> }) {
   const [body, setBody] = useState('')
   const [error, setError] = useState('')
-  const [commentsOnly, setCommentsOnly] = useState(false)
-  const events = task.activity.filter((event) => !commentsOnly || event.kind === 'comment').slice().reverse()
+  const [activityFilter, setActivityFilter] = useState<'all' | 'comment' | 'status'>('all')
+  const events = task.activity.filter((event) => activityFilter === 'all' || event.kind === activityFilter).slice().reverse()
   return (
     <section className="discussion-workspace" aria-label="评论与任务动态">
       <div className="detail-card">
@@ -42,12 +42,13 @@ export function TaskDiscussion({ task, onComment }: { task: Task; onComment: (bo
             <span className="section-count-badge">{events.length}</span>
           </div>
           <div className="activity-filters" aria-label="动态筛选">
-            <button type="button" aria-pressed={!commentsOnly} onClick={() => setCommentsOnly(false)}>全部动态</button>
-            <button type="button" aria-pressed={commentsOnly} onClick={() => setCommentsOnly(true)}>仅评论</button>
+            <button type="button" aria-pressed={activityFilter === 'all'} onClick={() => setActivityFilter('all')}>全部动态</button>
+            <button type="button" aria-pressed={activityFilter === 'comment'} onClick={() => setActivityFilter('comment')}>仅评论</button>
+            <button type="button" aria-pressed={activityFilter === 'status'} onClick={() => setActivityFilter('status')}>{ACTIVITY_LABELS.status}</button>
           </div>
         </div>
         {events.length > 0 ? (
-          <ol className="activity-list" aria-label={commentsOnly ? '任务评论' : '任务动态'}>
+          <ol className="activity-list" aria-label={activityFilter === 'comment' ? '任务评论' : activityFilter === 'status' ? '状态变更记录' : '任务动态'}>
             {events.map((event) => (
               <li key={event.id} className={event.kind === 'comment' ? 'activity-comment' : ''}>
                 <span className="activity-marker">{event.kind === 'comment' ? <MessageSquare size={12} /> : <Circle size={8} />}</span>
@@ -64,7 +65,7 @@ export function TaskDiscussion({ task, onComment }: { task: Task; onComment: (bo
             ))}
           </ol>
         ) : (
-          <p className="detail-empty compact-empty">{commentsOnly ? '还没有评论，在上方留下第一条补充说明。' : '暂无历史记录，后续评论与操作将在这里显示。'}</p>
+          <p className="detail-empty compact-empty">{activityFilter === 'comment' ? '还没有评论，在上方留下第一条补充说明。' : activityFilter === 'status' ? '暂无状态变更记录。' : '暂无历史记录，后续评论与操作将在这里显示。'}</p>
         )}
       </div>
     </section>
