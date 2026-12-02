@@ -75,7 +75,7 @@ export class CodexRpc implements CodexConnection {
     const resolved = launch ?? await executable()
     const rpc = new CodexRpc(resolved.command, [...resolved.args, ...(launch ? [] : ['app-server', '--stdio'])], cwd, onMessage, onFailure)
     try {
-      await rpc.request('initialize', { clientInfo: { name: 'kanban-web', title: 'Kanban Web', version: '1.0.1' }, capabilities: { experimentalApi: false } })
+      await rpc.request('initialize', { clientInfo: { name: 'kanban-web', title: 'Kanban Web', version: '1.1.0' }, capabilities: { experimentalApi: false } })
       rpc.send({ method: 'initialized', params: {} })
       return rpc
     } catch (error) { await rpc.close(); throw error }

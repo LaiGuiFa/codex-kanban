@@ -208,14 +208,14 @@ describe('版本号与本地偏好校验基础能力', () => {
     expect(sanitized.taskFormModelId).toBeUndefined()
   })
 
-  it('左下角侧边栏展示版本号 v1.0.1', async () => {
+  it('左下角侧边栏展示版本号 v1.1.0', async () => {
     const board = { ...createDemoBoard(), revision: 1 }
     stubAppBackend({ board })
 
     render(<App />)
     const versionNode = await screen.findByLabelText(`版本号 v${APP_VERSION}`)
-    expect(APP_VERSION).toBe('1.0.1')
-    expect(versionNode.textContent).toContain('v1.0.1')
+    expect(APP_VERSION).toBe('1.1.0')
+    expect(versionNode.textContent).toContain('v1.1.0')
   })
 })
 
