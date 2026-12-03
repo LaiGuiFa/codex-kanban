@@ -101,7 +101,7 @@
 /* Execution Queue & Cooldown Indicators */
 .execution-queue-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
-  margin: 0 0 12px; padding: 9px 14px; border-radius: 10px;
+  margin: 0 0 12px; padding: 9px 14px; border-radius: 10px; flex-shrink: 0;
   border: 1px solid #d5e7dd; background: #f2f9f5; color: #2f5241; font-size: 12px; line-height: 1.5;
 }
 .queue-bar-stat { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--green-dark); }

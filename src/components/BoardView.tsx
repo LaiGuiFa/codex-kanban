@@ -1,11 +1,21 @@
-import type { CSSProperties } from 'react'
-import { Plus } from 'lucide-react'
-import { MAX_IN_PROGRESS_TASKS, STATUSES, taskProject, type Project, type Status, type Task } from '../data'
+import { useState, type CSSProperties } from 'react'
+import { Layers, Plus } from 'lucide-react'
+import {
+  isStackableStatus,
+  MAX_IN_PROGRESS_TASKS,
+  STATUSES,
+  taskProject,
+  type BoardData,
+  type Project,
+  type Status,
+  type Task,
+} from '../data'
 import type { CodexModel, CodexQueueSnapshot } from '../codex-types'
 import { DRAG_TYPE, STATUS_ICONS } from './ui'
 import { TaskCard } from './TaskCard'
 import type { ExecutionSummary } from '../execution-overview'
-import type { BoardData } from '../data'
+
+export const STACK_MIN_TASKS = 2
 
 export function BoardView({
   filtered,
@@ -48,6 +58,8 @@ export function BoardView({
   onQuickAdd: (status: Status) => void
   onResetFilters: () => void
 }) {
+  const [expandedColumns, setExpandedColumns] = useState<Partial<Record<Status, boolean>>>({})
+
   return (
     <div className="board-scroll">
       <div className="kanban-board">
@@ -55,10 +67,22 @@ export function BoardView({
           const tasks = filtered.filter((t) => t.status === status.id)
           const Icon = STATUS_ICONS[status.id]
           const canQuickAdd = status.id === 'saved' || status.id === 'todo'
+          const canStack = isStackableStatus(status.id)
+          const hasStackableCount = canStack && tasks.length >= STACK_MIN_TASKS
+          const isStacked = hasStackableCount && !expandedColumns[status.id]
+
           return (
             <section
               key={status.id}
-              className={`kanban-column ${dragId && dropStatus === status.id ? 'drop-active' : ''}`}
+              className={[
+                'kanban-column',
+                canStack ? 'is-scrollable-column' : 'is-bounded-column',
+                isStacked ? 'is-stacked' : '',
+                dragId ? 'is-dragging-board' : '',
+                dragId && dropStatus === status.id ? 'drop-active' : '',
+              ].filter(Boolean).join(' ')}
+              data-status={status.id}
+              data-stacked={isStacked ? 'true' : 'false'}
               style={{ '--column-color': status.color } as CSSProperties}
               aria-label={`${status.label}队列`}
               onDragOver={(e) => {
@@ -85,15 +109,32 @@ export function BoardView({
                 </span>
                 <h2>{status.label}</h2>
                 <span className="column-count">{status.id === 'in_progress' ? `${tasks.length}/${MAX_IN_PROGRESS_TASKS}` : tasks.length}</span>
-                {canQuickAdd && (
-                  <button
-                    className="icon-button column-plus"
-                    aria-label={`在${status.label}中新建任务`}
-                    title={`在「${status.label}」新建任务`}
-                    onClick={() => onQuickAdd(status.id)}
-                  >
-                    <Plus size={14} />
-                  </button>
+                {(hasStackableCount || canQuickAdd) && (
+                  <div className="column-header-actions">
+                    {hasStackableCount && (
+                      <button
+                        type="button"
+                        className={`icon-button column-stack-toggle ${isStacked ? 'is-active' : ''}`}
+                        aria-label={isStacked ? `展开${status.label}队列卡片` : `堆叠${status.label}队列卡片`}
+                        aria-pressed={isStacked}
+                        title={isStacked ? `已堆叠 ${tasks.length} 项任务（悬停预览，点击展开全部）` : '点击恢复卡片堆叠'}
+                        onClick={() => setExpandedColumns((prev) => ({ ...prev, [status.id]: !prev[status.id] }))}
+                      >
+                        <Layers size={13} />
+                      </button>
+                    )}
+                    {canQuickAdd && (
+                      <button
+                        type="button"
+                        className="icon-button column-plus"
+                        aria-label={`在${status.label}中新建任务`}
+                        title={`在「${status.label}」新建任务`}
+                        onClick={() => onQuickAdd(status.id)}
+                      >
+                        <Plus size={14} />
+                      </button>
+                    )}
+                  </div>
                 )}
               </header>
               <p className="column-hint">{status.hint}</p>
@@ -110,6 +151,7 @@ export function BoardView({
                     queueInfo={queueStatus?.queuedRuns.find((entry) => entry.taskId === task.id)}
                     nowTick={nowTick}
                     isDragging={dragId === task.id}
+                    stacked={isStacked}
                     onOpen={() => onOpenTask(task.id)}
                     onDrag={(id) => {
                       onSetDragId(id)
@@ -133,7 +175,7 @@ export function BoardView({
                 )}
               </div>
               {canQuickAdd && (
-                <button className="column-add" onClick={() => onQuickAdd(status.id)}>
+                <button type="button" className="column-add" onClick={() => onQuickAdd(status.id)}>
                   <Plus size={14} />
                   <span>添加任务</span>
                 </button>

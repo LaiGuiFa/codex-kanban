@@ -15,6 +15,11 @@ export type Urgency = 'relaxed' | 'normal' | 'urgent'
 export const URGENCIES: Record<Urgency, string> = { relaxed: '不紧急', normal: '普通', urgent: '紧急' }
 
 export const MAX_IN_PROGRESS_TASKS = 3
+export const NON_STACKABLE_STATUSES: ReadonlySet<Status> = new Set<Status>(['in_progress', 'in_review'])
+
+export function isStackableStatus(status: Status): boolean {
+  return !NON_STACKABLE_STATUSES.has(status)
+}
 export const EXECUTION_COOLDOWN_MS = 5 * 60_000
 export const EXECUTION_START_INTERVAL_MS = 3 * 60_000
 export const MAX_CHECKLIST_ITEMS = 30

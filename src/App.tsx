@@ -431,7 +431,7 @@ export function App() {
 
   return (
     <SavingContext.Provider value={saving}>
-      <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+      <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${section === 'tasks' && view === 'board' ? 'is-board-view' : ''}`}>
         <Sidebar
           data={data}
           trashedCount={trashedTotalCount}

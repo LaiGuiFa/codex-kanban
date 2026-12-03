@@ -9,7 +9,7 @@ import { TrashView } from '../src/components/TrashView'
 import { App } from '../src/App'
 import { forgetBrowserAuthentication } from '../src/api'
 import { isSseLive, notifySessionRefreshed, setServerEventsEnabled } from '../src/sse'
-import { createDemoBoard, type TrashedTask } from '../src/data'
+import { createDemoBoard, isStackableStatus, type TrashedTask } from '../src/data'
 import { clearUiPreferences } from '../src/ui-preferences'
 
 beforeAll(() => {
@@ -196,6 +196,94 @@ describe('BoardView 看板六列与卡片操作', () => {
     await user.click(screen.getByRole('button', { name: new RegExp(`查看任务 ${target.id}`) }))
     expect(onOpenTask).toHaveBeenCalledWith(target.id)
   })
+
+  it('非限流队列启用单队列滚动与卡片堆叠并支持一键展开/收起，进行中与待审查队列不启用堆叠', async () => {
+    const user = userEvent.setup()
+    const demo = createDemoBoard()
+
+    expect(isStackableStatus('saved')).toBe(true)
+    expect(isStackableStatus('todo')).toBe(true)
+    expect(isStackableStatus('in_acceptance')).toBe(true)
+    expect(isStackableStatus('done')).toBe(true)
+    expect(isStackableStatus('in_progress')).toBe(false)
+    expect(isStackableStatus('in_review')).toBe(false)
+
+    const { rerender } = render(
+      <BoardView
+        filtered={demo.tasks}
+        projects={demo.projects}
+        codexModels={[]}
+        queueStatus={null}
+        nowTick={Date.now()}
+        dragId={null}
+        dropStatus={null}
+        hasFilters={false}
+        onSetDragId={vi.fn()}
+        onSetDropStatus={vi.fn()}
+        onSetDropTrash={vi.fn()}
+        onMoveTask={vi.fn()}
+        onOpenTask={vi.fn()}
+        onTrashTask={vi.fn()}
+        onQuickAdd={vi.fn()}
+        onResetFilters={vi.fn()}
+      />,
+    )
+
+    // 已保存、待办、待验收、已完成（均 >= 2 张卡片）启用堆叠与单队列滚动
+    for (const label of ['已保存', '待办', '待验收', '已完成']) {
+      const col = screen.getByRole('region', { name: `${label}队列` })
+      expect(col.classList.contains('is-scrollable-column')).toBe(true)
+      expect(col.classList.contains('is-stacked')).toBe(true)
+      expect(col.getAttribute('data-stacked')).toBe('true')
+      expect(col.querySelectorAll('.task-card.is-stacked-card').length).toBeGreaterThanOrEqual(2)
+      expect(screen.getByLabelText(`展开${label}队列卡片`)).toBeTruthy()
+    }
+
+    // 进行中与待审查因有数量限制，绝不启用卡片堆叠，也不展示堆叠切换按钮
+    for (const label of ['进行中', '待审查']) {
+      const col = screen.getByRole('region', { name: `${label}队列` })
+      expect(col.classList.contains('is-bounded-column')).toBe(true)
+      expect(col.classList.contains('is-stacked')).toBe(false)
+      expect(col.getAttribute('data-stacked')).toBe('false')
+      expect(col.querySelectorAll('.task-card.is-stacked-card')).toHaveLength(0)
+      expect(screen.queryByLabelText(`展开${label}队列卡片`)).toBeNull()
+      expect(screen.queryByLabelText(`堆叠${label}队列卡片`)).toBeNull()
+    }
+
+    // 点击「待办」队列头部的展开按钮可展开该列全部卡片，再次点击恢复堆叠
+    const todoCol = screen.getByRole('region', { name: '待办队列' })
+    await user.click(screen.getByLabelText('展开待办队列卡片'))
+    expect(todoCol.classList.contains('is-stacked')).toBe(false)
+    expect(todoCol.querySelectorAll('.task-card.is-stacked-card')).toHaveLength(0)
+    await user.click(screen.getByLabelText('堆叠待办队列卡片'))
+    expect(todoCol.classList.contains('is-stacked')).toBe(true)
+
+    // 单张卡片时不折叠，保持完整展示
+    const singleSaved = demo.tasks.filter((t) => t.status !== 'saved').concat(demo.tasks.find((t) => t.status === 'saved')!)
+    rerender(
+      <BoardView
+        filtered={singleSaved}
+        projects={demo.projects}
+        codexModels={[]}
+        queueStatus={null}
+        nowTick={Date.now()}
+        dragId={null}
+        dropStatus={null}
+        hasFilters={false}
+        onSetDragId={vi.fn()}
+        onSetDropStatus={vi.fn()}
+        onSetDropTrash={vi.fn()}
+        onMoveTask={vi.fn()}
+        onOpenTask={vi.fn()}
+        onTrashTask={vi.fn()}
+        onQuickAdd={vi.fn()}
+        onResetFilters={vi.fn()}
+      />,
+    )
+    const savedCol = screen.getByRole('region', { name: '已保存队列' })
+    expect(savedCol.classList.contains('is-stacked')).toBe(false)
+    expect(screen.queryByLabelText('展开已保存队列卡片')).toBeNull()
+  })
 })
 
 describe('TrashView 垃圾箱筛选、还原、二次确认与孤立附件清理', () => {
@@ -366,19 +454,22 @@ describe('App 主界面配对解锁与视图切换冒烟', () => {
       return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
     }))
 
-    render(<App />)
+    const { container } = render(<App />)
 
     const keyInput = await screen.findByLabelText('一次性配对码')
     await user.type(keyInput, 'TEST-1234-ABCD')
     await user.click(screen.getByRole('button', { name: /确认配对/ }))
 
     await waitFor(() => expect(screen.getByText(demo.tasks[0].title)).toBeTruthy())
+    expect(container.querySelector('.app-shell.is-board-view')).toBeTruthy()
 
     await user.click(screen.getByRole('button', { name: /列表/ }))
     expect(screen.getByRole('table')).toBeTruthy()
+    expect(container.querySelector('.app-shell.is-board-view')).toBeNull()
 
     await user.click(screen.getByRole('button', { name: /打开垃圾箱/ }))
     await waitFor(() => expect(screen.getByText('垃圾箱是空的')).toBeTruthy())
+    expect(container.querySelector('.app-shell.is-board-view')).toBeNull()
 
     forgetBrowserAuthentication()
   })

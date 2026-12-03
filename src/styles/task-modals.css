@@ -692,6 +692,9 @@
   .kanban-column {
     min-height: 440px;
   }
+  .app-shell.is-board-view .kanban-column {
+    min-height: 0;
+  }
   .toast {
     left: 50%;
     width: max-content;

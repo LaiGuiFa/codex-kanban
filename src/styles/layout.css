@@ -416,6 +416,29 @@
   min-width: 0;
 }
 
+@media (min-height: 540px) {
+  .app-shell.is-board-view {
+    height: 100dvh;
+    overflow: hidden;
+  }
+  .app-shell.is-board-view .main {
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .app-shell.is-board-view .topbar {
+    flex-shrink: 0;
+  }
+  .app-shell.is-board-view .workspace-content {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .app-shell.is-board-view .workspace-header {
+    flex-shrink: 0;
+  }
+}
+
 /* 紧凑工作区头部：标题 + 核心指标胶囊 + 新建主按钮 */
 .workspace-header {
   display: flex;
