@@ -176,6 +176,7 @@ test('阶段5：无初始提交、重命名和15天/5轮回收，初始基线及
 test('阶段5：清单或正文损坏不能得到一致结论，也不覆盖原始记录', async () => {
   const f = await fixture()
   try {
+    await writeFile(join(f.repo, '中文 空格.txt'), 'dirty initial\n')
     const first = await f.begin(); assert.ok(first.start)
     const blob = (await readdir(join(f.taskDirectory, 'blobs')))[0]
     await writeFile(join(f.taskDirectory, 'blobs', blob), 'tampered')
@@ -316,16 +317,123 @@ test('阶段5：旧任务缺历史仍提供独立当前 Git 差异，不冒充�
 test('阶段5：清理清单已提交但正文回收失败，相同请求重试完成回收', async () => {
   const f = await fixture()
   try {
+    await writeFile(join(f.repo, '中文 空格.txt'), 'dirty initial\n')
     await f.begin()
     const revision = (await f.summary()).revision, operation = randomUUID()
     const store = f.evidence as unknown as { unlinkOwned: (path: string) => Promise<void> }
     const unlink = store.unlinkOwned.bind(store)
     store.unlinkOwned = async (path) => { if (path.endsWith('.txt')) throw new Error('模拟回收中断'); return unlink(path) }
     await assert.rejects(f.evidence.clear(f.taskId, f.projectId, f.repo, revision, operation), /模拟回收中断/)
-    assert.equal(JSON.parse(await readFile(join(f.taskDirectory, 'manifest.json'), 'utf8')).lastClearId, operation)
+    assert.equal(JSON.parse(await readFile(join(f.taskDirectory, 'blobs').replace(/blobs$/, 'manifest.json'), 'utf8')).lastClearId, operation)
     assert.ok((await readdir(join(f.taskDirectory, 'blobs'))).length)
     store.unlinkOwned = unlink
     await f.evidence.clear(f.taskId, f.projectId, f.repo, revision, operation)
     assert.deepEqual(await readdir(join(f.taskDirectory, 'blobs')), [])
+  } finally { await f.close() }
+})
+
+test('阶段5升级：超500已跟踪文件大仓库增量快照，不漏检字典序后段业务文件且不复制干净文件', async () => {
+  const f = await fixture()
+  try {
+    await mkdir(join(f.repo, '3rdparty'), { recursive: true })
+    await mkdir(join(f.repo, 'src'), { recursive: true })
+    for (let i = 0; i < 550; i++) {
+      await writeFile(join(f.repo, '3rdparty', `dep_${String(i).padStart(3, '0')}.h`), `// header ${i}\n`)
+    }
+    for (let i = 550; i < 600; i++) {
+      await writeFile(join(f.repo, 'src', `biz_${i}.ts`), `export const v${i} = 'initial-${i}'\n`)
+    }
+    await writeFile(join(f.repo, '.env.example'), 'PORT=5173\n')
+    await git(f.repo, 'add', '.')
+    await git(f.repo, '-c', 'user.name=Kanban test', '-c', 'user.email=kanban-test@example.invalid', 'commit', '-qm', 'large repo baseline')
+
+    await writeFile(join(f.repo, '.env.local'), 'SECRET_TOKEN=alpha\n')
+    const runId = randomUUID()
+    const started = await f.evidence.beginRound(f.taskId, f.projectId, f.repo, runId, false)
+    assert.ok(started.start)
+    assert.equal(started.start.overflow, undefined)
+    // 干净文件由 HEAD 锚定，blobs 目录不拷贝 600 个干净文件，且不存储 .env.local 明文
+    assert.deepEqual(await readdir(join(f.taskDirectory, 'blobs')), [])
+
+    await writeFile(join(f.repo, 'src', 'biz_599.ts'), "export const v599 = 'updated-599'\n")
+    await unlink(join(f.repo, 'src', 'biz_598.ts'))
+    await writeFile(join(f.repo, 'src', 'new_600.ts'), "export const v600 = 'created'\n")
+    await f.evidence.finishRound(f.taskId, f.projectId, f.repo, runId, 'completed')
+
+    const blobsAfter = await readdir(join(f.taskDirectory, 'blobs'))
+    assert.equal(blobsAfter.length, 2, '仅存储修改与新增的 2 个脏文件正文')
+
+    const roundDiff = await f.evidence.compare(f.taskId, f.projectId, f.repo, 'round', runId) as EvidenceComparison
+    assert.deepEqual(roundDiff.files, [
+      { path: '.env.local', change: 'unavailable' },
+      { path: 'src/biz_598.ts', change: 'deleted' },
+      { path: 'src/biz_599.ts', change: 'modified' },
+      { path: 'src/new_600.ts', change: 'added' },
+    ])
+    const modPatch = await f.evidence.compare(f.taskId, f.projectId, f.repo, 'round', runId, 'src/biz_599.ts', roundDiff.version) as GitPatch
+    assert.match(modPatch.text, /-export const v599 = 'initial-599'/)
+    assert.match(modPatch.text, /\+export const v599 = 'updated-599'/)
+    const delPatch = await f.evidence.compare(f.taskId, f.projectId, f.repo, 'round', runId, 'src/biz_598.ts', roundDiff.version) as GitPatch
+    assert.match(delPatch.text, /-export const v598 = 'initial-598'/)
+
+    // 审查观察与第 599 号文件、排除敏感文件的后续改动均能被 check() 捕获
+    const observed = await f.evidence.observe(f.taskId, f.projectId, f.repo)
+    assert.ok(observed)
+    assert.equal((await f.evidence.check(f.taskId, f.projectId, f.repo, observed)).state, 'matching')
+
+    await writeFile(join(f.repo, 'src', 'biz_599.ts'), "export const v599 = 'tampered-after-review'\n")
+    assert.equal((await f.evidence.check(f.taskId, f.projectId, f.repo, observed)).state, 'changed')
+
+    await writeFile(join(f.repo, 'src', 'biz_599.ts'), "export const v599 = 'updated-599'\n")
+    assert.equal((await f.evidence.check(f.taskId, f.projectId, f.repo, observed)).state, 'matching')
+
+    await writeFile(join(f.repo, '.env.local'), 'SECRET_TOKEN=rotated\n')
+    assert.equal((await f.evidence.check(f.taskId, f.projectId, f.repo, observed)).state, 'changed', '排除正文的敏感文件改动也触发 changed')
+  } finally { await f.close() }
+})
+
+test('阶段5升级：脏文件超过500上限或旧版超500残缺快照均强制降级为 unavailable', async () => {
+  const f = await fixture()
+  try {
+    // 1. 兼容旧版磁盘无 mode 且 fileCount > 500 的残缺快照：不得误判 matching
+    const legacyObserved = await f.evidence.observe(f.taskId, f.projectId, f.repo)
+    assert.ok(legacyObserved)
+    const snapPath = join(f.taskDirectory, `${legacyObserved.id}.json`)
+    const snapJson = JSON.parse(await readFile(snapPath, 'utf8'))
+    delete snapJson.mode
+    snapJson.fileCount = 650
+    snapJson.ref.partial = true
+    const { gitContentVersion } = await import('../server/git.ts')
+    snapJson.ref.version = gitContentVersion(snapJson.cwd, snapJson.branch, snapJson.head, snapJson.entries, 650)
+    await writeFile(snapPath, JSON.stringify(snapJson))
+    const manifestPath = join(f.taskDirectory, 'manifest.json')
+    const manifestJson = JSON.parse(await readFile(manifestPath, 'utf8'))
+    manifestJson.observations[0] = snapJson.ref
+    await writeFile(manifestPath, JSON.stringify(manifestJson))
+    const legacyCheck = await f.evidence.check(f.taskId, f.projectId, f.repo, snapJson.ref)
+    assert.equal(legacyCheck.state, 'unavailable')
+    assert.match(legacyCheck.reason, /未覆盖范围/)
+
+    // 1b. 旧版快照（fileCount <= 500）含无 stateDigest 的排除项（如 .env）时，check() 也必须降级为 unavailable
+    snapJson.fileCount = 10
+    snapJson.entries.push({ path: '.env', excluded: '忽略项或敏感路径，不采集' })
+    snapJson.ref.excluded = 1
+    snapJson.ref.partial = true
+    snapJson.ref.version = gitContentVersion(snapJson.cwd, snapJson.branch, snapJson.head, snapJson.entries, 10)
+    await writeFile(snapPath, JSON.stringify(snapJson))
+    manifestJson.observations[0] = snapJson.ref
+    await writeFile(manifestPath, JSON.stringify(manifestJson))
+    assert.equal((await f.evidence.check(f.taskId, f.projectId, f.repo, snapJson.ref)).state, 'unavailable')
+
+    // 2. 新版超过 500 个未提交文件触发 overflow：check() 必须返回 unavailable
+    await mkdir(join(f.repo, 'dirty_batch'), { recursive: true })
+    for (let i = 0; i < 505; i++) {
+      await writeFile(join(f.repo, 'dirty_batch', `u_${i}.txt`), `u${i}\n`)
+    }
+    const overflowRef = await f.evidence.observe(f.taskId, f.projectId, f.repo)
+    assert.ok(overflowRef)
+    assert.equal(overflowRef.overflow, true)
+    const overflowCheck = await f.evidence.check(f.taskId, f.projectId, f.repo, overflowRef)
+    assert.equal(overflowCheck.state, 'unavailable')
   } finally { await f.close() }
 })

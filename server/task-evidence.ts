@@ -4,7 +4,19 @@ import { join, resolve } from 'node:path'
 import { z } from 'zod'
 import type { ContentEvidence, EvidenceCheck, EvidenceComparison, EvidenceRound, TaskEvidenceSummary } from '../src/evidence-types.ts'
 import type { GitPatch } from '../src/git-types.ts'
-import { captureGitContent, evidenceTextPatch, gitContentVersion, type GitContent } from './git.ts'
+import {
+  captureGitContent,
+  classifyHeadEntryPath,
+  diffGitTrees,
+  EVIDENCE_LIMITS,
+  evidenceTextPatch,
+  gitContentVersion,
+  inspectGitBlobByOid,
+  inspectGitHeadFile,
+  readGitHeadTree,
+  type GitContent,
+  type HeadFileInspection,
+} from './git.ts'
 import { isPathInside, samePath, writeJsonAtomic, writeTextAtomic } from './fs-atomic.ts'
 import { BoardError } from './store.ts'
 
@@ -12,14 +24,32 @@ const DAY = 24 * 60 * 60 * 1000
 const MAX_TASK_BYTES = 128 * 1024 * 1024
 const RETENTION_COUNT = 5
 const RETENTION_DAYS = 15
-const POLICY = `采集已跟踪及未忽略的未跟踪 UTF-8 普通文本；排除环境、常见密钥、服务数据、链接、二进制与超限内容。单文件 256 KiB、每次 500 文件 / 20 MiB、每任务正文 128 MiB。结束轮次及报告观察最多各 ${RETENTION_COUNT} 条、到期 ${RETENTION_DAYS} 天自动清理（服务关闭期间到期的内容在下次启动清理）；未结束轮次保留至同步或人工清理。初始基线仅人工清理。文件名过滤不能识别正文中的所有秘密。`
+const POLICY = `已有提交仓库按 HEAD 锚定全仓干净文件，仅对工作区变更及未忽略新文件采集 UTF-8 普通文本（无提交仓库按工作区文件采集）；排除环境、常见密钥、服务数据、链接、二进制与超限内容。单文件 256 KiB、每次 500 个变更文件 / 20 MiB、每任务正文 128 MiB。结束轮次及报告观察最多各 ${RETENTION_COUNT} 条、到期 ${RETENTION_DAYS} 天自动清理（服务关闭期间到期的内容在下次启动清理）；未结束轮次保留至同步或人工清理。初始基线仅人工清理。文件名过滤不能识别正文中的所有秘密。`
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/)
-export const contentEvidenceSchema = z.object({ id: z.uuid(), version: hashSchema, capturedAt: z.number().nonnegative(), files: z.number().int().min(0).max(500), excluded: z.number().int().min(0).max(500), partial: z.boolean() }).strict()
+export const contentEvidenceSchema = z.object({
+  id: z.uuid(),
+  version: hashSchema,
+  capturedAt: z.number().nonnegative(),
+  files: z.number().int().min(0).max(500),
+  excluded: z.number().int().min(0).max(500),
+  partial: z.boolean(),
+  overflow: z.boolean().optional(),
+}).strict()
 const snapshotSchema = z.object({
-  ref: contentEvidenceSchema, cwd: z.string(), branch: z.string(), head: z.string().nullable(),
+  mode: z.enum(['full', 'head_delta']).optional(),
+  ref: contentEvidenceSchema,
+  cwd: z.string(),
+  branch: z.string(),
+  head: z.string().nullable(),
   fileCount: z.number().int().nonnegative(),
-  entries: z.array(z.object({ path: z.string().min(1).max(4096), hash: hashSchema.optional(), excluded: z.string().optional() }).strict()).max(500),
+  entries: z.array(z.object({
+    path: z.string().min(1).max(4096),
+    hash: hashSchema.optional(),
+    excluded: z.string().optional(),
+    stateDigest: hashSchema.optional(),
+    deleted: z.boolean().optional(),
+  }).strict()).max(500),
 }).strict()
 type Snapshot = z.infer<typeof snapshotSchema>
 const roundSchema = z.object({ runId: z.uuid(), startedAt: z.number(), start: contentEvidenceSchema.optional(), end: contentEvidenceSchema.optional(), finishedAt: z.number().optional(), outcome: z.string().optional(), unavailable: z.string().optional() }).strict()
@@ -83,12 +113,22 @@ export class TaskEvidenceStore {
     return path
   }
 
-  private async manifest(path: string, taskId: string, projectId: string, cwd: string): Promise<Manifest> {
+  private async manifest(path: string, taskId: string, projectId: string, cwd: string, allowResetAborted = false): Promise<Manifest> {
     let value: Manifest
     try { value = manifestSchema.parse(JSON.parse(await readText(join(path, 'manifest.json'), 1024 * 1024))) }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw unavailable()
       return { schema: 1, taskId, projectId, cwd, rounds: [], observations: [] }
+    }
+    if (value.taskId === taskId && value.projectId === projectId && !samePath(value.cwd, cwd) && allowResetAborted) {
+      const onlyAbortedPreLaunch = value.observations.length === 0 &&
+        value.rounds.every((round) => round.outcome === 'failed' && !round.end)
+      if (onlyAbortedPreLaunch) {
+        await this.unlinkOwned(join(path, 'manifest.json'))
+        for (const name of await readdir(path)) if (/^[0-9a-f-]{36}\.json$/.test(name)) await this.unlinkOwned(join(path, name))
+        for (const name of await readdir(join(path, 'blobs'))) if (/^[a-f0-9]{64}\.txt$/.test(name)) await this.unlinkOwned(join(path, 'blobs', name))
+        return { schema: 1, taskId, projectId, cwd, rounds: [], observations: [] }
+      }
     }
     if (value.taskId !== taskId || value.projectId !== projectId || !samePath(value.cwd, cwd)) throw new BoardError(409, 'evidence_scope', '任务实际目录与历史快照不一致，未混用不同目录的证据。')
     return value
@@ -99,7 +139,7 @@ export class TaskEvidenceStore {
     try {
       const result = snapshotSchema.parse(JSON.parse(await readText(join(path, `${ref.id}.json`), 1024 * 1024)))
       if (JSON.stringify(result.ref) !== JSON.stringify(ref)) throw unavailable()
-      if (gitContentVersion(result.cwd, result.branch, result.head, result.entries, result.fileCount) !== ref.version) throw unavailable()
+      if (gitContentVersion(result.cwd, result.branch, result.head, result.entries, result.fileCount, result.mode) !== ref.version) throw unavailable()
       return result
     } catch { throw unavailable() }
   }
@@ -121,8 +161,24 @@ export class TaskEvidenceStore {
         if (hash(await readText(join(blobs, `${key}.txt`), 256 * 1024)) !== key) throw unavailable()
       } else await writeTextAtomic(join(blobs, `${key}.txt`), text)
     }
-    const ref: ContentEvidence = { id: randomUUID(), version: content.version, capturedAt: content.capturedAt, files: content.entries.filter((entry) => entry.hash).length, excluded: content.entries.filter((entry) => entry.excluded).length, partial: content.partial }
-    await writeJsonAtomic(join(path, `${ref.id}.json`), { ref, cwd: content.root, branch: content.branch, head: content.head, fileCount: content.fileCount, entries: content.entries }, { pretty: false })
+    const ref: ContentEvidence = {
+      id: randomUUID(),
+      version: content.version,
+      capturedAt: content.capturedAt,
+      files: content.entries.filter((entry) => entry.hash).length,
+      excluded: content.entries.filter((entry) => entry.excluded).length,
+      partial: content.partial,
+      ...(content.overflow ? { overflow: true } : {}),
+    }
+    await writeJsonAtomic(join(path, `${ref.id}.json`), {
+      ...(content.mode ? { mode: content.mode } : {}),
+      ref,
+      cwd: content.root,
+      branch: content.branch,
+      head: content.head,
+      fileCount: content.fileCount,
+      entries: content.entries,
+    }, { pretty: false })
     return ref
   }
 
@@ -208,7 +264,7 @@ export class TaskEvidenceStore {
     return this.serial(async () => {
       z.uuid().parse(runId)
       const path = await this.location(taskId, projectId)
-      const manifest = await this.manifest(path, taskId, projectId, cwd)
+      const manifest = await this.manifest(path, taskId, projectId, cwd, !hasEarlierExecution)
       const existing = manifest.rounds.find((round) => round.runId === runId)
       if (existing) return { start: existing.start, error: existing.unavailable }
       const round: EvidenceRound = { runId, startedAt: Date.now() }
@@ -265,17 +321,34 @@ export class TaskEvidenceStore {
   }
 
   check(taskId: string, projectId: string, cwd: string, ref: ContentEvidence): Promise<EvidenceCheck> {
-    return this.serial(async () => {
+    return this.serial(async (): Promise<EvidenceCheck> => {
       const path = await this.location(taskId, projectId)
       const manifest = await this.manifest(path, taskId, projectId, cwd)
       await this.save(path, manifest)
       const refs = [manifest.initial, ...manifest.observations, ...manifest.rounds.flatMap((round) => [round.start, round.end])]
       if (!refs.some((entry) => entry?.id === ref.id && entry.version === ref.version)) throw unavailable()
-      for (const entry of (await this.snapshot(path, ref)).entries) if (entry.hash && hash(await readText(join(path, 'blobs', `${entry.hash}.txt`), 256 * 1024)) !== entry.hash) throw unavailable()
-      const content = await captureGitContent(cwd, this.excludedRoots)
+      const snap = await this.snapshot(path, ref)
+      for (const entry of snap.entries) if (entry.hash && hash(await readText(join(path, 'blobs', `${entry.hash}.txt`), 256 * 1024)) !== entry.hash) throw unavailable()
+      const legacyUnverifiableExcluded = snap.mode === undefined && snap.entries.some((entry) => Boolean(entry.excluded && entry.excluded !== '服务数据目录，不采集'))
+      const legacyIncomplete = snap.mode === undefined && snap.ref.partial && (snap.fileCount > EVIDENCE_LIMITS.files || legacyUnverifiableExcluded)
+      if (snap.ref.overflow || legacyIncomplete) {
+        return {
+          state: 'unavailable',
+          checkedAt: Date.now(),
+          reason: '快照超出单次变更采集上限或含无法核对的路径，存在未覆盖范围；不能作为自动流转的一致性依据。',
+        }
+      }
+      const content = await captureGitContent(cwd, this.excludedRoots, snap.mode === undefined ? 'legacy' : undefined)
+      if (content.overflow) {
+        return {
+          state: 'unavailable',
+          checkedAt: Date.now(),
+          reason: '当前工作区变更超出单次采集上限或含无法核对的路径，无法确认内容未变化。',
+        }
+      }
       const matching = content.version === ref.version
       return { state: matching ? 'matching' : 'changed', checkedAt: Date.now(), reason: matching ? '截至本次核对，采集范围内内容、分支及 HEAD 一致；未采集内容和验证覆盖仍需人工确认。' : '内容、采集范围、分支或 HEAD 已变化，原报告不能作为当前版本的有效依据。' }
-    }).catch(() => ({ state: 'unavailable' as const, checkedAt: Date.now(), reason: '内容版本无法核对：快照缺失、已过期/清理、目录变化或当前采集失败；适用性未知。' }))
+    }).catch((): EvidenceCheck => ({ state: 'unavailable', checkedAt: Date.now(), reason: '内容版本无法核对：快照缺失、已过期/清理、目录变化或当前采集失败；适用性未知。' }))
   }
 
   async checkId(taskId: string, projectId: string, cwd: string, id: string): Promise<EvidenceCheck> {
@@ -325,7 +398,23 @@ export class TaskEvidenceStore {
         if (!manifest.initial) throw unavailable()
         before = await this.snapshot(path, manifest.initial)
         current = await captureGitContent(cwd, this.excludedRoots)
-        after = { ref: { id: 'current', version: current.version, capturedAt: current.capturedAt, files: current.entries.filter((entry) => entry.hash).length, excluded: current.entries.filter((entry) => entry.excluded).length, partial: current.partial }, cwd: current.root, branch: current.branch, head: current.head, fileCount: current.fileCount, entries: current.entries }
+        after = {
+          ...(current.mode ? { mode: current.mode } : {}),
+          ref: {
+            id: 'current',
+            version: current.version,
+            capturedAt: current.capturedAt,
+            files: current.entries.filter((entry) => entry.hash).length,
+            excluded: current.entries.filter((entry) => entry.excluded).length,
+            partial: current.partial,
+            ...(current.overflow ? { overflow: true } : {}),
+          },
+          cwd: current.root,
+          branch: current.branch,
+          head: current.head,
+          fileCount: current.fileCount,
+          entries: current.entries,
+        }
       }
       if (!samePath(before.cwd, cwd) || !samePath(after.cwd, cwd)) throw unavailable()
       const left = new Map(before.entries.map((entry) => [entry.path, entry]))
@@ -334,36 +423,127 @@ export class TaskEvidenceStore {
       const limitations = new Set<string>()
       if (before.ref.partial || after.ref.partial) limitations.add('快照有排除项或达到采集上限，未覆盖内容不可判断；列表不表示完整项目或作者归属。')
       if (before.branch !== after.branch || before.head !== after.head) limitations.add('两端分支或 HEAD 不同；比较的是所存文件内容，不能把其他提交归为本任务。')
-      for (const name of [...new Set([...left.keys(), ...right.keys()])].sort()) {
-        const a = left.get(name), b = right.get(name)
-        if (a?.excluded || b?.excluded) { files.push({ path: name, change: 'unavailable' }); limitations.add(`${name}：${a?.excluded ?? b?.excluded}`); continue }
-        if (a?.hash === b?.hash) continue
-        // 文件数达到上限时，未出现在一端不等于当时不存在。
-        if ((!a && before.ref.partial && before.entries.length >= 500) || (!b && after.ref.partial && after.entries.length >= 500)) files.push({ path: name, change: 'unavailable' })
-        else files.push({ path: name, change: !a ? 'added' : !b ? 'deleted' : 'modified' })
+
+      const candidateSet = new Set<string>([...left.keys(), ...right.keys()])
+      if ((before.mode === 'head_delta' || after.mode === 'head_delta') && before.head !== after.head) {
+        const treeDiff = await diffGitTrees(cwd, before.mode === 'head_delta' ? before.head : null, after.mode === 'head_delta' ? after.head : null)
+        if (treeDiff.truncated) limitations.add('提交间变更文件列表过大已截断，未覆盖全部提交差异。')
+        for (const p of treeDiff.paths) candidateSet.add(p)
       }
+      const allNames = [...candidateSet].sort()
+      const shownNames = allNames.slice(0, EVIDENCE_LIMITS.files)
+      if (allNames.length > EVIDENCE_LIMITS.files) {
+        limitations.add(`待比较文件数超过 ${EVIDENCE_LIMITS.files} 项上限，仅展示前 ${EVIDENCE_LIMITS.files} 项。`)
+      }
+
+      const headTreeCache = new Map<string, Awaited<ReturnType<typeof readGitHeadTree>>>()
+      const blobCache = new Map<string, HeadFileInspection>()
+      const getHeadTree = async (head: string) => {
+        let cached = headTreeCache.get(head)
+        if (!cached) {
+          cached = await readGitHeadTree(cwd, head)
+          headTreeCache.set(head, cached)
+        }
+        return cached
+      }
+      const getBlobInfo = async (oid: string, size: number, needText: boolean): Promise<HeadFileInspection> => {
+        const key = `${oid}:${needText ? 1 : 0}`
+        let cached = blobCache.get(key)
+        if (!cached) {
+          if (!needText) {
+            const withText = blobCache.get(`${oid}:1`)
+            if (withText) return withText
+          }
+          cached = await inspectGitBlobByOid(cwd, oid, size, needText)
+          blobCache.set(key, cached)
+        }
+        return cached
+      }
+
+      type SideState = { kind: 'missing' } | { kind: 'unavailable'; reason?: string } | { kind: 'present'; hash: string; text?: string }
+      const resolveSide = async (
+        side: Snapshot,
+        sideMap: Map<string, Snapshot['entries'][number]>,
+        name: string,
+        needText = false,
+      ): Promise<SideState> => {
+        const entry = sideMap.get(name)
+        if (entry) {
+          if (entry.deleted) return { kind: 'missing' }
+          if (entry.excluded) return { kind: 'unavailable', reason: entry.excluded }
+          if (entry.hash) {
+            if (!needText) return { kind: 'present', hash: entry.hash }
+            const liveSide = side === after && !!current
+            const text = liveSide ? current!.contents.get(entry.hash) : await readText(join(path, 'blobs', `${entry.hash}.txt`), 256 * 1024)
+            if (text === undefined || hash(text) !== entry.hash) throw unavailable()
+            return { kind: 'present', hash: entry.hash, text }
+          }
+          return { kind: 'unavailable' }
+        }
+        if (side.mode === 'head_delta') {
+          if (side.ref.overflow || !side.head) return { kind: 'unavailable', reason: '快照变更超出上限，未记录项状态未知' }
+          const tree = await getHeadTree(side.head)
+          if (tree.truncated) {
+            const headInfo = await inspectGitHeadFile(cwd, side.head, name, this.excludedRoots, needText)
+            if (headInfo.state === 'missing') return { kind: 'missing' }
+            if (headInfo.state === 'excluded') return { kind: 'unavailable', reason: headInfo.reason }
+            return { kind: 'present', hash: headInfo.hash, text: headInfo.text }
+          }
+          const treeEntry = tree.entries.get(name)
+          const excludedReason = classifyHeadEntryPath(tree.root, name, this.excludedRoots)
+          if (!treeEntry) return { kind: 'missing' }
+          if (excludedReason) return { kind: 'unavailable', reason: excludedReason }
+          if (treeEntry.type !== 'blob' || !treeEntry.oid || (treeEntry.mode !== '100644' && treeEntry.mode !== '100755')) {
+            return { kind: 'unavailable', reason: '非普通独立文件，不采集' }
+          }
+          const headInfo = await getBlobInfo(treeEntry.oid, treeEntry.size, needText)
+          if (headInfo.state === 'missing') return { kind: 'missing' }
+          if (headInfo.state === 'excluded') return { kind: 'unavailable', reason: headInfo.reason }
+          return { kind: 'present', hash: headInfo.hash, text: headInfo.text }
+        }
+        if (side.ref.overflow || (side.ref.partial && (side.fileCount > EVIDENCE_LIMITS.files || side.entries.length >= EVIDENCE_LIMITS.files))) {
+          return { kind: 'unavailable' }
+        }
+        return { kind: 'missing' }
+      }
+
       const version = hash(JSON.stringify([view, runId ?? null, before.ref.version, after.ref.version]))
+      if (file !== undefined) {
+        if (!expectedVersion || expectedVersion !== version) throw new BoardError(409, 'evidence_changed', '差异两端已变化，请刷新历史差异后重试。')
+        if (!shownNames.includes(file)) throw unavailable()
+        const leftResolved = await resolveSide(before, left, file, true)
+        const rightResolved = await resolveSide(after, right, file, true)
+        if (leftResolved.kind === 'unavailable' || rightResolved.kind === 'unavailable') throw unavailable()
+        if (leftResolved.kind === 'missing' && rightResolved.kind === 'missing') throw unavailable()
+        if (leftResolved.kind === 'present' && rightResolved.kind === 'present' && leftResolved.hash === rightResolved.hash) throw unavailable()
+        const oldText = leftResolved.kind === 'present' ? leftResolved.text! : ''
+        const newText = rightResolved.kind === 'present' ? rightResolved.text! : ''
+        const temporary = await mkdtemp(join(path, 'diff-'))
+        try {
+          await writeTextAtomic(join(temporary, 'before.txt'), oldText)
+          await writeTextAtomic(join(temporary, 'after.txt'), newText)
+          const patch = await evidenceTextPatch(temporary, join(temporary, 'before.txt'), join(temporary, 'after.txt'), file, leftResolved.kind === 'missing', rightResolved.kind === 'missing')
+          return { ...patch, version: hash(JSON.stringify([version, file])) }
+        } finally {
+          if (isPathInside(path, temporary) && samePath(await realpath(temporary), temporary)) await rm(temporary, { recursive: true, force: true })
+        }
+      }
+
+      for (const name of shownNames) {
+        const a = await resolveSide(before, left, name, false)
+        const b = await resolveSide(after, right, name, false)
+        if (a.kind === 'unavailable' || b.kind === 'unavailable') {
+          files.push({ path: name, change: 'unavailable' })
+          const reason = (a.kind === 'unavailable' ? a.reason : undefined) ?? (b.kind === 'unavailable' ? b.reason : undefined)
+          if (reason) limitations.add(`${name}：${reason}`)
+          continue
+        }
+        if (a.kind === 'missing' && b.kind === 'missing') continue
+        if (a.kind === 'present' && b.kind === 'present' && a.hash === b.hash) continue
+        files.push({ path: name, change: a.kind === 'missing' ? 'added' : b.kind === 'missing' ? 'deleted' : 'modified' })
+      }
       const comparison: EvidenceComparison = { version, before: before.ref, after: after.ref, beforeBranch: before.branch, afterBranch: after.branch, beforeHead: before.head, afterHead: after.head, files, limitations: [...limitations] }
-      if (file === undefined) return comparison
-      if (!expectedVersion || expectedVersion !== version) throw new BoardError(409, 'evidence_changed', '差异两端已变化，请刷新历史差异后重试。')
-      if (!files.some((entry) => entry.path === file && entry.change !== 'unavailable')) throw unavailable()
-      const read = async (key?: string, live = false) => {
-        if (!key) return ''
-        const text = live ? current?.contents.get(key) : await readText(join(path, 'blobs', `${key}.txt`), 256 * 1024)
-        if (text === undefined || hash(text) !== key) throw unavailable()
-        return text
-      }
-      const oldText = await read(left.get(file)?.hash)
-      const newText = await read(right.get(file)?.hash, !!current)
-      const temporary = await mkdtemp(join(path, 'diff-'))
-      try {
-        await writeTextAtomic(join(temporary, 'before.txt'), oldText)
-        await writeTextAtomic(join(temporary, 'after.txt'), newText)
-        const patch = await evidenceTextPatch(temporary, join(temporary, 'before.txt'), join(temporary, 'after.txt'), file, !left.has(file), !right.has(file))
-        return { ...patch, version: hash(JSON.stringify([version, file])) }
-      } finally {
-        if (isPathInside(path, temporary) && samePath(await realpath(temporary), temporary)) await rm(temporary, { recursive: true, force: true })
-      }
+      return comparison
     })
   }
 

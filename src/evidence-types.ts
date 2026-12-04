@@ -5,6 +5,7 @@ export interface ContentEvidence {
   files: number
   excluded: number
   partial: boolean
+  overflow?: boolean
 }
 
 export function validContentEvidence(value: unknown): value is ContentEvidence {
@@ -12,7 +13,8 @@ export function validContentEvidence(value: unknown): value is ContentEvidence {
   const ref = value as ContentEvidence
   return typeof ref.id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(ref.id) &&
     typeof ref.version === 'string' && /^[a-f0-9]{64}$/.test(ref.version) && Number.isFinite(ref.capturedAt) && ref.capturedAt >= 0 &&
-    Number.isSafeInteger(ref.files) && ref.files >= 0 && ref.files <= 500 && Number.isSafeInteger(ref.excluded) && ref.excluded >= 0 && ref.excluded <= 500 && typeof ref.partial === 'boolean'
+    Number.isSafeInteger(ref.files) && ref.files >= 0 && ref.files <= 500 && Number.isSafeInteger(ref.excluded) && ref.excluded >= 0 && ref.excluded <= 500 &&
+    typeof ref.partial === 'boolean' && (ref.overflow === undefined || typeof ref.overflow === 'boolean')
 }
 
 export interface EvidenceCheck {
