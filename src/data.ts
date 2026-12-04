@@ -103,6 +103,7 @@ export interface TaskActivity {
 export interface Task {
   coordination?: TaskCoordination
   version?: number
+  startedAt?: number
   id: string
   title: string
   description: string
@@ -139,11 +140,11 @@ export function hasTaskId(board: Pick<BoardData, 'tasks' | 'trashedTasks'>, id: 
 }
 
 export function isTaskProjectLocked(task: Task): boolean {
-  if (task.projectSnapshot || (task.status !== 'saved' && task.status !== 'todo')) return true
-  // 兼容升级前已开始又退回的任务，仅识别原流程生成的明确历史。
+  if (task.projectSnapshot || task.startedAt !== undefined || (task.status !== 'saved' && task.status !== 'todo')) return true
+  // 兼容升级前已开始又退回的任务，仅识别原流程生成的明确历史；排除带 source 的 Agent 评论伪造。
   const started = STATUSES.filter((status) => status.id !== 'saved' && status.id !== 'todo')
   return task.activity.some((event) => event.kind === 'review' || event.kind === 'acceptance' ||
-    event.kind === 'comment' && event.text === '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。' ||
+    (!event.source && event.kind === 'comment' && event.text === '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。') ||
     (event.kind === 'status' || event.kind === 'created') && started.some((status) =>
       (event.text.startsWith('任务从「') || event.text.startsWith('创建任务，进入「')) && event.text.includes(`「${status.label}」`) ||
       event.text.startsWith('Agent 将任务从 ') && (event.text.includes(` ${status.id} `) || event.text.includes(` ${status.id}。`))))
@@ -354,6 +355,7 @@ export function validateBoard(value: unknown): BoardData {
       !isValidModelId(t.modelId) || !Object.hasOwn(URGENCIES, t.urgency) ||
       !STATUSES.some((s) => s.id === t.status) || !Number.isFinite(t.createdAt) || !Number.isFinite(t.updatedAt) ||
       !Number.isFinite(new Date(t.createdAt).getTime()) || !Number.isFinite(new Date(t.updatedAt).getTime()) ||
+      (t.startedAt !== undefined && (!Number.isFinite(t.startedAt) || t.startedAt <= 0 || !Number.isFinite(new Date(t.startedAt).getTime()))) ||
       (t.version !== undefined && (!Number.isSafeInteger(t.version) || t.version < 1))) throw new Error('invalid task')
     if (t.coordination !== undefined && !validCoordination(t.coordination)) throw new Error('invalid task coordination')
     if (t.projectSnapshot !== undefined && (!validProject(t.projectSnapshot) || t.projectSnapshot.id !== t.projectId)) throw new Error('invalid task project')

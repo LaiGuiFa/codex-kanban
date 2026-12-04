@@ -511,8 +511,8 @@ export function useBoardWorkspace(options: {
   const purgeTask = async (id: string): Promise<boolean> => {
     const current = dataRef.current
     if (!(current.trashedTasks ?? []).some((t) => t.id === id)) return false
-    return commit(
-      { ...current, trashedTasks: (current.trashedTasks ?? []).filter((t) => t.id !== id) },
+    return runMutation(
+      (operationId) => taskActionRequest(`/api/tasks/${encodeURIComponent(id)}/purge`, { operationId }),
       `已永久删除 ${id}`,
     )
   }
@@ -525,8 +525,8 @@ export function useBoardWorkspace(options: {
     const parts: string[] = []
     if (projectCount > 0) parts.push(`${projectCount} 个项目`)
     if (taskCount > 0) parts.push(`${taskCount} 项任务`)
-    return commit(
-      { ...current, trashedTasks: [], trashedProjects: [] },
+    return runMutation(
+      (operationId) => taskActionRequest('/api/trash/empty', { operationId }),
       `已清空垃圾箱（永久删除 ${parts.join('、')}）`,
     )
   }

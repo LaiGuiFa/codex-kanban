@@ -33,6 +33,20 @@ const messageText = (error: unknown) => error instanceof Error ? error.message.s
 const MAX_OUTPUT = 64_000
 const MODEL_CACHE_TTL = 5 * 60_000
 const DEFAULT_MAX_STORED_RUNS = 200
+
+function parseEnvDurationMs(name: string, fallback: number, maxMs = 3_600_000): number {
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const parsed = Number(raw)
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > maxMs) return fallback
+  return parsed
+}
+
+function formatDurationLabel(ms: number): string {
+  if (ms <= 0) return '0 秒'
+  if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`
+  return `${Math.ceil(ms / 1000)} 秒`
+}
 const storedRunSchema = z.object({
   id: z.uuid(), taskId: z.string(), projectId: z.string(), taskVersion: z.number().int().positive(), title: z.string(), cwd: z.string(), targetBranch: z.string().min(1).max(1000).optional(), fingerprint: z.string(),
   createdAt: z.number(), updatedAt: z.number(), requested: z.object({ model: z.string(), permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']), approval: z.enum(['never', 'on-request']), reasoningEffort: reasoningEffortSchema.optional() }),
@@ -50,6 +64,7 @@ export class CodexService {
   private launchRollbacks = new Set<string>()
   private queuedCoordinationVersions = new Map<string, number>()
   private startingTasks = new Map<string, string>()
+  private pendingTurnIds = new Map<string, string>()
   private connections = new Map<string, CodexConnection>()
   private approvals = new Map<string, { runId: string; rpcId: number | string; method: string }>()
   private modelCache = new Map<string, { models: CodexModel[]; expiresAt: number }>()
@@ -117,8 +132,8 @@ export class CodexService {
       board,
       connect,
       options.maxConcurrent ?? MAX_IN_PROGRESS_TASKS,
-      options.cooldownMs ?? EXECUTION_COOLDOWN_MS,
-      options.startIntervalMs ?? EXECUTION_START_INTERVAL_MS,
+      options.cooldownMs ?? parseEnvDurationMs('KANBAN_EXECUTION_COOLDOWN_MS', EXECUTION_COOLDOWN_MS, 3_600_000),
+      options.startIntervalMs ?? parseEnvDurationMs('KANBAN_START_INTERVAL_MS', EXECUTION_START_INTERVAL_MS, 1_800_000),
       Math.max(1, options.maxStoredRuns ?? DEFAULT_MAX_STORED_RUNS),
       await TaskEvidenceStore.open(directory),
       options.attachments,
@@ -283,24 +298,56 @@ export class CodexService {
     }
   }
 
+  updateTiming(options: { startIntervalMs?: number; cooldownMs?: number }) {
+    const now = Date.now()
+    if (options.startIntervalMs !== undefined && Number.isSafeInteger(options.startIntervalMs) && options.startIntervalMs >= 0) {
+      this.startIntervalMs = options.startIntervalMs
+      if (this.startIntervalMs === 0) {
+        this.startInterval = undefined
+      } else if (this.startInterval?.readyAt !== undefined) {
+        this.startInterval.readyAt = Math.min(this.startInterval.readyAt, now + this.startIntervalMs)
+      }
+    }
+    if (options.cooldownMs !== undefined && Number.isSafeInteger(options.cooldownMs) && options.cooldownMs >= 0) {
+      this.cooldownMs = options.cooldownMs
+      if (this.cooldownMs === 0) {
+        this.cooldowns = []
+      } else {
+        for (const slot of this.cooldowns) {
+          slot.readyAt = Math.min(slot.readyAt, slot.exitedAt + this.cooldownMs)
+        }
+        this.pruneCooldowns(now)
+      }
+    }
+    this.emitChanged({})
+    this.scheduleDispatch()
+  }
+
   private evaluateSlot(board: BoardData, isAlreadyInProgress: boolean, now = Date.now()): { canStart: boolean; earliestStartAt?: number; reason?: string } {
     const activeCooldowns = this.pruneCooldowns(now)
     if (!isAlreadyInProgress) {
       const occupiedTaskIds = this.occupiedTaskIds(board)
+      const cooldownLabel = formatDurationLabel(this.cooldownMs)
+      const intervalLabel = formatDurationLabel(this.startIntervalMs)
       if (occupiedTaskIds.size >= this.maxConcurrent) {
-        return { canStart: false, reason: `进行中任务已达 ${this.maxConcurrent} 个上限，等待前序任务退出进行中并间隔 5 分钟` }
+        return {
+          canStart: false,
+          reason: this.cooldownMs > 0
+            ? `进行中任务已达 ${this.maxConcurrent} 个上限，等待前序任务退出进行中并间隔 ${cooldownLabel}`
+            : `进行中任务已达 ${this.maxConcurrent} 个上限，等待前序任务退出进行中`,
+        }
       }
       const startInterval = this.pendingStartInterval(now)
       if (startInterval && startInterval.readyAt === undefined) {
-        return { canStart: false, reason: '等待前序任务完成启动后开始计算 3 分钟间隔' }
+        return { canStart: false, reason: `等待前序任务完成启动后开始计算 ${intervalLabel}间隔` }
       }
       const coolingSlots = activeCooldowns.filter((entry) => !occupiedTaskIds.has(entry.taskId))
       if (occupiedTaskIds.size + coolingSlots.length >= this.maxConcurrent) {
         const sorted = [...coolingSlots].sort((a, b) => a.readyAt - b.readyAt)
-        return { canStart: false, earliestStartAt: Math.max(sorted[0].readyAt, startInterval?.readyAt ?? 0), reason: '全局名额满载后释放的名额需从退出进行中起冷却 5 分钟' }
+        return { canStart: false, earliestStartAt: Math.max(sorted[0].readyAt, startInterval?.readyAt ?? 0), reason: `全局名额满载后释放的名额需从退出进行中起冷却 ${cooldownLabel}` }
       }
       if (startInterval) {
-        return { canStart: false, earliestStartAt: startInterval.readyAt, reason: '前序任务启动后未满 3 分钟，等待全局启动间隔' }
+        return { canStart: false, earliestStartAt: startInterval.readyAt, reason: `前序任务启动后未满 ${intervalLabel}，等待全局启动间隔` }
       }
     }
     return { canStart: true }
@@ -544,12 +591,18 @@ export class CodexService {
     })
   }
   assertBoardMutation(current: import('../src/data.ts').BoardData, next: import('../src/data.ts').BoardData) {
-    const removed = current.tasks.filter((task) => !next.tasks.some((candidate) => candidate.id === task.id))
-    const removedProjectIds = new Set(
-      current.projects
-        .filter((project) => !next.projects.some((candidate) => candidate.id === project.id))
+    const nextTrashedTasks = next.trashedTasks ?? []
+    const nextTrashedProjects = next.trashedProjects ?? []
+    const removed = [
+      ...current.tasks.filter((task) => !next.tasks.some((candidate) => candidate.id === task.id)),
+      ...(current.trashedTasks ?? []).filter((task) => !next.tasks.some((candidate) => candidate.id === task.id) && !nextTrashedTasks.some((candidate) => candidate.id === task.id)),
+    ]
+    const removedProjectIds = new Set([
+      ...current.projects.filter((project) => !next.projects.some((candidate) => candidate.id === project.id)).map((project) => project.id),
+      ...(current.trashedProjects ?? [])
+        .filter((project) => !next.projects.some((candidate) => candidate.id === project.id) && !nextTrashedProjects.some((candidate) => candidate.id === project.id))
         .map((project) => project.id),
-    )
+    ])
     const hasBlockedTask = removed.some((task) =>
       this.startingTasks.has(task.id) ||
       [...this.runs.values()].some((run) => run.taskId === task.id && (active(run) || run.status === 'queued')),
@@ -834,7 +887,7 @@ export class CodexService {
     let rpc: CodexConnection | undefined
     let submitted = false
     let connectionFailure: Error | undefined
-    let launchChange: { version?: number; status: Task['status']; updatedAt: number; activityId: string; handoffReady?: boolean } | undefined
+    let launchChange: { version?: number; status: Task['status']; updatedAt: number; activityId: string; handoffReady?: boolean; startedAt?: number; hadProjectSnapshot: boolean } | undefined
     try {
       const run = this.get(id)
       if (this.closing || this.get(id).status !== 'starting') return
@@ -879,7 +932,9 @@ export class CodexService {
       }
       const gitBaseline = run.gitBaseline ?? await captureGitBaseline(run.cwd)
       const priorTask = this.board.snapshot().tasks.find((task) => task.id === run.taskId)
-      const earlierExecution = [...this.runs.values()].some((entry) => entry.taskId === run.taskId && entry.id !== id && (entry.turnId || entry.evidenceStart || ['running', 'waiting_approval', 'completed', 'disconnected'].includes(entry.status))) || !!priorTask?.activity.some((entry) => entry.text.startsWith('人工请求启动 Codex，'))
+      const earlierExecution = Boolean(priorTask?.startedAt !== undefined) ||
+        [...this.runs.values()].some((entry) => entry.taskId === run.taskId && entry.id !== id && (entry.turnId || entry.evidenceStart || ['running', 'waiting_approval', 'completed', 'disconnected'].includes(entry.status))) ||
+        !!priorTask?.activity.some((entry) => !entry.source && entry.kind === 'comment' && entry.text === '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。')
       const evidence = await this.evidence.beginRound(run.taskId, run.projectId, run.cwd, run.id, earlierExecution).catch(() => ({ start: undefined, error: '启动快照保存失败，本轮历史起点不可用。' }))
       await this.change(id, (current) => { current.evidenceStart = evidence.start; current.evidenceError = evidence.error })
       const afterLaunch = await this.board.mutate(undefined, (board) => {
@@ -889,10 +944,12 @@ export class CodexService {
         if (!task || task.version !== args.expectedVersion || task.targetBranch !== run.targetBranch || !['todo', 'in_progress'].includes(task.status) || !samePath(taskProject(task, board.projects)?.path ?? '', run.cwd)) throw new BoardError(409, 'conflict', '启动前任务或项目已变化，未发送执行请求。')
         const blockers = coordinationContext(task, board).startBlockers
         if (blockers.length) throw new BoardError(409, 'task_blocked', blockers.join('；'))
-        launchChange = { status: task.status, updatedAt: task.updatedAt, activityId: randomUUID(), handoffReady: task.coordination?.handoff?.ready }
+        const now = Date.now()
+        launchChange = { status: task.status, updatedAt: task.updatedAt, activityId: randomUUID(), handoffReady: task.coordination?.handoff?.ready, startedAt: task.startedAt, hadProjectSnapshot: Boolean(task.projectSnapshot) }
         if (task.coordination?.handoff) task.coordination.handoff.ready = false
-        task.status = 'in_progress'; task.updatedAt = Date.now()
-        task.activity.push({ id: launchChange.activityId, kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: Date.now() })
+        task.startedAt ??= now
+        task.status = 'in_progress'; task.updatedAt = now
+        task.activity.push({ id: launchChange.activityId, kind: 'comment', text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。', createdAt: now })
       })
       const launchedVersion = afterLaunch.tasks.find((entry) => entry.id === run.taskId)?.version
       if (launchChange) launchChange.version = launchedVersion
@@ -924,7 +981,10 @@ export class CodexService {
         if (blockers.length) throw new BoardError(409, 'task_blocked', blockers.join('；'))
         if (withCoordinationContext(run.basePrompt ?? run.prompt, task, board) !== prompt) throw new BoardError(409, 'conflict', '发送前交接或共享决定已更新，未发送执行请求，请重新确认。')
         submitted = true
-        turnResult = rpc!.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: prompt }, ...imageInputs] }).then((value) => ({ value }), (error: unknown) => ({ error }))
+        turnResult = rpc!.request('turn/start', { threadId: result.thread.id, cwd: run.cwd, approvalPolicy: args.approval, approvalsReviewer: 'user', sandboxPolicy: policy, ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}), input: [{ type: 'text', text: prompt }, ...imageInputs] }).then((value) => {
+          if (typeof value?.turn?.id === 'string') this.pendingTurnIds.set(id, value.turn.id)
+          return { value }
+        }, (error: unknown) => ({ error }))
         return false
       })
       if (this.startInterval?.runId === id) {
@@ -935,7 +995,10 @@ export class CodexService {
       const outcome = await turnResult!
       if ('error' in outcome) throw outcome.error
       const started = outcome.value
-      await this.change(id, (current) => { if (typeof started.turn?.id === 'string' && (!current.turnId || current.turnId === started.turn.id)) current.turnId = started.turn.id })
+      await this.change(id, (current) => {
+        if (typeof started.turn?.id === 'string' && (!current.turnId || current.turnId === started.turn.id)) current.turnId = started.turn.id
+        this.pendingTurnIds.delete(id)
+      })
     } catch (error) {
       try {
         if (!submitted && launchChange?.version !== undefined) {
@@ -947,14 +1010,20 @@ export class CodexService {
               if (!task || task.version !== restore.version || task.status !== 'in_progress') return false
               this.launchRollbacks.add(taskId)
               task.status = restore.status; task.updatedAt = restore.updatedAt
+              if (restore.startedAt === undefined) delete task.startedAt
+              else task.startedAt = restore.startedAt
+              if (!restore.hadProjectSnapshot && (restore.status === 'saved' || restore.status === 'todo') && restore.startedAt === undefined) {
+                delete task.projectSnapshot
+              }
               if (task.coordination?.handoff && restore.handoffReady !== undefined) task.coordination.handoff.ready = restore.handoffReady
               task.activity = task.activity.filter((entry) => entry.id !== restore.activityId)
-            })
+            }, undefined, { allowLaunchRollback: true })
           } finally { this.launchRollbacks.delete(taskId) }
         }
         await this.change(id, (current) => { if (!['completed', 'interrupted'].includes(current.status)) { current.status = submitted ? 'disconnected' : 'failed'; current.error = messageText(error); current.pendingApprovals = [] } })
       }
       finally {
+        this.pendingTurnIds.delete(id)
         this.connections.delete(id)
         for (const [key, approval] of this.approvals) if (approval.runId === id) this.approvals.delete(key)
         this.scheduleDispatch()
@@ -970,6 +1039,7 @@ export class CodexService {
       let reject = false
       try { await this.serial(async () => {
         const current = this.get(id)
+        if (!current.turnId && this.pendingTurnIds.has(id)) current.turnId = this.pendingTurnIds.get(id)
         const requestTurnId = params.turnId ?? params.turn?.id
         if (!rpc || params.threadId !== current.threadId || !requestTurnId || requestTurnId !== current.turnId || current.priorTurnIds?.includes(requestTurnId) || !['running', 'waiting_approval'].includes(current.status) || current.requested.approval !== 'on-request') { reject = true; return }
         if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(message.method ?? '') || (Array.isArray(params.availableDecisions) && !params.availableDecisions.includes('accept'))) {
@@ -996,6 +1066,7 @@ export class CodexService {
     let finishedRun: StoredRun | undefined
     await this.serial(async () => {
       const current = this.get(id)
+      if (!current.turnId && this.pendingTurnIds.has(id)) current.turnId = this.pendingTurnIds.get(id)
       if (params.threadId !== current.threadId || !['running', 'waiting_approval'].includes(current.status)) return
       const eventTurnId = params.turnId ?? params.turn?.id
       if (message.method === 'turn/started') {
@@ -1021,6 +1092,7 @@ export class CodexService {
       if (finishedRun) finishedRun = structuredClone(current)
     })
     if (finishedRun) {
+      this.pendingTurnIds.delete(id)
       this.connections.delete(id)
       if (rpc) await rpc.close()
       this.scheduleDispatch()

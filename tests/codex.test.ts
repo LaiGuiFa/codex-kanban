@@ -71,7 +71,8 @@ async function fixture(options: Parameters<typeof fake>[0] = {}, serviceOptions:
   return { directory, board, mock, service, args, taskId, close: async () => { await service.close(); await board.close(); await rm(directory, { recursive: true }) } }
 }
 async function waitFor(service: CodexService, taskId: string, check: (run: CodexRun) => boolean) {
-  for (let count = 0; count < 250; count++) {
+  const deadline = performance.now() + 10_000
+  while (performance.now() < deadline) {
     const run = service.list(taskId)[0]
     if (run && check(run)) return run
     await new Promise((resolve) => setTimeout(resolve, 10))
@@ -862,6 +863,84 @@ createInterface({input:process.stdin}).on('line', line => {
     await assert.rejects(rpc.request('exit-now', {}), /不可用/)
     assert.equal(failed, true)
   } finally { await rpc.close(); await rm(directory, { recursive: true }) }
+})
+
+test('批次3：stdio 异常退出附带脱敏 stderr 诊断且不泄露密钥；挂起进程及继承管道的孙进程在超时内强制回收不卡死关闭', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-rpc-tree-'))
+  const authServer = join(directory, 'auth-fail.mjs')
+  await writeFile(authServer, `import { createInterface } from 'node:readline';
+createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'trigger-crash') {
+    process.stderr.write('Auth header: Bearer eyJhbGciOiJIUzI1NiJ9.supersecret\\n');
+    process.stderr.write('OPENAI_API_KEY=sk-proj-1234567890abcdef Token expired, please login again\\n');
+    process.exit(2);
+  } else if (m.id !== undefined) {
+    process.stdout.write(JSON.stringify({ id: m.id, result: { ok: true } }) + '\\n');
+  }
+});`)
+  let failureMessage = ''
+  const failureDone = new Promise<void>((resolve) => {
+    void CodexRpc.connect(directory, () => {}, (err) => { failureMessage = err.message; resolve() }, { command: process.execPath, args: [authServer] })
+      .then(async (rpc) => {
+        await assert.rejects(rpc.request('trigger-crash', {}))
+        await rpc.close()
+      })
+  })
+  const treeServer = join(directory, 'tree-hang.mjs')
+  await writeFile(treeServer, `import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+setInterval(() => {}, 10000);
+createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'get-grand-pid') {
+    process.stdout.write(JSON.stringify({ id: m.id, result: { grandPid: grand.pid } }) + '\\n');
+  } else if (m.id !== undefined) {
+    process.stdout.write(JSON.stringify({ id: m.id, result: { ok: true } }) + '\\n');
+  }
+});`)
+  try {
+    await failureDone
+    assert.match(failureMessage, /退出码 2/)
+    assert.match(failureMessage, /Bearer \[REDACTED\]/)
+    assert.match(failureMessage, /OPENAI_API_KEY=\[REDACTED\]/)
+    assert.match(failureMessage, /Token expired/)
+    assert.equal(failureMessage.includes('supersecret'), false)
+    assert.equal(failureMessage.includes('1234567890abcdef'), false)
+
+    const { sanitizeDiagnosticExcerpt } = await import('../server/codex-rpc.ts')
+    const extraRedacted = sanitizeDiagnosticExcerpt([
+      'Proxy https://devuser:proxyPass99@corp.internal:8080/v1 failed; ghp_AbCdEfGhIjKlMnOp123456 and github_pat_11AA_secret99',
+      '{"access_token": "eyJ_json_secret", "apiKey": "plain_custom_val"} DB_PASSWORD=\'my single secret\' CUSTOM_API_KEY="quoted_secret_val"',
+    ].join('\n'))
+    for (const secret of ['proxyPass99', 'AbCdEfGhIjKlMnOp123456', '11AA_secret99', 'eyJ_json_secret', 'plain_custom_val', 'my single secret', 'quoted_secret_val']) {
+      assert.equal(extraRedacted.includes(secret), false, `不应泄露敏感凭据: ${secret}`)
+    }
+    assert.match(extraRedacted, /https:\/\/devuser:\[REDACTED\]@corp\.internal:8080/)
+
+    const rpcTree = await CodexRpc.connect(directory, () => {}, () => {}, {
+      command: process.execPath,
+      args: [treeServer],
+      graceMs: 80,
+      hardTimeoutMs: 400,
+    })
+    const { grandPid } = await rpcTree.request('get-grand-pid', {}) as { grandPid: number }
+    assert.ok(Number.isSafeInteger(grandPid) && grandPid > 0)
+    const startClose = Date.now()
+    await rpcTree.close()
+    assert.ok(Date.now() - startClose < 5000, 'close() 必须在硬超时上限内返回')
+    // 等待操作系统完成进程表回收
+    let grandDead = false
+    for (let i = 0; i < 40; i++) {
+      try { process.kill(grandPid, 0); await new Promise((r) => setTimeout(r, 50)) }
+      catch { grandDead = true; break }
+    }
+    if (!grandDead) { try { process.kill(grandPid, 'SIGKILL') } catch {} }
+    assert.equal(grandDead, true, '子进程树中的孙进程应被一并终止')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })
 
 test('全局 /api/codex/models 支持无目录项目回退、缓存与强制刷新，任务支持保存真实模型 ID', async () => {

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
-import { BoardStore } from '../server/store.ts'
+import { BoardStore, defaultInspectProcessName } from '../server/store.ts'
 import { createBoardServer } from '../server/http.ts'
 import { createDemoBoard, hasTaskId, validateBoard } from '../src/data.ts'
 
@@ -101,6 +101,22 @@ test('并发恢复死进程锁只有一个实例成功，孤立候选文件不�
     await writeFile(join(directory, 'service.lock'), '')
     await assert.rejects(BoardStore.open(directory), /锁文件损坏/)
     assert.equal(await readFile(join(directory, 'service.lock'), 'utf8'), '')
+
+    // 批次3：真实进程名探测及 PID 复用识别（明确非同名进程才回收，同名或探测未知严格 Fail-closed）
+    await rm(join(directory, 'service.lock'))
+    const selfName = await defaultInspectProcessName(process.pid)
+    assert.ok(selfName && /node/i.test(selfName))
+    const dummyPid = process.ppid > 0 && process.ppid !== process.pid ? process.ppid : process.pid
+    if (dummyPid !== process.pid) {
+      await writeFile(join(directory, 'service.lock'), JSON.stringify({ pid: dummyPid, execName: 'node.exe', createdAt: Date.now() - 60_000 }))
+      // 探测未知时保守拒绝，绝不误删锁
+      await assert.rejects(BoardStore.open(directory, { inspectProcessName: async () => undefined }), /占用/)
+      // 探测仍为 node 时拒绝
+      await assert.rejects(BoardStore.open(directory, { inspectProcessName: async () => 'node.exe' }), /占用/)
+      // 探测确认为其他软件（如 WeChat.exe）复用 PID 时自动回收旧锁
+      const recovered = await BoardStore.open(directory, { inspectProcessName: async () => 'WeChat.exe' })
+      await recovered.close()
+    }
   } finally { await rm(directory, { recursive: true }) }
 })
 

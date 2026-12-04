@@ -162,11 +162,14 @@ export async function handlePurgeProject(
   if (!parsed.success) throw new BoardError(400, 'project_purge_input', '永久删除项目参数无效。')
   const { operationId } = parsed.data
   return ctx.store.mutate(undefined, (draft) => {
+    const previous = structuredClone(draft)
     const trashedProjects = draft.trashedProjects ?? []
     if (!trashedProjects.some((entry) => entry.id === projectId)) {
       throw new BoardError(404, 'project', '该项目已不在垃圾箱中。')
     }
     draft.trashedProjects = trashedProjects.filter((entry) => entry.id !== projectId)
     draft.trashedTasks = (draft.trashedTasks ?? []).filter((entry) => entry.projectId !== projectId)
+    ctx.codex?.assertBoardMutation(previous, draft)
+    ctx.supervisor?.assertBoardMutation(previous, draft)
   }, operationId)
 }

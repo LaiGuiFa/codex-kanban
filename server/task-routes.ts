@@ -68,6 +68,68 @@ const restoreTaskSchema = z.object({
   operationId: z.uuid(),
 }).strict()
 
+const purgeTaskSchema = z.object({
+  operationId: z.uuid(),
+}).strict()
+
+const emptyTrashSchema = z.object({
+  operationId: z.uuid(),
+}).strict()
+
+function summarizeCoordinationDiff(previous: TaskCoordination | undefined, next: TaskCoordination): string {
+  const prev = previous ?? {}
+  const changes: string[] = []
+  if ((prev.group ?? '') !== (next.group ?? '')) {
+    changes.push(`任务组：${prev.group || '无'} → ${next.group || '无'}`)
+  }
+  if (JSON.stringify(prev.handoff ?? null) !== JSON.stringify(next.handoff ?? null)) {
+    const prevReady = prev.handoff?.ready ? '就绪' : '未就绪'
+    const nextReady = next.handoff?.ready ? '就绪' : '未就绪'
+    const summary = next.handoff?.summary ? `（${next.handoff.summary.slice(0, 120)}）` : ''
+    changes.push(`交接状态：${prevReady} → ${nextReady}${summary}`)
+  }
+  if (JSON.stringify(prev.dependencies ?? []) !== JSON.stringify(next.dependencies ?? [])) {
+    const prevMap = new Map((prev.dependencies ?? []).map((d) => [d.taskId, d]))
+    const nextMap = new Map((next.dependencies ?? []).map((d) => [d.taskId, d]))
+    const depParts: string[] = []
+    for (const [id, curr] of nextMap) {
+      const old = prevMap.get(id)
+      if (!old) depParts.push(`+${id}(${curr.readyWhen})`)
+      else if (JSON.stringify(old) !== JSON.stringify(curr)) depParts.push(`~${id}(${old.readyWhen}→${curr.readyWhen})`)
+    }
+    for (const id of prevMap.keys()) if (!nextMap.has(id)) depParts.push(`-${id}`)
+    changes.push(`前置依赖：${depParts.join('、') || '已清空'}`)
+  }
+  if (JSON.stringify(prev.decisions ?? []) !== JSON.stringify(next.decisions ?? [])) {
+    const prevMap = new Map((prev.decisions ?? []).map((d) => [d.id, d]))
+    const nextMap = new Map((next.decisions ?? []).map((d) => [d.id, d]))
+    for (const [id, curr] of nextMap) {
+      const old = prevMap.get(id)
+      if (!old) {
+        changes.push(`新增决定 ${id}（${curr.topic}）：${curr.conclusion.slice(0, 120)} [${curr.status}]`)
+      } else if (JSON.stringify(old) !== JSON.stringify(curr)) {
+        changes.push(`更新决定 ${id}（${curr.topic}）：${old.conclusion.slice(0, 120)} [${old.status}] → ${curr.conclusion.slice(0, 120)} [${curr.status}]`)
+      }
+    }
+    for (const [id, old] of prevMap) {
+      if (!nextMap.has(id)) changes.push(`移除决定 ${id}（${old.topic}）：${old.conclusion.slice(0, 120)} [${old.status}]`)
+    }
+  }
+  if (JSON.stringify(prev.blockers ?? []) !== JSON.stringify(next.blockers ?? [])) {
+    const prevMap = new Map((prev.blockers ?? []).map((b) => [b.id, b]))
+    const nextMap = new Map((next.blockers ?? []).map((b) => [b.id, b]))
+    for (const [id, curr] of nextMap) {
+      const old = prevMap.get(id)
+      if (!old || JSON.stringify(old) !== JSON.stringify(curr)) {
+        changes.push(`阻塞 ${id} [${curr.scope}/${curr.status}]：${curr.reason.slice(0, 100)}`)
+      }
+    }
+    for (const id of prevMap.keys()) if (!nextMap.has(id)) changes.push(`移除阻塞 ${id}`)
+  }
+  const detail = changes.length > 0 ? `\n${changes.join('\n')}` : ''
+  return `人工保存任务交接（仅记录协调信息，不代表启动执行或最终验收）。${detail}`.slice(0, MAX_COMMENT_TEXT)
+}
+
 const statusLabel = (status: Status) => STATUSES.find((s) => s.id === status)?.label ?? status
 
 export interface GranularTaskContext {
@@ -152,7 +214,7 @@ export async function handleUpdateCoordination(
     task.updatedAt = now
     task.activity.push({
       id: randomUUID(), kind: 'comment', createdAt: now,
-      text: `人工保存任务交接（仅记录协调信息，不代表启动执行或最终验收）。\n此前：${JSON.stringify(previous ?? {})}\n当前：${JSON.stringify(coordination)}`,
+      text: summarizeCoordinationDiff(previous, coordination),
     })
   }, operationId)
 }
@@ -289,5 +351,41 @@ export async function handleRestoreTask(
       ],
     })
     draft.trashedTasks = trashedList.filter((entry) => entry.id !== taskId)
+  }, operationId)
+}
+
+export async function handlePurgeTask(
+  ctx: GranularTaskContext,
+  taskId: string,
+  body: unknown,
+): Promise<BoardData> {
+  const parsed = purgeTaskSchema.safeParse(body)
+  if (!parsed.success) throw new BoardError(400, 'purge_input', '彻底删除任务参数无效。')
+  const { operationId } = parsed.data
+  return ctx.store.mutate(undefined, (draft) => {
+    const previous = structuredClone(draft)
+    const trashedList = draft.trashedTasks ?? []
+    const index = trashedList.findIndex((entry) => entry.id === taskId)
+    if (index < 0) throw new BoardError(404, 'task', '该任务已不在垃圾箱中。')
+    draft.trashedTasks = trashedList.filter((entry) => entry.id !== taskId)
+    ctx.codex?.assertBoardMutation(previous, draft)
+    ctx.supervisor?.assertBoardMutation(previous, draft)
+  }, operationId)
+}
+
+export async function handleEmptyTrash(
+  ctx: GranularTaskContext,
+  body: unknown,
+): Promise<BoardData> {
+  const parsed = emptyTrashSchema.safeParse(body)
+  if (!parsed.success) throw new BoardError(400, 'empty_trash_input', '清空垃圾箱参数无效。')
+  const { operationId } = parsed.data
+  return ctx.store.mutate(undefined, (draft) => {
+    if ((draft.trashedTasks?.length ?? 0) === 0 && (draft.trashedProjects?.length ?? 0) === 0) return false
+    const previous = structuredClone(draft)
+    draft.trashedTasks = []
+    draft.trashedProjects = []
+    ctx.codex?.assertBoardMutation(previous, draft)
+    ctx.supervisor?.assertBoardMutation(previous, draft)
   }, operationId)
 }
