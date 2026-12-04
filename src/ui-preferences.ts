@@ -3,9 +3,9 @@ import {
   type CodexApproval,
   type CodexModel,
   type CodexPermission,
-} from './codex-types'
-import { isLegacyPlaceholderModel, isValidModelId, URGENCIES, type Urgency } from './data'
-import type { GitMode } from './git-types'
+} from './codex-types.ts'
+import { isLegacyPlaceholderModel, isValidModelId, URGENCIES, type Urgency } from './data.ts'
+import type { GitMode } from './git-types.ts'
 
 export const UI_PREFERENCES_STORAGE_KEY = 'kanban-web-ui-prefs-v1'
 
@@ -105,7 +105,8 @@ function sanitizeReasoningEffort(value: unknown): string {
 
 function sanitizeCodexConfig(value: unknown): RememberedCodexConfig | undefined {
   if (!isPlainRecord(value)) return undefined
-  const model = isValidModelId(value.model) && !isLegacyPlaceholderModel(value.model) ? value.model : 'default'
+  const rawModel = value.model
+  const model: string = typeof rawModel === 'string' && isValidModelId(rawModel) && !isLegacyPlaceholderModel(rawModel) ? rawModel : 'default'
   const permission: CodexPermission = typeof value.permission === 'string' && Object.hasOwn(CODEX_PERMISSIONS, value.permission)
     ? value.permission as CodexPermission
     : 'read-only'
@@ -154,8 +155,9 @@ export function sanitizeUiPreferences(raw: unknown): UiPreferences {
   const supervisorProjectId = isSafeId(raw.supervisorProjectId) ? raw.supervisorProjectId : ''
   const supervisorTaskId = isSafeId(raw.supervisorTaskId) ? raw.supervisorTaskId : ''
   const codexConfig = sanitizeCodexConfig(raw.codexConfig)
-  const taskFormModelId = isValidModelId(raw.taskFormModelId) && !isLegacyPlaceholderModel(raw.taskFormModelId)
-    ? raw.taskFormModelId
+  const rawTaskModel = raw.taskFormModelId
+  const taskFormModelId: string | undefined = typeof rawTaskModel === 'string' && isValidModelId(rawTaskModel) && !isLegacyPlaceholderModel(rawTaskModel)
+    ? rawTaskModel
     : undefined
 
   return {
@@ -235,7 +237,7 @@ export function resolveAvailableReasoningEffort(
   if (!candidateEffort) return ''
   const selectedModel = models.find((entry) => (modelId === 'default' ? entry.isDefault : entry.id === modelId))
   const supported = selectedModel?.supportedReasoningEfforts ?? []
-  return supported.some((option) => option.reasoningEffort === candidateEffort) ? candidateEffort : ''
+  return supported.some((option: { reasoningEffort: string }) => option.reasoningEffort === candidateEffort) ? candidateEffort : ''
 }
 
 export function isProjectAvailable(projectId: string, projects: readonly { id: string }[]): boolean {

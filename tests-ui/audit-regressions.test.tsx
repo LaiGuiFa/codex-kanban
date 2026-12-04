@@ -254,12 +254,12 @@ it('同任务详情接收新的执行定位，不必关闭重开', async () => {
 
 it('认证撤销后，迟到的写入成功回执不能恢复台账', async () => {
   const fetcher = mockApi()
-  const original = fetcher.getMockImplementation()!
+  const original = fetcher.getMockImplementation() as typeof fetch
   let finish: ((value: Response) => void) | undefined
-  fetcher.mockImplementation(async (input, init) => {
+  fetcher.mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input).endsWith('/comments')) return new Promise<Response>((done) => { finish = done })
     return original(input, init)
-  })
+  }) as typeof fetch)
   const { result } = renderHook(() => useBoardWorkspace({ browserSettingsOpen: false, supervisorOpen: false,
     onClearDetailAndForm: vi.fn(), onCloseFormAndSelectProject: vi.fn(), onOpenDecision: vi.fn(), onClearDecision: vi.fn() }))
   await waitFor(() => expect(result.current.connected).toBe(true))

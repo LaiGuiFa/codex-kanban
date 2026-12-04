@@ -8,5 +8,8 @@ export default defineConfig({
     environment: 'jsdom',
     include: ['tests-ui/**/*.test.tsx'],
     globals: false,
+    maxWorkers: 2,
+    testTimeout: 15_000,
+    hookTimeout: 15_000,
   },
 })

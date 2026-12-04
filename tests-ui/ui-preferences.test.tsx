@@ -275,7 +275,7 @@ describe('页面菜单、筛选项与打开状态自动记忆（含动态失效�
     window.history.replaceState(null, '', `/?task=${board.tasks[0].id}&tab=overview`)
     stubAppBackend({ board })
     render(<App />)
-    fireEvent.click(await screen.findByRole('button', { name: '验收通过', exact: true }))
+    fireEvent.click(await screen.findByRole('button', { name: /^验收通过$/ }))
     const input = await screen.findByPlaceholderText('补充检查范围、验证结果或交付说明…')
     fireEvent.change(input, { target: { value: '尚未提交的人工验收依据' } })
     window.history.pushState(null, '', `/?task=${board.tasks[0].id}&tab=discussion`)

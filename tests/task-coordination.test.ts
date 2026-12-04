@@ -75,7 +75,7 @@ test('台账兼容旧数据并拒绝自依赖、重复、跨项目、环和不�
     a.coordination = { dependencies: kind === 'duplicate' ? [dep, dep] : [dep] }
     if (kind === 'cycle') b.coordination = { dependencies: [{ ...dep, taskId: a.id }] }
     if (kind === 'cross-project') { board.projects.push({ ...board.projects[0], id: 'other' }); b.projectId = 'other' }
-    assert.throws(() => validateBoard(board), undefined, kind)
+    assert.throws(() => validateBoard(board), Error, kind)
   }
   assert.equal(validCoordination({ blockers: [{ ...stepBlocker, resolution: '' }] }), false)
   assert.equal(validCoordination({ decisions: [decision(), { ...decision(), id: 'duplicate-topic' }] }), false)
@@ -195,7 +195,7 @@ async function executionFixture() {
       if (method === 'thread/read') return { thread: { id: params.threadId, turns: [] } }
       if (method === 'turn/start') {
         const turnId = randomUUID()
-        const prompt = String(params.input[0].text)
+        const prompt = String((params.input as Array<{ text: string }>)[0].text)
         const taskId = /Kanban 任务 (KB-\d+)/.exec(prompt)?.[1] ?? 'continued'
         starts.push({ taskId, prompt, finish: () => onMessage({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } } }) })
         return { turn: { id: turnId } }

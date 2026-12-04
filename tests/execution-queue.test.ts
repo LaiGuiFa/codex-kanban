@@ -44,7 +44,7 @@ async function setup(t: TestContext, options: { blockSecond?: boolean; failSecon
         }
         if (method === 'turn/start') {
           const turnId = `turn-${number}`
-          const taskId = /Kanban 任务 (KB-\d+)/.exec(String(params.input[0].text))![1]
+          const taskId = /Kanban 任务 (KB-\d+)/.exec(String((params.input as Array<{ text: string }>)[0].text))![1]
           starts.push({ taskId, time: Date.now(), finish: () => onMessage({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } }), disconnect: () => onFailure(new Error('模拟执行断连')) })
           return { turn: { id: turnId } }
         }
