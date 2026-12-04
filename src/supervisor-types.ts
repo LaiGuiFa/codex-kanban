@@ -19,6 +19,9 @@ export interface SupervisorConfig {
   reviewerModel: string
   autoReviewOnInReview: boolean
   maxReworkCycles: number
+  executionStartIntervalSeconds?: number
+  executionCooldownSeconds?: number
+  reviewCooldownSeconds?: number
   promptShortcuts: SupervisorPromptShortcut[]
 }
 

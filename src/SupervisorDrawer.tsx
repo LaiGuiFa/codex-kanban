@@ -614,6 +614,69 @@ export function SupervisorDrawer({
                     <ChevronDown size={14} />
                   </div>
                 </label>
+                <label className="field">
+                  <span>新任务启动间隔</span>
+                  <div className="select-wrap">
+                    <select
+                      aria-label="新任务启动间隔"
+                      value={config.executionStartIntervalSeconds ?? 180}
+                      onChange={(e) => void updateConfig({ executionStartIntervalSeconds: Number(e.target.value) })}
+                    >
+                      {[
+                        { sec: 0, label: '不等待（0 秒）' },
+                        { sec: 30, label: '30 秒' },
+                        { sec: 60, label: '1 分钟' },
+                        { sec: 180, label: '3 分钟（默认）' },
+                        { sec: 300, label: '5 分钟' },
+                      ].map((opt) => (
+                        <option key={opt.sec} value={opt.sec}>{opt.label}</option>
+                      ))}
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                </label>
+                <label className="field">
+                  <span>满载名额冷却</span>
+                  <div className="select-wrap">
+                    <select
+                      aria-label="满载名额冷却"
+                      value={config.executionCooldownSeconds ?? 300}
+                      onChange={(e) => void updateConfig({ executionCooldownSeconds: Number(e.target.value) })}
+                    >
+                      {[
+                        { sec: 0, label: '不冷却（0 秒）' },
+                        { sec: 60, label: '1 分钟' },
+                        { sec: 180, label: '3 分钟' },
+                        { sec: 300, label: '5 分钟（默认）' },
+                        { sec: 600, label: '10 分钟' },
+                      ].map((opt) => (
+                        <option key={opt.sec} value={opt.sec}>{opt.label}</option>
+                      ))}
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                </label>
+                <label className="field">
+                  <span>代码审查间隔</span>
+                  <div className="select-wrap">
+                    <select
+                      aria-label="代码审查间隔"
+                      value={config.reviewCooldownSeconds ?? 180}
+                      onChange={(e) => void updateConfig({ reviewCooldownSeconds: Number(e.target.value) })}
+                    >
+                      {[
+                        { sec: 0, label: '不等待（0 秒）' },
+                        { sec: 30, label: '30 秒' },
+                        { sec: 60, label: '1 分钟' },
+                        { sec: 180, label: '3 分钟（默认）' },
+                        { sec: 300, label: '5 分钟' },
+                      ].map((opt) => (
+                        <option key={opt.sec} value={opt.sec}>{opt.label}</option>
+                      ))}
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                </label>
               </div>
             </div>
 

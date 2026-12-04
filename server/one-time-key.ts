@@ -38,10 +38,10 @@ export function normalizeOneTimeKey(value: string): string {
 }
 
 export class OneTimeKeyStore {
-  readonly key: string
-  readonly createdAt: string
+  private currentKey: string
+  private currentCreatedAt: string
   readonly filePath?: string
-  private readonly normalizedKey: string
+  private normalizedKey: string
   private used = false
   private usedAt?: string
   private invalidated = false
@@ -50,10 +50,18 @@ export class OneTimeKeyStore {
   private queue: Promise<unknown> = Promise.resolve()
 
   constructor(key = generateOneTimeKey(), filePath?: string, createdAt = formatLocalIso()) {
-    this.key = key
+    this.currentKey = key
     this.normalizedKey = normalizeOneTimeKey(key)
-    this.createdAt = createdAt
+    this.currentCreatedAt = createdAt
     this.filePath = filePath
+  }
+
+  get key(): string {
+    return this.currentKey
+  }
+
+  get createdAt(): string {
+    return this.currentCreatedAt
   }
 
   static async create(filePath?: string, key = generateOneTimeKey()): Promise<OneTimeKeyStore> {
@@ -78,10 +86,34 @@ export class OneTimeKeyStore {
     }
   }
 
-  private async persist(): Promise<void> {
+  private async persistRecord(record: OneTimeKeyRecord): Promise<void> {
     if (!this.filePath) return
     await mkdir(dirname(this.filePath), { recursive: true })
-    await writeJsonAtomic(this.filePath, this.record(), { pretty: true, trailingNewline: true })
+    await writeJsonAtomic(this.filePath, record, { pretty: true, trailingNewline: true })
+  }
+
+  private async persist(): Promise<void> {
+    await this.persistRecord(this.record())
+  }
+
+  regenerate(nextKey = generateOneTimeKey()): Promise<{ key: string; createdAt: string }> {
+    const result = this.queue.then(async () => {
+      const normalized = normalizeOneTimeKey(nextKey)
+      if (!normalized) throw new BoardError(400, 'pairing_key_input', '生成的配对码无效。')
+      const createdAt = formatLocalIso()
+      await this.persistRecord({ key: nextKey, createdAt, used: false })
+      this.currentKey = nextKey
+      this.normalizedKey = normalized
+      this.currentCreatedAt = createdAt
+      this.used = false
+      this.usedAt = undefined
+      this.invalidated = false
+      this.invalidatedAt = undefined
+      this.failedAttempts = 0
+      return { key: nextKey, createdAt }
+    })
+    this.queue = result.catch(() => undefined)
+    return result
   }
 
   redeem<T>(candidate: string, issue: () => Promise<T>): Promise<T> {

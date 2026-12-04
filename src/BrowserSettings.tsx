@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
+import { Check, Copy, RefreshCw } from 'lucide-react'
 import { BoardRequestError, forgetBrowserAuthentication, redeemOneTimeKey, serviceRequest, type PairingKeyStatus } from './api'
 
 interface RememberedBrowser { id: string; label: string; createdAt: number; current: boolean }
@@ -107,13 +108,15 @@ export function BrowserSettings({
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [revoking, setRevoking] = useState('')
+  const [freshKey, setFreshKey] = useState('')
+  const [copiedKey, setCopiedKey] = useState(false)
 
   const refresh = async () => setBrowsers((await serviceRequest('/api/browsers')).browsers)
 
   useEffect(() => { onBusyChange(busy); return () => onBusyChange(false) }, [busy, onBusyChange])
   useEffect(() => {
     if (connected) void refresh().catch((err: Error) => setError(err.message))
-    else setBrowsers([])
+    else { setBrowsers([]); setFreshKey(''); setCopiedKey(false) }
   }, [connected])
 
   if (!connected) {
@@ -122,10 +125,52 @@ export function BrowserSettings({
     </div>
   }
 
+  const regenerateKey = async () => {
+    setBusy(true); setError(''); setMessage(''); setCopiedKey(false)
+    try {
+      const issued = await serviceRequest('/api/browsers/pairing-key', 'POST', {}) as { key: string; createdAt: string }
+      setFreshKey(issued.key)
+      setMessage('已生成新的一次性配对码并同步写入 one_time_key.json，仅可使用一次。')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '生成新配对码失败。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copyFreshKey = async () => {
+    if (!freshKey) return
+    try {
+      await navigator.clipboard.writeText(freshKey)
+      setCopiedKey(true)
+      setMessage('配对码已复制到剪贴板，请勿粘贴到公开位置。')
+    } catch {
+      setError('剪贴板复制受限，请直接选中配对码手动复制。')
+    }
+  }
+
   return <div className="modal-body">
     <p className="modal-intro">
-      首次配对后会记住当前浏览器，关闭页面或服务重启后自动恢复认证。一次性配对码仅在服务启动或重启时生成一次并覆盖写入 <code>one_time_key.json</code>；如需配对其他浏览器，请重启服务后使用新生成的配对码。
+      首次配对后会记住当前浏览器，关闭页面或服务重启后自动恢复认证。如需配对新浏览器，无需重启服务，可直接在此重新生成一次性配对码并复制使用。
     </p>
+    <div className="pairing-reissue-bar">
+      <button type="button" className="button secondary compact-btn" disabled={busy} onClick={() => void regenerateKey()}>
+        <RefreshCw size={13} />
+        重新生成配对码
+      </button>
+      {freshKey && (
+        <div className="pairing-generated-box" role="region" aria-label="新生成的一次性配对码">
+          <code className="pairing-generated-code">{freshKey}</code>
+          <button type="button" className="button primary compact-btn" onClick={() => void copyFreshKey()}>
+            {copiedKey ? <Check size={13} /> : <Copy size={13} />}
+            {copiedKey ? '已复制' : '一键复制'}
+          </button>
+          <button type="button" className="text-button" onClick={() => { setFreshKey(''); setCopiedKey(false) }}>
+            隐藏
+          </button>
+        </div>
+      )}
+    </div>
     {message && <p className="detail-empty" role="status">{message}</p>}
     {error && <p className="form-error" role="alert">{error}</p>}
     <h4 className="browser-list-heading">已记住的浏览器</h4>

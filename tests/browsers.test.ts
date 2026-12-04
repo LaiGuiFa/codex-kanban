@@ -5,15 +5,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { BrowserRegistry } from '../server/browsers.ts'
-import { BoardStore } from '../server/store.ts'
+import { BoardError, BoardStore } from '../server/store.ts'
 import { createBoardServer } from '../server/http.ts'
 import { OneTimeKeyStore } from '../server/one-time-key.ts'
+import type { CodexService } from '../server/codex.ts'
 
-async function start(directory: string, key?: string, keyFile?: string) {
+async function start(directory: string, key?: string, keyFile?: string, extraOptions: { codex?: CodexService; onRestart?: () => void } = {}) {
   const store = await BoardStore.open(directory)
   const browsers = await BrowserRegistry.open(directory)
   const oneTimeKey = await OneTimeKeyStore.create(keyFile, key)
-  const server = createBoardServer(store, undefined, { oneTimeKey, browsers })
+  const server = createBoardServer(store, undefined, { oneTimeKey, browsers, ...extraOptions })
   server.listen(0, '127.0.0.1'); await once(server, 'listening')
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
   return { origin, browsers, oneTimeKey, async close() {
@@ -265,4 +266,62 @@ test('凭证落盘期间连接断开会撤销刚签发的条目且不消耗一�
     assert.match(paired.browserKey, /^[a-f0-9]{64}$/)
     assert.equal(JSON.parse(await readFile(keyFile, 'utf8')).used, true)
   } finally { resume(); await service.close(); await rm(directory, { recursive: true }) }
+})
+
+test('已配对浏览器可在活跃执行期间免重启重新生成配对码，严格校验会话与来源，支持耗尽或锁定后签发新浏览器', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'kanban-pairing-reissue-'))
+  const keyFile = join(directory, 'one_time_key.json')
+  const busyCodex = {
+    async prepareRestart() { throw new BoardError(409, 'codex_busy', '存在正在运行的执行任务，禁止重启。') },
+    async cancelRestart() {},
+  } as unknown as CodexService
+  const service = await start(directory, '2345-6789-ABCD', keyFile, { codex: busyCodex, onRestart: () => {} })
+  try {
+    const reissueUrl = `${service.origin}/api/browsers/pairing-key`
+    assert.equal((await fetch(reissueUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: service.origin }, body: '{}' })).status, 401)
+
+    const first = await pair(service.origin, '2345-6789-ABCD')
+    assert.equal(JSON.parse(await readFile(keyFile, 'utf8')).used, true)
+    assert.equal((await fetch(`${service.origin}/api/restart`, { method: 'POST', headers: first.headers, body: '{}' })).status, 409)
+
+    assert.equal((await fetch(reissueUrl, { method: 'GET', headers: first.headers })).status, 405)
+    assert.equal((await fetch(reissueUrl, { method: 'POST', headers: { Cookie: first.cookie, Origin: service.origin }, body: '{}' })).status, 403)
+    assert.equal((await fetch(reissueUrl, { method: 'POST', headers: { Cookie: first.cookie, 'X-Kanban-CSRF': first.csrf, 'Content-Type': 'application/json' }, body: '{}' })).status, 403)
+    assert.equal((await fetch(reissueUrl, { method: 'POST', headers: { ...first.headers, Origin: 'https://evil.example' }, body: '{}' })).status, 403)
+    assert.equal((await fetch(reissueUrl, { method: 'POST', headers: { ...first.headers, Authorization: 'Bearer agent' }, body: '{}' })).status, 403)
+    assert.equal((await fetch(reissueUrl, { method: 'POST', headers: first.headers, body: '{"extra":1}' })).status, 400)
+
+    const issuedRes = await fetch(reissueUrl, { method: 'POST', headers: first.headers, body: '{}' })
+    assert.equal(issuedRes.status, 200)
+    const issued = await issuedRes.json() as { key: string; createdAt: string }
+    assert.match(issued.key, /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/)
+    assert.notEqual(issued.key, '2345-6789-ABCD')
+    const diskAfterFirst = JSON.parse(await readFile(keyFile, 'utf8'))
+    assert.equal(diskAfterFirst.key, issued.key)
+    assert.equal(diskAfterFirst.used, false)
+    assert.equal(diskAfterFirst.usedAt, undefined)
+
+    // 连续输错 5 次触发锁定后，已配对浏览器再次重新生成即可恢复可用并完成第二台浏览器配对
+    for (let i = 0; i < 5; i++) {
+      const wrong = await fetch(`${service.origin}/api/pairing`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: service.origin },
+        body: JSON.stringify({ key: 'ZZZZ-ZZZZ-ZZZZ' }),
+      })
+      assert.equal(wrong.status, 401)
+    }
+    assert.equal(JSON.parse(await readFile(keyFile, 'utf8')).invalidated, true)
+
+    const secondIssueRes = await fetch(reissueUrl, { method: 'POST', headers: first.headers, body: '{}' })
+    assert.equal(secondIssueRes.status, 200)
+    const secondIssued = await secondIssueRes.json() as { key: string }
+    const diskAfterSecond = JSON.parse(await readFile(keyFile, 'utf8'))
+    assert.equal(diskAfterSecond.key, secondIssued.key)
+    assert.equal(diskAfterSecond.used, false)
+    assert.equal(diskAfterSecond.invalidated, undefined)
+
+    const secondBrowser = await pair(service.origin, secondIssued.key)
+    assert.match(secondBrowser.browserKey, /^[a-f0-9]{64}$/)
+    assert.equal(service.browsers.list().length, 2)
+  } finally { await service.close(); await rm(directory, { recursive: true }) }
 })

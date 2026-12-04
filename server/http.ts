@@ -15,6 +15,8 @@ import { OneTimeKeyStore } from './one-time-key.ts'
 import {
   assertOrdinaryTaskMove,
   handleAddComment,
+  handleEmptyTrash,
+  handlePurgeTask,
   handleUpdateCoordination,
   handleRestoreTask,
   handleTaskTransition,
@@ -243,7 +245,13 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
       }
       if (restarting && request.method !== 'GET') throw new BoardError(503, 'restarting', '服务正在重启，请稍候再操作。')
       if (url.pathname === '/api/browsers' && request.method === 'GET') {
-        json(response, 200, { browsers: browsers.list().map((entry) => ({ ...entry, current: entry.id === session.browserId })) }); return
+        json(response, 200, { browsers: browsers.list().map((entry) => ({ ...entry, current: entry.id === session.browserId })), keyStatus: oneTimeKey.status() }); return
+      }
+      if (url.pathname === '/api/browsers/pairing-key') {
+        if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
+        if (origin !== url.origin) throw new BoardError(403, 'origin', '请从当前看板页面重新生成配对码。')
+        if (Object.keys(await readJson(request, 2_000)).length) throw new BoardError(400, 'pairing_key_input', '不接受额外参数。')
+        json(response, 200, await oneTimeKey.regenerate()); return
       }
       const browserRevoke = /^\/api\/browsers\/([a-f0-9-]{36})$/.exec(url.pathname)
       if (browserRevoke && request.method === 'DELETE') {
@@ -454,7 +462,12 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
         const board = await handleToggleChecklist({ store, codex: options.codex, supervisor: options.supervisor }, decodeParam(taskChecklistToggle[1]), decodeParam(taskChecklistToggle[2]), await readJson(request, 2_000))
         json(response, 200, board); return
       }
-      const taskAction = /^\/api\/tasks\/([^/]+)\/(comments|coordination|transition|trash|restore)$/.exec(url.pathname)
+      if (url.pathname === '/api/trash/empty') {
+        if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
+        const ctx = { store, codex: options.codex, supervisor: options.supervisor }
+        json(response, 200, await handleEmptyTrash(ctx, await readJson(request, 2_000))); return
+      }
+      const taskAction = /^\/api\/tasks\/([^/]+)\/(comments|coordination|transition|trash|restore|purge)$/.exec(url.pathname)
       if (taskAction) {
         if (request.method !== 'POST') throw new BoardError(405, 'method', '请求方法不支持。')
         const taskId = decodeParam(taskAction[1])
@@ -468,7 +481,9 @@ export function createBoardServer(store: BoardStore, fallback?: (request: Incomi
             ? await handleTaskTransition(ctx, taskId, body)
             : taskAction[2] === 'trash'
               ? await handleTrashTask(ctx, taskId, body)
-              : await handleRestoreTask(ctx, taskId, body)
+              : taskAction[2] === 'restore'
+                ? await handleRestoreTask(ctx, taskId, body)
+                : await handlePurgeTask(ctx, taskId, body)
         json(response, 200, board); return
       }
       const projectAction = /^\/api\/projects\/([^/]+)\/(trash|restore|purge)$/.exec(url.pathname)

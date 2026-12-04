@@ -4,8 +4,11 @@ import userEvent from '@testing-library/user-event'
 import { MarkdownView, isSafeMarkdownUrl } from '../src/components/MarkdownView'
 import { TaskForm } from '../src/components/TaskForm'
 import { TaskDecisionForm } from '../src/components/TaskDecisionForm'
+import { TaskDiscussion } from '../src/components/TaskDiscussion'
 import { BoardView } from '../src/components/BoardView'
 import { TrashView } from '../src/components/TrashView'
+import { BrowserSettings } from '../src/BrowserSettings'
+import { SupervisorDrawer } from '../src/SupervisorDrawer'
 import { App } from '../src/App'
 import { forgetBrowserAuthentication } from '../src/api'
 import { isSseLive, notifySessionRefreshed, setServerEventsEnabled } from '../src/sse'
@@ -592,5 +595,163 @@ describe('SSE 客户端断连自愈', () => {
     } finally {
       setServerEventsEnabled(false)
     }
+  })
+})
+
+describe('已配对浏览器重签配对码与一键复制、评论安全 Markdown 与主管冷却设置', () => {
+  it('BrowserSettings 支持免重启重新生成配对码、一键复制到剪贴板与隐藏明文', async () => {
+    const user = userEvent.setup()
+    forgetBrowserAuthentication()
+    localStorage.setItem('kanban-browser-key', 'd'.repeat(64))
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/session')) {
+        return new Response(JSON.stringify({ csrf: 'reissue-csrf' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/browsers/pairing-key') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ key: 'ABCD-2345-WXYZ', createdAt: '2026-12-04T09:30:00+08:00' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url.includes('/api/browsers')) {
+        return new Response(JSON.stringify({
+          browsers: [{ id: '11111111-1111-4111-8111-111111111111', label: 'Chrome', createdAt: Date.now() - 5000, current: true }],
+          keyStatus: 'used',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+
+    render(<BrowserSettings connected keyStatus="used" onPaired={vi.fn()} onBusyChange={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText(/Chrome（当前浏览器）/)).toBeTruthy())
+
+    await user.click(screen.getByRole('button', { name: /重新生成配对码/ }))
+    await waitFor(() => expect(screen.getByText('ABCD-2345-WXYZ')).toBeTruthy())
+
+    await user.click(screen.getByRole('button', { name: /一键复制/ }))
+    expect(writeText).toHaveBeenCalledWith('ABCD-2345-WXYZ')
+    expect(screen.getByRole('button', { name: /已复制/ })).toBeTruthy()
+
+    await user.click(screen.getByRole('button', { name: '隐藏' }))
+    expect(screen.queryByText('ABCD-2345-WXYZ')).toBeNull()
+    forgetBrowserAuthentication()
+  })
+
+  it('TaskDiscussion 评论与审查动态渲染 GFM 表格和代码块，同时拦截 script、javascript: 与外链图片', () => {
+    const demo = createDemoBoard()
+    const baseTask = demo.tasks[0]
+    const task = {
+      ...baseTask,
+      activity: [
+        {
+          id: 'ev-status',
+          kind: 'status' as const,
+          text: '状态变更：待办 → 进行中',
+          createdAt: Date.now() - 20_000,
+        },
+        {
+          id: 'ev-comment',
+          kind: 'comment' as const,
+          text: [
+            '| 检查项 | 结论 |',
+            '| --- | --- |',
+            '| XSS | **已拦截** |',
+            '',
+            '[安全文档](https://example.com/guide) [恶意脚本](javascript:alert(1))',
+            '![追踪像素](https://evil.example/pixel.png)',
+            '<script>window.__commentXss = 1</script>',
+          ].join('\n'),
+          createdAt: Date.now() - 10_000,
+        },
+      ],
+    }
+
+    const { container } = render(<TaskDiscussion task={task} onComment={vi.fn().mockResolvedValue(true)} />)
+    expect(container.querySelector('table.supervisor-md-table')).toBeTruthy()
+    expect(screen.getByText('已拦截')).toBeTruthy()
+    expect(screen.getByRole('link', { name: '安全文档' }).getAttribute('href')).toBe('https://example.com/guide')
+    expect(screen.queryByRole('link', { name: '恶意脚本' })).toBeNull()
+    expect(container.querySelector('script')).toBeNull()
+    expect(container.querySelector('img')).toBeNull()
+    expect(screen.getByText('[图片：追踪像素]')).toBeTruthy()
+    expect(screen.getByText('状态变更：待办 → 进行中').tagName).toBe('P')
+  })
+
+  it('SupervisorDrawer 设置面板支持将新任务启动间隔、满载冷却与代码审查间隔调整为 0 秒', async () => {
+    const user = userEvent.setup()
+    forgetBrowserAuthentication()
+    localStorage.setItem('kanban-browser-key', 'e'.repeat(64))
+    const demo = createDemoBoard()
+    const patches: Array<Record<string, unknown>> = []
+    let currentState = {
+      config: {
+        enabled: true,
+        model: 'default',
+        reviewerModel: 'default',
+        autoReviewOnInReview: true,
+        maxReworkCycles: 2,
+        promptShortcuts: [],
+      },
+      busy: false,
+      unreadCount: 0,
+      messages: [],
+      reviews: [],
+      reworkCounts: {},
+    }
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/session')) {
+        return new Response(JSON.stringify({ csrf: 'sup-csrf' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/supervisor/config') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>
+        patches.push(body)
+        currentState = {
+          ...currentState,
+          config: { ...currentState.config, ...body },
+        }
+        return new Response(JSON.stringify(currentState), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify(currentState), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+
+    const onStateChange = vi.fn()
+    render(
+      <SupervisorDrawer
+        open
+        state={currentState}
+        tasks={demo.tasks}
+        projects={demo.projects}
+        codexModels={[{ id: 'gpt-5', name: 'GPT-5', isDefault: true }]}
+        onClose={vi.fn()}
+        onStateChange={onStateChange}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onBoardUpdated={vi.fn()}
+        onOpenTask={vi.fn()}
+        onNotify={vi.fn()}
+        onAddPrompt={vi.fn()}
+      />,
+    )
+
+    await user.click(screen.getByRole('button', { name: '主管设置' }))
+    await user.selectOptions(screen.getByLabelText('新任务启动间隔'), '0')
+    await user.selectOptions(screen.getByLabelText('满载名额冷却'), '0')
+    await user.selectOptions(screen.getByLabelText('代码审查间隔'), '0')
+
+    await waitFor(() => expect(patches).toEqual([
+      { executionStartIntervalSeconds: 0 },
+      { executionCooldownSeconds: 0 },
+      { reviewCooldownSeconds: 0 },
+    ]))
+    expect(onStateChange).toHaveBeenCalledTimes(3)
+    forgetBrowserAuthentication()
   })
 })

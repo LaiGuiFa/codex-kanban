@@ -66,6 +66,13 @@ import { SupervisorContextSync } from './context-sync.ts'
 import { ReadOnlyRpcRunner, ReadOnlyTurnError, validProjectDirectory } from './rpc-runner.ts'
 import { writeReviewLog } from './review-log.ts'
 
+function envReviewCooldownMs(fallback = REVIEW_COOLDOWN_MS): number {
+  const raw = process.env.KANBAN_REVIEW_COOLDOWN_MS
+  if (raw === undefined || raw.trim() === '') return fallback
+  const parsed = Number(raw)
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 1_800_000 ? parsed : fallback
+}
+
 export interface SupervisorChangeEvent {
   unreadCount: number
   busy: boolean
@@ -155,12 +162,15 @@ export class SupervisorService {
         messages: parsed.data.messages.slice(-MAX_MESSAGES),
         reviews: parsed.data.reviews.slice(0, MAX_REVIEWS),
       }
+      const crashReviewCooldownMs = state.config.reviewCooldownSeconds !== undefined
+        ? state.config.reviewCooldownSeconds * 1000
+        : (options.reviewCooldownMs ?? envReviewCooldownMs(REVIEW_COOLDOWN_MS))
       for (const review of state.reviews) {
         if (review.status === 'running') {
           review.status = 'failed'
           review.error = '服务已重启，代码审查会话未完成，请重新发起审查。'
           review.updatedAt = Date.now()
-          state.reviewReadyAt = review.updatedAt + (options.reviewCooldownMs ?? REVIEW_COOLDOWN_MS)
+          state.reviewReadyAt = crashReviewCooldownMs > 0 ? review.updatedAt + crashReviewCooldownMs : undefined
           try { review.reportPath = await writeReviewLog(reviewLogDirectory, review) }
           catch (error) { review.error += ` 报告保存失败：${messageText(error)}` }
           recovered = true
@@ -171,7 +181,24 @@ export class SupervisorService {
         throw new Error('主管 Agent 状态文件损坏，已停止启动以避免覆盖。', { cause: error })
       }
     }
-    const service = new SupervisorService(dir, board, state, options.codex, options.connect ?? CodexRpc.connect, options.turnTimeoutMs ?? TURN_TIMEOUT_MS, reviewLogDirectory, options.reviewCooldownMs ?? REVIEW_COOLDOWN_MS)
+    const defaultReviewCooldownMs = options.reviewCooldownMs ?? envReviewCooldownMs(REVIEW_COOLDOWN_MS)
+    const effectiveInitialCooldown = state.config.reviewCooldownSeconds !== undefined
+      ? state.config.reviewCooldownSeconds * 1000
+      : defaultReviewCooldownMs
+    if (state.reviewReadyAt !== undefined) {
+      if (effectiveInitialCooldown === 0) {
+        state.reviewReadyAt = undefined
+        recovered = true
+      } else {
+        const clampedReadyAt = Math.min(state.reviewReadyAt, Date.now() + effectiveInitialCooldown)
+        if (clampedReadyAt !== state.reviewReadyAt) {
+          state.reviewReadyAt = clampedReadyAt
+          recovered = true
+        }
+      }
+    }
+    const service = new SupervisorService(dir, board, state, options.codex, options.connect ?? CodexRpc.connect, options.turnTimeoutMs ?? TURN_TIMEOUT_MS, reviewLogDirectory, effectiveInitialCooldown)
+    service.syncTimingToServices()
     if (recovered) await service.persist()
     for (const review of state.reviews) if (review.status === 'queued') service.activeReviewTasks.add(review.taskId)
     options.codex?.setOnRunFinished((run) => service.onWorkerRunFinished(run))
@@ -228,16 +255,20 @@ export class SupervisorService {
   }
 
   assertBoardMutation(current: import('../../src/data.ts').BoardData, next: import('../../src/data.ts').BoardData) {
-    const removedIds = new Set(
-      current.tasks
-        .filter((task) => !next.tasks.some((candidate) => candidate.id === task.id))
+    const nextTrashedTasks = next.trashedTasks ?? []
+    const nextTrashedProjects = next.trashedProjects ?? []
+    const removedIds = new Set([
+      ...current.tasks.filter((task) => !next.tasks.some((candidate) => candidate.id === task.id)).map((task) => task.id),
+      ...(current.trashedTasks ?? [])
+        .filter((task) => !next.tasks.some((candidate) => candidate.id === task.id) && !nextTrashedTasks.some((candidate) => candidate.id === task.id))
         .map((task) => task.id),
-    )
-    const removedProjectIds = new Set(
-      current.projects
-        .filter((project) => !next.projects.some((candidate) => candidate.id === project.id))
+    ])
+    const removedProjectIds = new Set([
+      ...current.projects.filter((project) => !next.projects.some((candidate) => candidate.id === project.id)).map((project) => project.id),
+      ...(current.trashedProjects ?? [])
+        .filter((project) => !next.projects.some((candidate) => candidate.id === project.id) && !nextTrashedProjects.some((candidate) => candidate.id === project.id))
         .map((project) => project.id),
-    )
+    ])
     const activeTaskIds = new Set(this.activeReviewTaskIds(removedIds))
     if (removedProjectIds.size > 0) {
       for (const review of this.state.reviews) {
@@ -248,6 +279,33 @@ export class SupervisorService {
     }
     if (activeTaskIds.size > 0) {
       throw new BoardError(409, 'review_active_task', `任务（${[...activeTaskIds].join('、')}）正在排队或执行代码审查，请等待审查结束后再移入垃圾箱或删除。`)
+    }
+  }
+
+  private syncTimingToServices() {
+    const cfg = this.state.config
+    if (cfg.reviewCooldownSeconds !== undefined) {
+      this.reviewCooldownMs = cfg.reviewCooldownSeconds * 1000
+      const maxReady = Date.now() + this.reviewCooldownMs
+      if (this.reviewCooldownMs === 0) {
+        this.reviewReadyAt = 0
+        this.state.reviewReadyAt = undefined
+      } else {
+        if (this.reviewReadyAt > maxReady) this.reviewReadyAt = maxReady
+        if (this.state.reviewReadyAt !== undefined && this.state.reviewReadyAt > maxReady) {
+          this.state.reviewReadyAt = maxReady
+        }
+      }
+      if (this.reviewTimer) {
+        clearTimeout(this.reviewTimer)
+        this.reviewTimer = undefined
+      }
+    }
+    if (cfg.executionStartIntervalSeconds !== undefined || cfg.executionCooldownSeconds !== undefined) {
+      this.codex?.updateTiming({
+        ...(cfg.executionStartIntervalSeconds !== undefined ? { startIntervalMs: cfg.executionStartIntervalSeconds * 1000 } : {}),
+        ...(cfg.executionCooldownSeconds !== undefined ? { cooldownMs: cfg.executionCooldownSeconds * 1000 } : {}),
+      })
     }
   }
 
@@ -271,12 +329,19 @@ export class SupervisorService {
         promptShortcuts = [...promptShortcuts, { id: randomUUID(), ...addPromptShortcut }]
       }
       draft.config = { ...draft.config, ...patch, promptShortcuts }
+      if (patch.reviewCooldownSeconds !== undefined) {
+        const nextMs = patch.reviewCooldownSeconds * 1000
+        if (nextMs === 0) draft.reviewReadyAt = undefined
+        else if (draft.reviewReadyAt !== undefined) draft.reviewReadyAt = Math.min(draft.reviewReadyAt, Date.now() + nextMs)
+      }
       // 切换主管模型时清空旧 threadId，确保下一轮按新模型建立线程。
       if (modelChanged) {
         draft.threadId = undefined
         draft.effectiveModel = undefined
       }
     })
+    this.syncTimingToServices()
+    this.scheduleReview()
     return this.snapshot()
   }
 
@@ -470,7 +535,7 @@ export class SupervisorService {
     if (!next) return
     const delay = Math.max(this.reviewReadyAt, this.state.reviewReadyAt ?? 0) - Date.now()
     if (delay > 0) {
-      this.reviewTimer = setTimeout(() => { this.reviewTimer = undefined; this.scheduleReview() }, delay)
+      this.reviewTimer = setTimeout(() => { this.reviewTimer = undefined; this.scheduleReview() }, Math.min(2_147_483_647, delay))
       this.reviewTimer.unref()
       return
     }

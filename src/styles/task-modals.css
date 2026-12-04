@@ -314,6 +314,24 @@
   color: #849289;
   font-size: 12.5px;
 }
+.detail-markdown,
+.activity-markdown {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.detail-markdown .supervisor-md-para,
+.activity-markdown .supervisor-md-para {
+  white-space: pre-wrap;
+  line-height: 1.75;
+}
+.activity-markdown {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: #33443a;
+}
 .checklist-progress-bar {
   height: 5px;
   border-radius: 999px;
@@ -1066,13 +1084,13 @@
   margin: 4px 0 0;
   padding: 0;
 }
-.activity-list li {
+.activity-list > li {
   display: flex;
   align-items: flex-start;
   gap: 10px;
   padding-bottom: 13px;
 }
-.activity-list li:last-child {
+.activity-list > li:last-child {
   padding-bottom: 0;
 }
 .activity-marker {
@@ -1108,7 +1126,7 @@
   white-space: nowrap;
   color: #8b9990;
 }
-.activity-content p {
+.activity-content > p {
   font-size: 12.5px;
   color: #33443a;
   line-height: 1.75;
@@ -1198,6 +1216,9 @@
 .browser-auth-button { white-space: nowrap; }
 .browser-auth-button:hover { color: var(--green); }
 .browser-list-heading { margin-top: 22px; }
+.pairing-reissue-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 12px 0 8px; }
+.pairing-generated-box { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; border: 1px solid #cfe0d4; background: #f4faf6; }
+.pairing-generated-code { font-family: Consolas, ui-monospace, monospace; font-size: 13px; font-weight: 600; letter-spacing: 0.06em; color: #1e4b36; padding: 2px 6px; background: #fff; border: 1px solid #dbe7de; border-radius: 5px; user-select: all; }
 .pairing-form { display: grid; gap: 16px; }
 .pairing-form .modal-intro { margin: 0; line-height: 1.7; color: #748667; }
 .pairing-form code { padding: 1px 6px; border-radius: 4px; background: #eef4ec; color: #386b55; font: 12px/1.6 Consolas, monospace; }

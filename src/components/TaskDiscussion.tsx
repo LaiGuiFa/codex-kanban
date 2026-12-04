@@ -4,6 +4,7 @@ import { ACTIVITY_LABELS, MAX_COMMENT_TEXT, type Task } from '../data'
 import { loadUiPreferences, saveUiPreferences, type DiscussionFilter } from '../ui-preferences'
 import { relativeTime } from './ui'
 import { ExecutionReport } from './ExecutionReport'
+import { MarkdownView } from './MarkdownView'
 
 export function TaskDiscussion({ task, onComment }: { task: Task; onComment: (body: string) => Promise<boolean> }) {
   const [body, setBody] = useState('')
@@ -64,7 +65,13 @@ export function TaskDiscussion({ task, onComment }: { task: Task; onComment: (bo
                       {relativeTime(event.createdAt)}
                     </time>
                   </div>
-                  <p>{event.text}</p>
+                  {event.kind === 'comment' || event.kind === 'review' || event.kind === 'acceptance' ? (
+                    <div className="activity-markdown">
+                      <MarkdownView content={event.text} />
+                    </div>
+                  ) : (
+                    <p>{event.text}</p>
+                  )}
                   <ExecutionReport event={event} task={task} />
                 </div>
               </li>

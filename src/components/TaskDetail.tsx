@@ -46,6 +46,7 @@ import { Modal, ProjectDot, relativeTime, SavingContext, STATUS_ICONS, UrgencyMa
 import { TaskDecisionForm } from './TaskDecisionForm'
 import { TaskDiscussion } from './TaskDiscussion'
 import { TaskCoordinationPanel } from './TaskCoordinationPanel'
+import { MarkdownView } from './MarkdownView'
 import type { BoardData } from '../data'
 import type { TaskCoordination } from '../task-coordination'
 
@@ -385,9 +386,15 @@ export function TaskDetail({
                       </button>
                     )}
                   </div>
-                  <p className={`detail-description ${task.description ? '' : 'muted'}`}>
-                    {task.description || '还没有填写任务描述，点击右上角「编辑」可补充背景与需求细节。'}
-                  </p>
+                  {task.description ? (
+                    <div className="detail-description detail-markdown">
+                      <MarkdownView content={task.description} />
+                    </div>
+                  ) : (
+                    <p className="detail-description muted">
+                      还没有填写任务描述，点击右上角「编辑」可补充背景与需求细节。
+                    </p>
+                  )}
                 </section>
 
                 <section className="detail-card" aria-label="任务验收清单">

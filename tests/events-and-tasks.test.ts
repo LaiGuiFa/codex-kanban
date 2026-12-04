@@ -7,9 +7,9 @@ import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { BoardStore } from '../server/store.ts'
 import { BrowserRegistry } from '../server/browsers.ts'
-import { AgentRegistry } from '../server/agents.ts'
+import { AgentRegistry, executeAgentTool } from '../server/agents.ts'
 import { createBoardServer } from '../server/http.ts'
-import { createDemoBoard } from '../src/data.ts'
+import { createDemoBoard, isTaskProjectLocked } from '../src/data.ts'
 
 async function startTestServer() {
   const directory = await mkdtemp(join(tmpdir(), 'kanban-opt06-'))
@@ -331,6 +331,120 @@ test('任务级细粒度写 API：不同任务并发写入不冲突、同任务�
     })
     assert.equal(malformed.status, 400)
     assert.equal((await malformed.json()).error, 'invalid_path')
+  } finally {
+    await env.close()
+  }
+})
+
+test('批次2：MCP 评论不能伪造启动文案锁定任务项目；交接动态仅记录差异；垃圾箱单条删除与清空支持细粒度幂等且免全板冲突', async () => {
+  const env = await startTestServer()
+  try {
+    const todoTask = env.store.snapshot().tasks.find((t) => t.status === 'todo' && t.projectId === 'kanban')!
+    const actor = env.agents.authenticate(env.agentToken)
+
+    // 1. MCP Agent 发送与启动提示一模一样的评论，不得触发项目锁定
+    await executeAgentTool(env.store, actor, 'taskboard_comment_add', {
+      taskId: todoTask.id,
+      expectedVersion: todoTask.version!,
+      operationId: randomUUID(),
+      text: '人工请求启动 Codex，会话输出和权限核对见执行面板；执行结束不等于人工验收。',
+    })
+    const afterAgentComment = env.store.snapshot().tasks.find((t) => t.id === todoTask.id)!
+    assert.equal(isTaskProjectLocked(afterAgentComment), false)
+    assert.equal(afterAgentComment.projectSnapshot, undefined)
+    await env.store.mutate(undefined, (draft) => {
+      const target = draft.tasks.find((t) => t.id === todoTask.id)!
+      target.projectId = 'design'
+    })
+    assert.equal(env.store.snapshot().tasks.find((t) => t.id === todoTask.id)!.projectId, 'design')
+
+    // 2. 交接保存仅记录变更项摘要，不重复拷贝未变更的大段决定 JSON
+    const longConclusion = '保留原接口契约说明-' + 'A'.repeat(180)
+    const coordTask = env.store.snapshot().tasks.find((t) => t.id === todoTask.id)!
+    assert.equal((await fetch(`${env.origin}/api/tasks/${coordTask.id}/coordination`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({
+        expectedVersion: coordTask.version,
+        operationId: randomUUID(),
+        coordination: { decisions: [{ id: 'D1', topic: '长契约', conclusion: longConclusion, status: 'confirmed' }] },
+      }),
+    })).status, 200)
+    const afterFirstCoord = env.store.snapshot().tasks.find((t) => t.id === todoTask.id)!
+    assert.equal((await fetch(`${env.origin}/api/tasks/${coordTask.id}/coordination`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({
+        expectedVersion: afterFirstCoord.version,
+        operationId: randomUUID(),
+        coordination: {
+          decisions: [{ id: 'D1', topic: '长契约', conclusion: longConclusion, status: 'confirmed' }],
+          handoff: { ready: true, summary: '已就绪' },
+        },
+      }),
+    })).status, 200)
+    const lastActivity = env.store.snapshot().tasks.find((t) => t.id === todoTask.id)!.activity.at(-1)!
+    assert.match(lastActivity.text, /交接状态：未就绪 → 就绪（已就绪）/)
+    assert.equal(lastActivity.text.includes(longConclusion), false, '未变更决定不应重复写入动态日志')
+
+    // 3. 细粒度垃圾箱单条永久删除与清空垃圾箱（校验 CSRF/Agent 拦截、并发免全板冲突、operationId 幂等）
+    const trashCandidates = env.store.snapshot().tasks.filter((t) => t.status === 'saved').slice(0, 2)
+    for (const item of trashCandidates) {
+      assert.equal((await fetch(`${env.origin}/api/tasks/${item.id}/trash`, {
+        method: 'POST',
+        headers: env.headers,
+        body: JSON.stringify({ expectedVersion: item.version, operationId: randomUUID() }),
+      })).status, 200)
+    }
+    assert.equal(env.store.snapshot().trashedTasks?.length, 2)
+
+    assert.equal((await fetch(`${env.origin}/api/tasks/${trashCandidates[0].id}/purge`, {
+      method: 'POST',
+      headers: { Cookie: env.cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 403)
+    assert.equal((await fetch(`${env.origin}/api/trash/empty`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 403)
+
+    // 后台其他任务并发修改导致 revision 增长，不影响细粒度 purgeTask
+    await env.store.mutate(undefined, (draft) => { draft.tasks[0].title += '（并发修改）' })
+    const purgeOp = randomUUID()
+    const purgeRes = await fetch(`${env.origin}/api/tasks/${trashCandidates[0].id}/purge`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({ operationId: purgeOp }),
+    })
+    assert.equal(purgeRes.status, 200)
+    assert.equal(env.store.snapshot().trashedTasks?.length, 1)
+    // 相同 operationId 重试返回 200 幂等成功，不同 operationId 返回 404
+    assert.equal((await fetch(`${env.origin}/api/tasks/${trashCandidates[0].id}/purge`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({ operationId: purgeOp }),
+    })).status, 200)
+    assert.equal((await fetch(`${env.origin}/api/tasks/${trashCandidates[0].id}/purge`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 404)
+
+    const emptyOp = randomUUID()
+    assert.equal((await fetch(`${env.origin}/api/trash/empty`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({ operationId: emptyOp }),
+    })).status, 200)
+    assert.equal(env.store.snapshot().trashedTasks?.length ?? 0, 0)
+    const revAfterEmpty = env.store.snapshot().revision
+    assert.equal((await fetch(`${env.origin}/api/trash/empty`, {
+      method: 'POST',
+      headers: env.headers,
+      body: JSON.stringify({ operationId: randomUUID() }),
+    })).status, 200)
+    assert.equal(env.store.snapshot().revision, revAfterEmpty, '空垃圾箱再次清空不空增 revision')
   } finally {
     await env.close()
   }
